@@ -1,0 +1,14 @@
+{
+  "name": "aziz-stock-screener",
+  "description": "Andrew Aziz 'Stocks in Play' pre-market gapper & Day 2-3 continuation screener and paper-trading bracket order skill using Alpaca Markets and Benzinga news.",
+  "version": "1.0.0",
+  "repository": "https://github.com/haythemjedidi/aziz-stock-screener",
+  "keywords": [
+    "skills",
+    "trading",
+    "stocks",
+    "screener",
+    "alpaca",
+    "day-trading"
+  ]
+}

@@ -1,0 +1,77 @@
+# aziz-stock-screener
+
+An `agentskills.io`-compatible agent skill and toolkit for screening US equities using Andrew Aziz's "Stocks in Play" criteria (Day 1 pre-market gappers and Day 2-3 Three-Day Rule continuation movers) and previewing/submitting paper-trading bracket orders via Alpaca Markets.
+
+## Structure
+
+```text
+aziz-stock-screener/
+├── SKILL.md                  # Agent skill instructions and workflow
+├── requirements.txt          # Python dependencies (alpaca-py, pandas, tabulate)
+├── .claude-plugin/
+│   └── plugin.json           # Claude Code / Antigravity plugin manifest
+└── scripts/
+    ├── scan_gappers.py       # Quantitative + 72h Benzinga news screener
+    └── place_order.py        # Paper-trading bracket order helper (dry-run default)
+```
+
+## Prerequisites
+
+1. Python 3.10+ with dependencies installed:
+   ```bash
+   pip install -r requirements.txt
+   ```
+2. Alpaca Markets API credentials exported in your environment:
+   ```bash
+   export ALPACA_API_KEY="your_key"
+   export ALPACA_SECRET_KEY="your_secret"
+   ```
+   (`APCA_API_KEY_ID` and `APCA_API_SECRET_KEY` are also supported.)
+
+## Installation
+
+### Skills CLI (`npx skills`)
+
+```bash
+npx skills add haythemjedidi/aziz-stock-screener
+```
+
+### Hermes Agent
+
+```bash
+hermes skills install haythemjedidi/aziz-stock-screener
+```
+
+Or clone/symlink into `~/.hermes/skills/aziz-stock-screener`:
+
+```bash
+git clone https://github.com/haythemjedidi/aziz-stock-screener.git ~/.hermes/skills/aziz-stock-screener
+```
+
+### Claude Code
+
+Install via `npx skills add haythemjedidi/aziz-stock-screener`, or clone/symlink directly into `~/.claude/skills/aziz-stock-screener`:
+
+```bash
+git clone https://github.com/haythemjedidi/aziz-stock-screener.git ~/.claude/skills/aziz-stock-screener
+```
+
+### Antigravity
+
+Clone or symlink into `~/.gemini/config/skills/aziz-stock-screener` (global) or `.agents/skills/aziz-stock-screener` (workspace-local).
+
+## CLI Usage
+
+Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity):
+
+```bash
+python3 scripts/scan_gappers.py
+python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000
+```
+
+Preview a paper-trading bracket order (dry-run by default; pass `--execute` to submit to Alpaca Paper Trading):
+
+```bash
+python3 scripts/place_order.py SOFI long --stop 19.70
+python3 scripts/place_order.py SOFI long --stop 19.70 --execute
+```
