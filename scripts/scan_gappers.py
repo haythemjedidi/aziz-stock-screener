@@ -10,6 +10,7 @@ and outputs 2:1 and 3:1 profit targets with an ATR realism check.
 """
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -484,6 +485,12 @@ def main():
         action="store_true",
         help="Show all shortlisted candidates, even if filtered out.",
     )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Output scan results as JSON instead of a Markdown table.",
+    )
     args = parser.parse_args()
 
     trading_client, data_client, news_client = get_clients()
@@ -501,7 +508,10 @@ def main():
     df = scan_market(trading_client, data_client, feed, max_dollar_risk, buying_power, custom_syms)
 
     if df.empty:
-        print("No matching Day 1 gappers or Day 2-3 movers found.")
+        if args.json_output:
+            print("[]")
+        else:
+            print("No matching Day 1 gappers or Day 2-3 movers found.")
         return
 
     df["_sort_key"] = df[["Gap %", "3D Move %"]].abs().max(axis=1)
@@ -510,7 +520,8 @@ def main():
     if not args.all:
         in_play = df[df["Bias"] != "FILTERED OUT"]
         if in_play.empty:
-            print("No tickers met all strict filters. Showing top price/momentum movers:\n")
+            if not args.json_output:
+                print("No tickers met all strict filters. Showing top price/momentum movers:\n")
         else:
             df = in_play
 
@@ -525,7 +536,10 @@ def main():
     if args.all:
         cols.append("Notes")
 
-    print(df[cols].to_markdown(index=False))
+    if args.json_output:
+        print(json.dumps(df[cols].to_dict(orient="records"), indent=2))
+    else:
+        print(df[cols].to_markdown(index=False))
 
 
 if __name__ == "__main__":

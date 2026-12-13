@@ -1,0 +1,13 @@
+services:
+  searxng:
+    build:
+      context: ./searxng
+      dockerfile: Dockerfile
+    container_name: aziz-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8080/
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro

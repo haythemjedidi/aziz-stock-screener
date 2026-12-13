@@ -10,6 +10,11 @@ aziz-stock-screener/
 ├── requirements.txt          # Python dependencies (alpaca-py, pandas, tabulate)
 ├── .claude-plugin/
 │   └── plugin.json           # Claude Code / Antigravity plugin manifest
+├── n8n/
+│   ├── aziz-screener-workflow.json  # Self-hosted n8n workflow (Telegram + optional AI/SearXNG)
+│   ├── docker-compose.yml           # SearXNG container setup
+│   ├── README.md                    # n8n & SearXNG setup instructions
+│   └── searxng/                     # SearXNG Dockerfile + settings.yml
 └── scripts/
     ├── scan_gappers.py       # Quantitative + 72h Benzinga news screener
     └── place_order.py        # Paper-trading bracket order helper (dry-run default)
@@ -66,8 +71,10 @@ Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity)
 
 ```bash
 python3 scripts/scan_gappers.py
-python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000
+python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json
 ```
+
+For scheduled 24/7 automation with Telegram alerts and an optional AI Agent + SearXNG web-search fallback, see [n8n/README.md](n8n/README.md).
 
 Preview a paper-trading bracket order (dry-run by default; pass `--execute` to submit to Alpaca Paper Trading):
 
