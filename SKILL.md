@@ -24,7 +24,7 @@ Follow this exact sequence whenever the user asks to scan the market or evaluate
 - Ensure `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (or `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`) are set in the environment, and Python dependencies (`alpaca-py`, `pandas`, `tabulate`) from `<skill-dir>/requirements.txt` are installed before running.
 
 ## 1. Run the Quantitative, News & Trade Plan Scan
-Execute `python3 <skill-dir>/scripts/scan_gappers.py` (pass `--risk-pct <N>` if the user specifies a risk percentage other than `2.0`, `--equity <USD>` if specified, or `--feed sip` if requested).
+Execute `python3 <skill-dir>/scripts/scan_gappers.py` (pass `--risk-pct <N>` if the user specifies a risk percentage other than `2.0`, `--equity <USD>` if specified, `--feed sip` if requested, or `--allow-short` only if the user explicitly asks to include short setups, which are disabled by default).
 - **Baseline Liquidity & Price:** **$10–$100 price**, **500,000+ avg daily volume**, and **$0.50+ 14-day ATR**.
 - **Track A — Day 1 Fresh Gapper:** Today's gap **≥ ±2%** + **50,000+ pre-market volume** (or 2,500+ on free IEX feed).
 - **Track B — Day 2–3 Continuation Mover (Three-Day Rule):** Cumulative move over the last **2–3 trading days ≥ ±10%** with **≥ 1.5x Relative Volume** on the prior session, even if today's pre-market gap is flat.
@@ -49,7 +49,7 @@ Present a concise summary table with:
 `Ticker | Track | Price | Gap / 3D % | 72h Catalyst | VWAP & 5m OR | Bias | Stop-Loss & Share Size | 2:1 & 3:1 Targets`
 ## 5. Paper-Trading Bracket Order Execution (`scripts/place_order.py`)
 If the user asks to place or test a paper trade on one of the scanned tickers:
-- **Mandatory Safety Preview:** Always run `python3 <skill-dir>/scripts/place_order.py <TICKER> <long|short> --stop <VWAP_STOP>` **without `--execute` first** to display the dry-run order summary.
+- **Mandatory Safety Preview:** Always run `python3 <skill-dir>/scripts/place_order.py <TICKER> <long|short> --stop <VWAP_STOP>` **without `--execute` first** to display the dry-run order summary (pass `--allow-short` when placing a `short` order).
 - **Explicit Confirmation:** Ask the user to confirm the entry, stop-loss, share count, and take-profit target before re-running with `--execute`.
 - **Alpaca Bracket Rules:** Note that Alpaca bracket orders require `time_in_force="day"` and only execute during regular market hours (9:30 AM – 4:00 PM ET).
 

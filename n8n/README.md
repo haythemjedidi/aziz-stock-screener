@@ -48,10 +48,10 @@ export ALPACA_SECRET_KEY="your_secret"
 2. Update the script paths in the three `Execute Command` nodes:
    - `Run Pre-Market Scan`
    - `Refresh Finalists (5m OR & ATR Check)`
-   - `Preview Paper Bracket Order (Dry-Run)`
+   - `Execute Paper Bracket Order`
    Replace `/path/to/aziz-stock-screener` with the actual path to this repository on your host.
 3. Configure credentials on the nodes:
-   - **Telegram** (`Send Pre-Market Watchlist (Telegram)` and `Send 9:35 Setup & Dry-Run (Telegram)`): add your Telegram Bot credential and replace `REPLACE_WITH_TELEGRAM_CHAT_ID`.
+   - **Telegram** (`Send Pre-Market Watchlist (Telegram)` and `Send 9:35 Setup & Execution (Telegram)`): add your Telegram Bot credential and replace `REPLACE_WITH_TELEGRAM_CHAT_ID`.
    - **SearXNG Web Search**: create a SearXNG credential pointing to `http://localhost:8080/` (or `http://host.docker.internal:8080/` if n8n itself runs in Docker).
    - **Chat Model (`OpenAI Chat Model`)**: attach your OpenAI API credential, or delete it and connect a Gemini / Anthropic / Ollama Chat Model sub-node instead.
 4. Confirm workflow **Settings -> Timezone** is set to `America/New_York` so `45 8 * * 1-5` and `35 9 * * 1-5` follow US Eastern Time (including DST).
@@ -63,7 +63,8 @@ If you want zero LLM usage and pure Python output:
 2. Connect `Save Watchlist` directly to `Send Pre-Market Watchlist (Telegram)`.
    The Telegram node's expression (`$json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary`) automatically falls back to the formatted Python summary.
 
-## Safety Behavior
+## Execution & Safety Behavior
 
 - Days with zero qualifying candidates stop at `Has Pre-Market Candidates?` with **0 LLM tokens** spent.
-- `Preview Paper Bracket Order (Dry-Run)` runs `place_order.py` **without `--execute`**, so orders are never submitted automatically.
+- **Shorting is disabled by default:** `scan_gappers.py` filters out short setups and `place_order.py` blocks short orders unless `--allow-short` is passed. To enable shorting in n8n, add `--allow-short` to `Run Pre-Market Scan`, `Refresh Finalists (5m OR & ATR Check)`, and `Execute Paper Bracket Order`.
+- `Execute Paper Bracket Order` runs `place_order.py` with `--execute`, automatically submitting a **paper-trading** bracket order (`paper=True` in `scripts/place_order.py`) when an actionable 09:35 ET setup is found. Remove `--execute` from that node if you prefer manual dry-run previews first.

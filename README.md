@@ -67,18 +67,19 @@ Clone or symlink into `~/.gemini/config/skills/aziz-stock-screener` (global) or 
 
 ## CLI Usage
 
-Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity):
+Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity; short setups are disabled by default unless `--allow-short` is passed):
 
 ```bash
 python3 scripts/scan_gappers.py
-python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json
+python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json --allow-short
 ```
 
 For scheduled 24/7 automation with Telegram alerts and an optional AI Agent + SearXNG web-search fallback, see [n8n/README.md](n8n/README.md).
 
-Preview a paper-trading bracket order (dry-run by default; pass `--execute` to submit to Alpaca Paper Trading):
+Preview a paper-trading bracket order (dry-run by default; pass `--execute` to submit to Alpaca Paper Trading, and `--allow-short` for short orders):
 
 ```bash
 python3 scripts/place_order.py SOFI long --stop 19.70
 python3 scripts/place_order.py SOFI long --stop 19.70 --execute
+python3 scripts/place_order.py SOFI short --stop 20.30 --allow-short
 ```

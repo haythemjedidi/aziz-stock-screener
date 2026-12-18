@@ -107,10 +107,21 @@ def main():
         action="store_true",
         help="Actually send the order to Alpaca Paper Trading. Without this flag, runs in dry-run preview mode.",
     )
+    parser.add_argument(
+        "--allow-short",
+        action="store_true",
+        help="Allow short selling ('short' or 'sell' side). Disabled by default.",
+    )
     args = parser.parse_args()
 
     symbol = args.symbol.upper()
     is_long = args.side in ("long", "buy")
+    if not is_long and not args.allow_short:
+        print(
+            "Error: Shorting is disabled by default. Re-run with --allow-short to place a short order.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     order_side = OrderSide.BUY if is_long else OrderSide.SELL
     feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
 

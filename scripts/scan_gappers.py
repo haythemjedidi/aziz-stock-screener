@@ -231,6 +231,7 @@ def scan_market(
     max_dollar_risk: float,
     buying_power: float,
     custom_symbols: list[str] | None = None,
+    allow_short: bool = False,
 ) -> pd.DataFrame:
     et_tz = ZoneInfo("America/New_York")
     now_et = datetime.now(et_tz)
@@ -422,6 +423,10 @@ def scan_market(
         else:
             bias = "WATCH / WAIT"
 
+        if not allow_short and "SHORT" in bias:
+            bias = "FILTERED OUT"
+            reasons.append("Shorting disabled (pass --allow-short to enable)")
+
         stop_str, size_str, targets_str = calculate_trade_plan(
             price=price,
             vwap=vwap,
@@ -491,6 +496,11 @@ def main():
         dest="json_output",
         help="Output scan results as JSON instead of a Markdown table.",
     )
+    parser.add_argument(
+        "--allow-short",
+        action="store_true",
+        help="Include short setups (SHORT and EXTREME REVERSAL SHORT). Disabled by default.",
+    )
     args = parser.parse_args()
 
     trading_client, data_client, news_client = get_clients()
@@ -505,7 +515,15 @@ def main():
     feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
     custom_syms = [t.upper() for t in args.tickers] if args.tickers else None
 
-    df = scan_market(trading_client, data_client, feed, max_dollar_risk, buying_power, custom_syms)
+    df = scan_market(
+        trading_client,
+        data_client,
+        feed,
+        max_dollar_risk,
+        buying_power,
+        custom_syms,
+        allow_short=args.allow_short,
+    )
 
     if df.empty:
         if args.json_output:
