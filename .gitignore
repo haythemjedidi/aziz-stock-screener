@@ -1,6 +1,10 @@
 # Graphify outputs
 graphify-out/
 
+# Environment files
+.env
+n8n/.env
+
 # Python
 __pycache__/
 *.py[cod]
