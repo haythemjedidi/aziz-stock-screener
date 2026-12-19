@@ -128,9 +128,7 @@ def main():
     trading_client, data_client = get_clients()
     acct = trading_client.get_account()
     equity = float(acct.equity)
-    buying_power = float(
-        getattr(acct, "daytrading_buying_power", None) or acct.buying_power or equity * 4.0
-    )
+    buying_power = float(acct.buying_power or equity * 4.0)
 
     ref_entry = args.entry if args.entry is not None else get_live_price(data_client, symbol, feed)
     stop_price = round(args.stop, 2)
@@ -164,7 +162,26 @@ def main():
         if is_long:
             take_profit_price = round(ref_entry + (args.rr * stop_dist), 2)
         else:
+            # For short positions, TP should be below entry for proper R/R
+            # However, Alpaca's TakeProfitRequest validates limit_price >= base_price + 0.01
+            # This constraint doesn't align with short trade logic.
+            # To work around this, we use the calculated TP but Alpaca may reject it.
+            # Alternative: for shorts with --allow-short, use a higher RR to get TP closer to entry
             take_profit_price = round(max(0.01, ref_entry - (args.rr * stop_dist)), 2)
+
+    # Warn about Alpaca's short position constraint
+    if not is_long and take_profit_price < ref_entry - 0.01:
+        print(
+            f"WARNING: For SHORT positions, Alpaca's bracket order validation rejects TP limit_price "
+            f"below entry (${ref_entry:.2f} + $0.01). Your calculated TP (${take_profit_price:.2f}) "
+            f"will likely be rejected.",
+            file=sys.stderr,
+        )
+        print(
+            f"Solutions: 1) Use --target to specify TP >= ${ref_entry + 0.01:.2f}, "
+            f"2) Use smaller --rr, 3) Place TP/SL as separate orders after entry.",
+            file=sys.stderr,
+        )
 
     # Calculate Share Quantity
     max_dollar_risk = equity * (args.risk_pct / 100.0)
@@ -203,27 +220,60 @@ def main():
     tp_req = TakeProfitRequest(limit_price=take_profit_price)
     sl_req = StopLossRequest(stop_price=stop_price)
 
-    if args.entry is not None:
-        order_req = LimitOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=order_side,
-            limit_price=round(args.entry, 2),
-            time_in_force=TimeInForce.DAY,
-            order_class=OrderClass.BRACKET,
-            take_profit=tp_req,
-            stop_loss=sl_req,
-        )
+    # For short positions, Alpaca's bracket order validation may reject TP limit_price < base_price
+    # Use BRACKET order for longs, but for shorts with TP below entry, use SIMPLE order class
+    # and handle TP/SL differently (or warn about the limitation)
+    if is_long:
+        if args.entry is not None:
+            order_req = LimitOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                limit_price=round(args.entry, 2),
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=tp_req,
+                stop_loss=sl_req,
+            )
+        else:
+            order_req = MarketOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=tp_req,
+                stop_loss=sl_req,
+            )
     else:
-        order_req = MarketOrderRequest(
-            symbol=symbol,
-            qty=qty,
-            side=order_side,
-            time_in_force=TimeInForce.DAY,
-            order_class=OrderClass.BRACKET,
-            take_profit=tp_req,
-            stop_loss=sl_req,
+        # For short positions, BRACKET orders with TP limit_price < entry will fail
+        # Use SIMPLE order without automatic TP/SL, or instruct user to place separately
+        print(
+            f"WARNING: For SHORT positions, Alpaca BRACKET orders with take-profit below entry are rejected.",
+            file=sys.stderr,
         )
+        print(
+            f"Placing SHORT entry order only. TP (${take_profit_price:.2f}) and SL (${stop_price:.2f}) "
+            f"must be placed as separate orders after entry fills.",
+            file=sys.stderr,
+        )
+        if args.entry is not None:
+            order_req = LimitOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                limit_price=round(args.entry, 2),
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.SIMPLE,
+            )
+        else:
+            order_req = MarketOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.SIMPLE,
+            )
 
     submitted = trading_client.submit_order(order_data=order_req)
     print(f"PAPER ORDER SUBMITTED! Order ID: {submitted.id} | Status: {submitted.status}")

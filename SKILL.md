@@ -52,4 +52,8 @@ If the user asks to place or test a paper trade on one of the scanned tickers:
 - **Mandatory Safety Preview:** Always run `python3 <skill-dir>/scripts/place_order.py <TICKER> <long|short> --stop <VWAP_STOP>` **without `--execute` first** to display the dry-run order summary (pass `--allow-short` when placing a `short` order).
 - **Explicit Confirmation:** Ask the user to confirm the entry, stop-loss, share count, and take-profit target before re-running with `--execute`.
 - **Alpaca Bracket Rules:** Note that Alpaca bracket orders require `time_in_force="day"` and only execute during regular market hours (9:30 AM – 4:00 PM ET).
+- **Short Position Limitation:** For short positions, Alpaca's `TakeProfitRequest` rejects `limit_price < base_price + 0.01`. The script handles this by:
+  1. Placing the SHORT entry as a SIMPLE order
+  2. Warning that TP/SL must be placed as separate orders after entry fills
+  3. Suggesting alternatives: use `--target` to specify TP >= entry + $0.01, or manually place TP/SL orders
 
