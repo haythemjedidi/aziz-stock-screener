@@ -1,11 +1,25 @@
-FROM docker.n8n.io/n8nio/n8n:full
+FROM ghcr.io/n8n-io/n8n:latest
 
-# Install Python 3 and required packages for Execute Command nodes
 USER root
-RUN apt-get update && \
-    apt-get install -y python3 python3-pip && \
-    pip3 install alpaca-py pandas tabulate && \
-    apt-get clean && \
-    rm -rf /var/lib/apt/lists/*
+
+# Restore apk from the standard Alpine image
+COPY --from=alpine /sbin/apk /sbin/apk
+COPY --from=alpine /usr/lib/libapk.so* /usr/lib/
+COPY --from=alpine /etc/apk /etc/apk
+
+RUN apk add --no-cache \
+    python3 \
+    py3-pip \
+    build-base \
+    python3-dev \
+    libffi-dev \
+    openssl-dev
+
+RUN python3 -m pip install --no-cache-dir --break-system-packages \
+    alpaca-py \
+    pandas \
+    tabulate
+
+RUN apk add --no-cache tini
 
 USER node
