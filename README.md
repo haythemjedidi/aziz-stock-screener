@@ -11,7 +11,7 @@ aziz-stock-screener/
 ├── .claude-plugin/
 │   └── plugin.json           # Claude Code / Antigravity plugin manifest
 ├── n8n/
-│   ├── aziz-screener-workflow.json  # Self-hosted n8n workflow (Telegram + optional AI/SearXNG)
+│   ├── Aziz_Stock_Screener.json  # Self-hosted n8n workflow (Telegram + optional AI/SearXNG)
 │   ├── docker-compose.yml           # SearXNG container setup
 │   ├── README.md                    # n8n & SearXNG setup instructions
 │   └── searxng/                     # SearXNG Dockerfile + settings.yml

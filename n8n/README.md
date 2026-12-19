@@ -8,7 +8,7 @@ This folder provides a two-pass n8n workflow and a self-hosted SearXNG Docker se
 
 ```text
 n8n/
-├── aziz-screener-workflow.json   # Importable n8n workflow (08:45 ET + 09:35 ET passes)
+├── Aziz_Stock_Screener.json   # Importable n8n workflow (08:45 ET + 09:35 ET passes)
 ├── docker-compose.yml            # Builds and runs SearXNG locally on port 8080
 ├── README.md
 └── searxng/
@@ -44,7 +44,7 @@ export ALPACA_SECRET_KEY="your_secret"
 
 ## 3. Import and Configure the Workflow
 
-1. Open your self-hosted n8n UI, create a new workflow, and choose **Import from File** -> select `n8n/aziz-screener-workflow.json`.
+1. Open your self-hosted n8n UI, create a new workflow, and choose **Import from File** -> select `n8n/Aziz_Stock_Screener.json`.
 2. Update the script paths in the three `Execute Command` nodes:
    - `Run Pre-Market Scan`
    - `Refresh Finalists (5m OR & ATR Check)`

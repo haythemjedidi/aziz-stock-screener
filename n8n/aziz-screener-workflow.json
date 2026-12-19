@@ -23,7 +23,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /path/to/aziz-stock-screener/scripts/scan_gappers.py --json"
+        "command": "python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py --json"
       },
       "id": "10000001-0000-4000-8000-000000000002",
       "name": "Run Pre-Market Scan",
@@ -113,17 +113,17 @@
         "options": {}
       },
       "id": "10000001-0000-4000-8000-000000000007",
-      "name": "OpenAI Chat Model",
-      "type": "@n8n/n8n-nodes-langchain.lmChatOpenAi",
+      "name": "DeepSeek Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatDeepSeek",
       "typeVersion": 1,
       "position": [
         1200,
         340
       ],
       "credentials": {
-        "openAiApi": {
-          "id": "REPLACE_WITH_OPENAI_CREDENTIAL_ID",
-          "name": "OpenAI Account"
+        "deepSeekApi": {
+          "id": "REPLACE_WITH_DEEPSEEK_CREDENTIAL_ID",
+          "name": "DeepSeek Account"
         }
       }
     },
@@ -192,7 +192,7 @@
     },
     {
       "parameters": {
-        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /path/to/aziz-stock-screener/scripts/scan_gappers.py $TICKERS --json; else echo \"[]\"; fi"
+        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py $TICKERS --json; else echo \"[]\"; fi"
       },
       "id": "10000002-0000-4000-8000-000000000002",
       "name": "Refresh Finalists (5m OR & ATR Check)",
@@ -248,7 +248,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /path/to/aziz-stock-screener/scripts/place_order.py --execute {{ $json.topTicker }} {{ $json.topSide }} --stop {{ $json.topStop }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/place_order.py --execute {{ $json.topTicker }} {{ $json.topSide }} --stop {{ $json.topStop }}"
       },
       "id": "10000002-0000-4000-8000-000000000005",
       "name": "Execute Paper Bracket Order",
@@ -350,7 +350,7 @@
         ]
       ]
     },
-    "OpenAI Chat Model": {
+    "DeepSeek Chat Model": {
       "ai_languageModel": [
         [
           {
