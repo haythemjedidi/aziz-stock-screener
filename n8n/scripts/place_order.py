@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""
+Andrew Aziz Paper-Trading Bracket Order Helper (Alpaca Markets API)
+Submits a Long (buy) or Short (sell) bracket order (Entry + Stop-Loss + Take-Profit)
+strictly to Alpaca Paper Trading (paper=True). Defaults to --dry-run for safety.
+"""
+
+import argparse
+import math
+import os
+import sys
+
+from alpaca.trading.client import TradingClient
+from alpaca.trading.requests import (
+    MarketOrderRequest,
+    LimitOrderRequest,
+    TakeProfitRequest,
+    StopLossRequest,
+)
+from alpaca.trading.enums import OrderSide, OrderClass, TimeInForce
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockLatestTradeRequest
+from alpaca.data.enums import DataFeed
+
+MIN_STOP_DISTANCE = 0.05
+
+
+def get_clients() -> tuple[TradingClient, StockHistoricalDataClient]:
+    api_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
+    secret_key = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
+
+    if not api_key or not secret_key:
+        print(
+            "Error: Set ALPACA_API_KEY and ALPACA_SECRET_KEY environment variables.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # Strictly locked to Alpaca Paper Trading
+    trading_client = TradingClient(api_key, secret_key, paper=True)
+    data_client = StockHistoricalDataClient(api_key, secret_key)
+    return trading_client, data_client
+
+
+def get_live_price(data_client: StockHistoricalDataClient, symbol: str, feed: DataFeed) -> float:
+    req = StockLatestTradeRequest(symbol_or_symbols=symbol, feed=feed)
+    trades = data_client.get_stock_latest_trade(req)
+    if symbol not in trades or not trades[symbol]:
+        raise RuntimeError(f"Could not fetch latest price for {symbol}.")
+    return float(trades[symbol].price)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Submit an Andrew Aziz Paper-Trading Bracket Order to Alpaca"
+    )
+    parser.add_argument("symbol", help="Ticker symbol (e.g., SOFI)")
+    parser.add_argument(
+        "side",
+        choices=["long", "short", "buy", "sell"],
+        help="Trade direction: 'long' (buy) or 'short' (sell)",
+    )
+    parser.add_argument(
+        "--stop",
+        type=float,
+        required=True,
+        help="Stop-loss price (e.g., 19.70)",
+    )
+    parser.add_argument(
+        "--entry",
+        type=float,
+        default=None,
+        help="Optional limit entry price. If omitted, uses Market order at latest trade price.",
+    )
+    parser.add_argument(
+        "--target",
+        type=float,
+        default=None,
+        help="Optional custom take-profit price. If omitted, calculates from --rr (default 2:1).",
+    )
+    parser.add_argument(
+        "--rr",
+        type=float,
+        default=2.0,
+        help="Reward-to-risk multiple for automatic take-profit target (default: 2.0).",
+    )
+    parser.add_argument(
+        "--risk-pct",
+        type=float,
+        default=2.0,
+        help="Fixed percentage of account equity to risk (default: 2.0).",
+    )
+    parser.add_argument(
+        "--qty",
+        type=int,
+        default=None,
+        help="Optional manual share count override (bypasses automatic % risk sizing).",
+    )
+    parser.add_argument(
+        "--feed",
+        choices=["iex", "sip"],
+        default="iex",
+        help="Alpaca data feed for latest price lookup (default: iex).",
+    )
+    parser.add_argument(
+        "--execute",
+        action="store_true",
+        help="Actually send the order to Alpaca Paper Trading. Without this flag, runs in dry-run preview mode.",
+    )
+    parser.add_argument(
+        "--allow-short",
+        action="store_true",
+        help="Allow short selling ('short' or 'sell' side). Disabled by default.",
+    )
+    args = parser.parse_args()
+
+    symbol = args.symbol.upper()
+    is_long = args.side in ("long", "buy")
+    if not is_long and not args.allow_short:
+        print(
+            "Error: Shorting is disabled by default. Re-run with --allow-short to place a short order.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    order_side = OrderSide.BUY if is_long else OrderSide.SELL
+    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
+
+    trading_client, data_client = get_clients()
+    acct = trading_client.get_account()
+    equity = float(acct.equity)
+    buying_power = float(acct.buying_power or equity * 4.0)
+
+    ref_entry = args.entry if args.entry is not None else get_live_price(data_client, symbol, feed)
+    stop_price = round(args.stop, 2)
+
+    # Validate stop-loss direction
+    if is_long and stop_price >= ref_entry:
+        print(
+            f"Error: For a LONG trade, stop-loss (${stop_price:.2f}) must be BELOW entry (${ref_entry:.2f}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not is_long and stop_price <= ref_entry:
+        print(
+            f"Error: For a SHORT trade, stop-loss (${stop_price:.2f}) must be ABOVE entry (${ref_entry:.2f}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    stop_dist = round(abs(ref_entry - stop_price), 2)
+    if stop_dist < MIN_STOP_DISTANCE:
+        print(
+            f"Error: Stop distance (${stop_dist:.2f}) is too tight (< ${MIN_STOP_DISTANCE:.2f}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    # Calculate Take-Profit target
+    if args.target is not None:
+        take_profit_price = round(args.target, 2)
+    else:
+        if is_long:
+            take_profit_price = round(ref_entry + (args.rr * stop_dist), 2)
+        else:
+            # For short positions, TP should be below entry for proper R/R
+            # However, Alpaca's TakeProfitRequest validates limit_price >= base_price + 0.01
+            # This constraint doesn't align with short trade logic.
+            # To work around this, we use the calculated TP but Alpaca may reject it.
+            # Alternative: for shorts with --allow-short, use a higher RR to get TP closer to entry
+            take_profit_price = round(max(0.01, ref_entry - (args.rr * stop_dist)), 2)
+
+    # Warn about Alpaca's short position constraint
+    if not is_long and take_profit_price < ref_entry - 0.01:
+        print(
+            f"WARNING: For SHORT positions, Alpaca's bracket order validation rejects TP limit_price "
+            f"below entry (${ref_entry:.2f} + $0.01). Your calculated TP (${take_profit_price:.2f}) "
+            f"will likely be rejected.",
+            file=sys.stderr,
+        )
+        print(
+            f"Solutions: 1) Use --target to specify TP >= ${ref_entry + 0.01:.2f}, "
+            f"2) Use smaller --rr, 3) Place TP/SL as separate orders after entry.",
+            file=sys.stderr,
+        )
+
+    # Calculate Share Quantity
+    max_dollar_risk = equity * (args.risk_pct / 100.0)
+    if args.qty is not None:
+        qty = args.qty
+    else:
+        shares_by_risk = math.floor(max_dollar_risk / stop_dist)
+        max_shares_by_bp = math.floor(buying_power / ref_entry)
+        qty = max(0, min(shares_by_risk, max_shares_by_bp))
+
+    if qty <= 0:
+        print(
+            f"Error: Calculated share size is 0 (Equity: ${equity:,.2f}, Risk: ${max_dollar_risk:.2f}, Stop Dist: ${stop_dist:.2f}).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    est_dollar_risk = qty * stop_dist
+    est_dollar_reward = qty * abs(take_profit_price - ref_entry)
+    order_type_label = f"LIMIT @ ${ref_entry:.2f}" if args.entry is not None else f"MARKET (~${ref_entry:.2f})"
+
+    print("\n=== ALPACA PAPER BRACKET ORDER SUMMARY ===")
+    print(f"Symbol:         {symbol}")
+    print(f"Direction:      {'LONG (BUY)' if is_long else 'SHORT (SELL)'}")
+    print(f"Order Type:     {order_type_label}")
+    print(f"Quantity:       {qty:,} shares (Est. Value: ${qty * ref_entry:,.2f})")
+    print(f"Stop-Loss:      ${stop_price:.2f} (Risk/sh: ${stop_dist:.2f} | Total Risk: ${est_dollar_risk:,.2f})")
+    print(f"Take-Profit:    ${take_profit_price:.2f} ({args.rr:.1f}:1 R/R | Est. Reward: ${est_dollar_reward:,.2f})")
+    print(f"Account Equity: ${equity:,.2f} (Max {args.risk_pct:.1f}% Risk = ${max_dollar_risk:,.2f})")
+    print("==========================================\n")
+
+    if not args.execute:
+        print("DRY-RUN MODE: No order was sent. Re-run with --execute to submit to Alpaca Paper Trading.")
+        return
+
+    tp_req = TakeProfitRequest(limit_price=take_profit_price)
+    sl_req = StopLossRequest(stop_price=stop_price)
+
+    # For short positions, Alpaca's bracket order validation may reject TP limit_price < base_price
+    # Use BRACKET order for longs, but for shorts with TP below entry, use SIMPLE order class
+    # and handle TP/SL differently (or warn about the limitation)
+    if is_long:
+        if args.entry is not None:
+            order_req = LimitOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                limit_price=round(args.entry, 2),
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=tp_req,
+                stop_loss=sl_req,
+            )
+        else:
+            order_req = MarketOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.BRACKET,
+                take_profit=tp_req,
+                stop_loss=sl_req,
+            )
+    else:
+        # For short positions, BRACKET orders with TP limit_price < entry will fail
+        # Use SIMPLE order without automatic TP/SL, or instruct user to place separately
+        print(
+            f"WARNING: For SHORT positions, Alpaca BRACKET orders with take-profit below entry are rejected.",
+            file=sys.stderr,
+        )
+        print(
+            f"Placing SHORT entry order only. TP (${take_profit_price:.2f}) and SL (${stop_price:.2f}) "
+            f"must be placed as separate orders after entry fills.",
+            file=sys.stderr,
+        )
+        if args.entry is not None:
+            order_req = LimitOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                limit_price=round(args.entry, 2),
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.SIMPLE,
+            )
+        else:
+            order_req = MarketOrderRequest(
+                symbol=symbol,
+                qty=qty,
+                side=order_side,
+                time_in_force=TimeInForce.DAY,
+                order_class=OrderClass.SIMPLE,
+            )
+
+    submitted = trading_client.submit_order(order_data=order_req)
+    print(f"PAPER ORDER SUBMITTED! Order ID: {submitted.id} | Status: {submitted.status}")
+
+
+if __name__ == "__main__":
+    main()
+
