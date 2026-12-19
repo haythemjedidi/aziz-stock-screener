@@ -245,7 +245,7 @@ def scan_market(
     for i in range(0, len(symbols), BATCH_SIZE):
         batch = symbols[i : i + BATCH_SIZE]
         try:
-            snapshots = data_client.get_stock_snapshots(
+            snapshots = data_client.get_stock_snapshot(
                 StockSnapshotRequest(symbol_or_symbols=batch, feed=feed)
             )
         except Exception as exc:
@@ -253,11 +253,11 @@ def scan_market(
             continue
 
         for sym, snap in snapshots.items():
-            if not snap or not snap.latest_trade or not snap.prev_daily_bar:
+            if not snap or not snap.latest_trade or not snap.previous_daily_bar:
                 continue
 
             current_price = float(snap.latest_trade.price)
-            prev_close = float(snap.prev_daily_bar.close)
+            prev_close = float(snap.previous_daily_bar.close)
 
             if prev_close <= 0:
                 continue

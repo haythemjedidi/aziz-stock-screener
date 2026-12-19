@@ -201,7 +201,7 @@ def main():
 
     est_dollar_risk = qty * stop_dist
     est_dollar_reward = qty * abs(take_profit_price - ref_entry)
-    order_type_label = f"LIMIT @ ${ref_entry:.2f}" if args.entry is not None else f"MARKET (~${ref_entry:.2f})"
+    order_type_label = f"LIMIT @ ${ref_entry:.2f}"
 
     print("\n=== ALPACA PAPER BRACKET ORDER SUMMARY ===")
     print(f"Symbol:         {symbol}")
@@ -236,10 +236,13 @@ def main():
                 stop_loss=sl_req,
             )
         else:
-            order_req = MarketOrderRequest(
+            # Use LIMIT order at ref_entry for longs to ensure TP/SL validation
+            # matches the price used in TP/SL calculation (avoids 422 errors)
+            order_req = LimitOrderRequest(
                 symbol=symbol,
                 qty=qty,
                 side=order_side,
+                limit_price=round(ref_entry, 2),
                 time_in_force=TimeInForce.DAY,
                 order_class=OrderClass.BRACKET,
                 take_profit=tp_req,
@@ -249,12 +252,11 @@ def main():
         # For short positions, BRACKET orders with TP limit_price < entry will fail
         # Use SIMPLE order without automatic TP/SL, or instruct user to place separately
         print(
-            f"WARNING: For SHORT positions, Alpaca BRACKET orders with take-profit below entry are rejected.",
+            f"WARNING: For SHORT positions, Alpaca BRACKET orders with TP limit_price < entry are rejected.",
             file=sys.stderr,
         )
         print(
-            f"Placing SHORT entry order only. TP (${take_profit_price:.2f}) and SL (${stop_price:.2f}) "
-            f"must be placed as separate orders after entry fills.",
+            f"Placing SHORT entry order only. TP and SL must be placed as separate orders after entry fills.",
             file=sys.stderr,
         )
         if args.entry is not None:

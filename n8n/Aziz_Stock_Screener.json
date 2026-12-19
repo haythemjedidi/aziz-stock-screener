@@ -234,7 +234,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/place_order.py --execute {{ $json.topTicker }} {{ $json.topSide }} --stop {{ $json.topStop }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/place_order.py --execute {{ $json.topTicker }} {{ $json.topSide }} --stop {{ $json.topStop }} {{ $json.topSide === 'short' ? '--allow-short' : '' }}"
       },
       "id": "87890d82-a22e-4421-ad85-f42005c34187",
       "name": "Execute Paper Bracket Order",
