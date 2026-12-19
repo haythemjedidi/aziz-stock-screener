@@ -1,4 +1,29 @@
 services:
+  n8n:
+    build:
+      context: .
+      dockerfile: n8n.Dockerfile
+    container_name: n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Africa/Tunis
+      - TZ=Africa/Tunis
+      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - NODES_EXCLUDE=[]
+      - ALPACA_API_KEY=${ALPACA_API_KEY:-}
+      - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_CREDENTIAL_ID=${TELEGRAM_CREDENTIAL_ID:-}
+      - N8N_SECURE_COOKIE=false
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ${SCREENER_PATH:-.}:/workspace/aziz-stock-screener
+    depends_on:
+      - searxng
+
   searxng:
     build:
       context: ./searxng
@@ -11,3 +36,7 @@ services:
       - SEARXNG_BASE_URL=http://localhost:8080/
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+
+volumes:
+  n8n_data:
+    external: true
