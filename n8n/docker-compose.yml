@@ -21,6 +21,7 @@ services:
     volumes:
       - n8n_data:/home/node/.n8n
       - ${SCREENER_PATH:-.}:/workspace/aziz-stock-screener
+      - ./logs:/workspace/logs:rw
     depends_on:
       - searxng
     healthcheck:
@@ -29,6 +30,27 @@ services:
       timeout: 10s
       retries: 5
       start_period: 40s
+
+  screener-ui:
+    image: python:3.12-alpine
+    container_name: aziz-screener-ui
+    restart: unless-stopped
+    ports:
+      - "5680:5680"
+    environment:
+      - TZ=America/New_York
+      - LOG_DB_PATH=/workspace/logs/screener_logs.db
+      - PORT=5680
+    volumes:
+      - ./ui:/app:ro
+      - ./logs:/workspace/logs:rw
+    command: ["python3", "/app/server.py"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
 
   searxng:
     build:
