@@ -194,7 +194,7 @@ def main():
 
     if qty <= 0:
         print(
-            f"Error: Calculated share size is 0 (Equity: ${equity:,.2f}, Risk: ${max_dollar_risk:.2f}, Stop Dist: ${stop_dist:.2f}).",
+            f"Error: Calculated share size is 0 (Equity: ${equity:,.2f}, Buying Power: ${buying_power:,.2f}, Price: ${ref_entry:.2f}, Risk: ${max_dollar_risk:,.2f}, Stop Dist: ${stop_dist:.2f}).",
             file=sys.stderr,
         )
         sys.exit(1)
