@@ -1,6 +1,10 @@
 # Graphify outputs
 graphify-out/
 
+# Brainstorming & worktrees
+.superpowers/
+.worktrees/
+
 # Environment files
 .env
 n8n/.env
