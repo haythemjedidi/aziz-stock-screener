@@ -145,19 +145,24 @@ def parse_ai_decisions(ai_text: str, tickers: list[str]) -> dict[str, tuple[str,
     if not cleaned:
         return {t: ("not_run", "") for t in tickers}
 
-    parts = re.split(r"(?im)^\s*discarded\b.*$", cleaned, maxsplit=1)
+    parts = re.split(r"(?im)^\s*(?:[*#_>-]+\s*)*discarded\b.*$", cleaned, maxsplit=1)
     kept_text = parts[0]
     discarded_text = parts[1] if len(parts) > 1 else ""
 
     results: dict[str, tuple[str, str]] = {}
+    matched_any = False
     for ticker in tickers:
         pat = re.compile(rf"\b{re.escape(ticker)}\b")
         if pat.search(kept_text):
+            matched_any = True
             results[ticker] = ("kept", _find_line_for_ticker(kept_text, ticker))
         elif pat.search(discarded_text):
+            matched_any = True
             results[ticker] = ("discarded", _find_line_for_ticker(discarded_text, ticker))
         else:
             results[ticker] = ("discarded", "Not selected in AI summary")
+    if not matched_any:
+        return {t: ("not_run", "Unparsed AI output") for t in tickers}
     return results
 
 
@@ -191,8 +196,7 @@ def _find_latest_run(
             """,
             (run_date, pass_type, execution_id),
         ).fetchone()
-        if row:
-            return int(row[0])
+        return int(row[0]) if row else None
     row = conn.execute(
         """
         SELECT id FROM runs
@@ -467,7 +471,7 @@ def _handle_order(conn: sqlite3.Connection, run_date: str, execution_id: str | N
         elif payload.get("has_actionable") is False:
             order_action = "skipped"
         else:
-            order_action = "error" if payload.get("error_detail") else "submitted"
+            order_action = "error"
 
     order_id = str(payload.get("order_id") or "")
     if not order_id and order_detail:
@@ -580,9 +584,11 @@ def _load_payload(args: argparse.Namespace) -> dict:
             raw = fh.read()
     else:
         raw = sys.stdin.read()
-    if not raw.strip():
-        return {}
-    return json.loads(raw)
+    payload = json.loads(raw) if raw.strip() else {}
+    if getattr(args, "rows_file", "") and os.path.exists(args.rows_file):
+        with open(args.rows_file, "r", encoding="utf-8") as fh:
+            payload["rows"] = fh.read()
+    return payload
 
 
 def main() -> None:
@@ -599,6 +605,7 @@ def main() -> None:
     )
     parser.add_argument("--payload-b64", default="", help="Base64-encoded JSON payload")
     parser.add_argument("--payload-file", default="", help="Path to JSON payload file")
+    parser.add_argument("--rows-file", default="", help="Optional path to JSON rows array file")
     args = parser.parse_args()
 
     payload = _load_payload(args)

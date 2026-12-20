@@ -23,7 +23,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py --all --json"
+        "command": "python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py --all --json > /tmp/aziz_premarket_rows.json && cat /tmp/aziz_premarket_rows.json"
       },
       "id": "ff63db07-9360-4268-b622-d9fde3d842d9",
       "name": "Run Pre-Market Scan",
@@ -175,7 +175,7 @@
     },
     {
       "parameters": {
-        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py $TICKERS --all --json; else echo \"[]\"; fi"
+        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py $TICKERS --all --json > /tmp/aziz_open_rows.json && cat /tmp/aziz_open_rows.json; else echo \"[]\" > /tmp/aziz_open_rows.json && echo \"[]\"; fi"
       },
       "id": "8e64abed-6cda-4c04-9041-257881ee4b19",
       "name": "Refresh Finalists (5m OR & ATR Check)",
@@ -333,7 +333,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-premarket --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, rows: $('Parse Pre-Market Candidates').item.json.allRowsJson, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, parse_error: $('Parse Pre-Market Candidates').item.json.parseError, stderr: $('Parse Pre-Market Candidates').item.json.stderr, summary: $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-premarket --rows-file /tmp/aziz_premarket_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, parse_error: $('Parse Pre-Market Candidates').item.json.parseError, stderr: $('Parse Pre-Market Candidates').item.json.stderr, summary: $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000001",
       "name": "Log Pre-Market",
@@ -347,7 +347,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.watchlistTickers, ai_output: $('Parse Pre-Market Candidates').item.json.hasCandidates ? ($('AI Catalyst Evaluator (Optional)').item.json.output || '') : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Pre-Market Candidates').item.json.hasCandidates ? ($('AI Catalyst Evaluator (Optional)').item.json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary) : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.watchlistTickers, ai_output: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? ($('AI Catalyst Evaluator (Optional)').item.json.output || '') : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? ($('AI Catalyst Evaluator (Optional)').item.json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary) : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000002",
       "name": "Log AI & Pre-Market Telegram",
@@ -361,7 +361,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-open --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, rows: $('Evaluate 9:35 Setups').item.json.allRowsJson, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, top_ticker: $('Evaluate 9:35 Setups').item.json.topTicker, parse_error: $('Evaluate 9:35 Setups').item.json.parseError, stderr: $('Evaluate 9:35 Setups').item.json.stderr, summary: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-open --rows-file /tmp/aziz_open_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, top_ticker: $('Evaluate 9:35 Setups').item.json.topTicker, parse_error: $('Evaluate 9:35 Setups').item.json.parseError, stderr: $('Evaluate 9:35 Setups').item.json.stderr, summary: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000003",
       "name": "Log 9:35 Refresh",

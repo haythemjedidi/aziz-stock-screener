@@ -313,14 +313,19 @@ def render_page(data: dict, filters: dict) -> str:
 
         node_rows = []
         for n in day["nodes"]:
-            detail = n["error_detail"] or n["message"] or ""
+            msg_text = n["message"] or ""
+            err_text = n["error_detail"] or ""
+            if msg_text and err_text:
+                detail_html = f"{_esc(msg_text)}<div class=\"sub\">{_esc(err_text)}</div>"
+            else:
+                detail_html = _esc(err_text or msg_text)
             node_rows.append(
                 "<tr>"
                 f"<td>{_esc(n['pass_type'])}</td>"
                 f"<td><strong>{_esc(n['node_name'])}</strong></td>"
                 f"<td><span class=\"badge {_badge_class(n['status'])}\">{_esc(n['status'])}</span></td>"
                 f"<td>{_esc(n['item_count'])}</td>"
-                f"<td class=\"wrap\">{_esc(detail)}</td>"
+                f"<td class=\"wrap\">{detail_html}</td>"
                 f"<td class=\"muted\">{_esc(n['created_at'])}</td>"
                 "</tr>"
             )
@@ -358,7 +363,7 @@ def render_page(data: dict, filters: dict) -> str:
                 f"<td>{gap_str} / {move_str}</td>"
                 f"<td>{_esc(p['bias'])}</td>"
                 f"<td class=\"wrap\">{ai_col}</td>"
-                f"<td>{_esc(p['stop_info'])}<div class=\"sub\">{_esc(p['size_info'])}</div></td>"
+                f"<td>{_esc(p['stop_info'])}<div class=\"sub\">{_esc(p['size_info'])}</div><div class=\"sub\">{_esc(p['targets_info'])}</div></td>"
                 f"<td class=\"wrap\">{ord_col}</td>"
                 f"<td class=\"wrap\">{_esc(note_text)}</td>"
                 "</tr>"
@@ -366,7 +371,7 @@ def render_page(data: dict, filters: dict) -> str:
         picks_section = (
             "<table><thead><tr>"
             "<th>Ticker</th><th>Pass</th><th>Track</th><th>Price</th><th>Gap / 3D</th>"
-            "<th>Bias</th><th>AI Eval</th><th>Stop / Size</th><th>Order</th><th>Notes &amp; Catalyst</th>"
+            "<th>Bias</th><th>AI Eval</th><th>Stop / Size / Targets</th><th>Order</th><th>Notes &amp; Catalyst</th>"
             "</tr></thead><tbody>"
             + ("".join(pick_rows) if pick_rows else '<tr><td colspan="10" class="muted">No stock picks match filter</td></tr>')
             + "</tbody></table>"
@@ -488,9 +493,18 @@ def create_app_handler(db_path: str):
                 return
 
             filters = parse_filters(parsed.query)
-            conn = open_db(db_path)
+            if not os.path.exists(db_path):
+                conn = open_db(db_path)
+            else:
+                conn = sqlite3.connect(db_path, timeout=10.0)
+                conn.row_factory = sqlite3.Row
             try:
-                data = query_dashboard(conn, filters)
+                try:
+                    data = query_dashboard(conn, filters)
+                except sqlite3.OperationalError:
+                    conn.close()
+                    conn = open_db(db_path)
+                    data = query_dashboard(conn, filters)
                 body = render_page(data, filters).encode("utf-8")
             finally:
                 conn.close()

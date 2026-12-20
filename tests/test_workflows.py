@@ -49,6 +49,19 @@ class TestWorkflows(unittest.TestCase):
                     self.assertIn("log_run.py", cmd)
                     self.assertIn("--payload-b64", cmd)
 
+                self.assertIn(
+                    "--rows-file /tmp/aziz_premarket_rows.json",
+                    nodes_by_name["Log Pre-Market"]["parameters"]["command"],
+                )
+                self.assertIn(
+                    "--rows-file /tmp/aziz_open_rows.json",
+                    nodes_by_name["Log 9:35 Refresh"]["parameters"]["command"],
+                )
+                self.assertIn(
+                    "isExecuted",
+                    nodes_by_name["Log AI & Pre-Market Telegram"]["parameters"]["command"],
+                )
+
                 telegram_nodes = [
                     n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.telegram"
                 ]

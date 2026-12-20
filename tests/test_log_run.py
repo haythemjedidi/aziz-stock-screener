@@ -169,3 +169,107 @@ class TestLogRun(unittest.TestCase):
         conn.close()
         self.assertEqual(order_row, ("submitted", "abc-123"))
         self.assertEqual(err_row, ("Execute Paper Bracket Order", "Error: 'quote' $(danger) \nLine 2"))
+
+    def test_order_fallback_is_not_submitted_when_detail_empty(self):
+        handle_event(
+            self.db_path,
+            "log-open",
+            {
+                "run_date": "2026-12-19",
+                "execution_id": "68",
+                "rows": [{"Ticker": "MCHP", "Bias": "LONG (Buy)", "Notes": "In Play"}],
+                "has_actionable": True,
+            },
+        )
+        handle_event(
+            self.db_path,
+            "log-order",
+            {
+                "run_date": "2026-12-19",
+                "execution_id": "68",
+                "ticker": "MCHP",
+                "order_detail": "",
+            },
+        )
+        conn = sqlite3.connect(self.db_path)
+        action = conn.execute(
+            "SELECT order_action FROM stock_picks WHERE ticker='MCHP' AND pass_type='09:35 ET'"
+        ).fetchone()[0]
+        conn.close()
+        self.assertNotEqual(action, "submitted")
+        self.assertEqual(action, "error")
+
+    def test_parse_ai_markdown_discarded_and_zero_match_fallback(self):
+        decisions_md = parse_ai_decisions(
+            "### Top Picks\n1) **BB** - earnings\n### **Discarded:**\n* **MCHP** - drift",
+            ["BB", "MCHP"],
+        )
+        self.assertEqual(decisions_md["BB"][0], "kept")
+        self.assertEqual(decisions_md["MCHP"][0], "discarded")
+
+        decisions_unparsed = parse_ai_decisions(
+            "I could not complete the analysis right now.",
+            ["BB", "MCHP"],
+        )
+        self.assertEqual(decisions_unparsed["BB"][0], "not_run")
+        self.assertEqual(decisions_unparsed["MCHP"][0], "not_run")
+
+    def test_mismatched_execution_id_does_not_overwrite_earlier_run(self):
+        run1 = handle_event(
+            self.db_path,
+            "log-premarket",
+            {
+                "run_date": "2026-12-19",
+                "execution_id": "66",
+                "rows": [{"Ticker": "BB", "Bias": "WATCH / WAIT", "Notes": "In Play"}],
+                "has_candidates": True,
+            },
+        )
+        run2 = handle_event(
+            self.db_path,
+            "log-ai",
+            {
+                "run_date": "2026-12-19",
+                "execution_id": "99",
+                "ai_output": "1) BB - kept",
+                "telegram_status": "success",
+            },
+        )
+        self.assertNotEqual(run1, run2)
+        conn = sqlite3.connect(self.db_path)
+        dec1 = conn.execute(
+            "SELECT ai_decision FROM stock_picks WHERE run_id=?", (run1,)
+        ).fetchone()[0]
+        conn.close()
+        self.assertIsNone(dec1)
+
+    def test_rows_file_cli_option(self):
+        rows_file = os.path.join(self.tmp.name, "rows.json")
+        with open(rows_file, "w", encoding="utf-8") as fh:
+            json.dump([{"Ticker": "NVDA", "Bias": "LONG (Buy)", "Notes": "In Play"}], fh)
+        b64 = base64.b64encode(
+            json.dumps({"run_date": "2026-12-20", "execution_id": "80", "has_candidates": True}).encode()
+        ).decode()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "scripts/log_run.py",
+                "log-premarket",
+                "--db",
+                self.db_path,
+                "--payload-b64",
+                b64,
+                "--rows-file",
+                rows_file,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.returncode, 0)
+        conn = sqlite3.connect(self.db_path)
+        row = conn.execute(
+            "SELECT ticker, bias FROM stock_picks WHERE run_date='2026-12-20'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(row, ("NVDA", "LONG (Buy)"))

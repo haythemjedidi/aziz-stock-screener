@@ -1,9 +1,13 @@
 import os
 import tempfile
+import threading
 import unittest
+import unittest.mock
+from urllib.request import urlopen
 
 from scripts.log_run import handle_event, init_db
-from n8n.ui.server import parse_filters, query_dashboard, render_page
+from n8n.ui.server import create_app_handler, parse_filters, query_dashboard, render_page
+from http.server import ThreadingHTTPServer
 
 
 class TestLogUI(unittest.TestCase):
@@ -117,3 +121,59 @@ class TestLogUI(unittest.TestCase):
         conn.close()
         self.assertNotIn("<script>alert", html_out)
         self.assertIn("&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;", html_out)
+
+    def test_renders_targets_and_both_message_and_error_detail(self):
+        handle_event(
+            self.db_path,
+            "log-open",
+            {
+                "run_date": "2026-12-20",
+                "execution_id": "71",
+                "rows": [
+                    {
+                        "Ticker": "TSLA",
+                        "Bias": "SHORT",
+                        "VWAP Stop (Risk/sh)": "$250.05 ($1.00)",
+                        "Size": "2,000 sh",
+                        "2:1 / 3:1 Targets": "$248.05 / $247.05 [3R > Full ATR]",
+                        "Notes": "In Play",
+                    }
+                ],
+                "has_actionable": True,
+            },
+        )
+        handle_event(
+            self.db_path,
+            "log-order",
+            {
+                "run_date": "2026-12-20",
+                "execution_id": "71",
+                "ticker": "TSLA",
+                "order_action": "submitted",
+                "order_detail": "PAPER ORDER SUBMITTED! Order ID: short-99",
+                "error_detail": "WARNING: short TP warning",
+            },
+        )
+        conn = init_db(self.db_path)
+        f = parse_filters("")
+        html_out = render_page(query_dashboard(conn, f), f)
+        conn.close()
+        self.assertIn("Stop / Size / Targets", html_out)
+        self.assertIn("$248.05 / $247.05 [3R &gt; Full ATR]", html_out)
+        self.assertIn("PAPER ORDER SUBMITTED! Order ID: short-99", html_out)
+        self.assertIn("WARNING: short TP warning", html_out)
+
+    def test_http_get_works_read_only_without_per_request_ddl(self):
+        init_db(self.db_path).close()
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), create_app_handler(self.db_path))
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with unittest.mock.patch("n8n.ui.server.open_db", side_effect=AssertionError("open_db called on GET")):
+                with urlopen(f"http://127.0.0.1:{srv.server_address[1]}/") as resp:
+                    self.assertEqual(resp.status, 200)
+                    body = resp.read().decode("utf-8")
+                    self.assertIn("No matching runs", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
