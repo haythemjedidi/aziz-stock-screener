@@ -68,3 +68,9 @@ If you want zero LLM usage and pure Python output:
 - Days with zero qualifying candidates stop at `Has Pre-Market Candidates?` with **0 LLM tokens** spent.
 - **Shorting is disabled by default:** `scan_gappers.py` filters out short setups and `place_order.py` blocks short orders unless `--allow-short` is passed. To enable shorting in n8n, add `--allow-short` to `Run Pre-Market Scan`, `Refresh Finalists (5m OR & ATR Check)`, and `Execute Paper Bracket Order`.
 - `Execute Paper Bracket Order` runs `place_order.py` with `--execute`, automatically submitting a **paper-trading** bracket order (`paper=True` in `scripts/place_order.py`) when an actionable 09:35 ET setup is found. Remove `--execute` from that node if you prefer manual dry-run previews first.
+
+## SQLite Run Logs & HTML Filter UI (Port 5680)
+
+- `n8n/docker-compose.yml` mounts `./logs:/workspace/logs:rw` into both `n8n` and the `screener-ui` service (`python:3.12-alpine`, running as `1000:1000`).
+- Workflow checkpoints and `Error Trigger` events call `scripts/log_run.py` (non-fatal `continueRegularOutput`) to record `runs`, `node_events`, and `stock_picks` (including `--all` `FILTERED OUT` rows and rejection notes) into `n8n/logs/screener_logs.db`.
+- Open `http://localhost:5680/` (or `http://user-hp-pc:5680/` over Tailscale) to filter runs by date range, pass (`08:45 ET`, `09:35 ET`, `error`), node status, bias, outcome, and stock ticker checkboxes.
