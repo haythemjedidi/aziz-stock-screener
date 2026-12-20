@@ -495,7 +495,8 @@
   "active": true,
   "settings": {
     "executionOrder": "v1",
-    "binaryMode": "separate"
+    "binaryMode": "separate",
+    "timezone": "America/New_York"
   },
   "versionId": "81454f7a-88c1-4dd0-a601-1bb7c632d149",
   "meta": {
