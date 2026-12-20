@@ -133,7 +133,7 @@
     },
     {
       "parameters": {
-        "chatId": "{{ $env.TELEGRAM_CHAT_ID }} ",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }} ",
         "text": "={{ $json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary }}",
         "additionalFields": {}
       },
@@ -247,7 +247,7 @@
     },
     {
       "parameters": {
-        "chatId": "{{ $env.TELEGRAM_CHAT_ID }} ",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }} ",
         "text": "={{ $('Evaluate 9:35 Setups').item.json.openSummary + '\\n\\n' + $json.stdout }}",
         "additionalFields": {}
       },
@@ -289,7 +289,7 @@
     },
     {
       "parameters": {
-        "chatId": "{{ $env.TELEGRAM_CHAT_ID }} ",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }} ",
         "text": "={{ $json.deterministicSummary }}",
         "additionalFields": {}
       },
@@ -311,7 +311,7 @@
     },
     {
       "parameters": {
-        "chatId": "{{ $env.TELEGRAM_CHAT_ID }} ",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }} ",
         "text": "={{ $json.openSummary }}",
         "additionalFields": {}
       },
