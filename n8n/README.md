@@ -84,4 +84,4 @@ Run point-in-time historical simulations inside the `n8n` container (defaults to
 docker exec n8n python3 /workspace/aziz-stock-screener/scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18
 ```
 
-Pass `--csv /workspace/logs/backtest.csv` or `--db /workspace/logs/backtest_logs.db` to export results without touching live `screener_logs.db`.
+Pass `--csv /workspace/logs/backtest.csv` or `--db /workspace/logs/backtest_logs.db` to export results without touching live `screener_logs.db`. Detailed execution logs stream live to `stderr` (`-v`/`--verbose` for per-ticker debug lines, `-q`/`--quiet` for warnings only) and automatically save to `/workspace/logs/backtest_YYYYMMDD_HHMMSS.log` (override with `--log-file`, disable with `--no-log-file`).

@@ -15,6 +15,8 @@ from alpaca.data.enums import DataFeed
 from scripts.backtest import (
     build_arg_parser,
     compute_portfolio_metrics,
+    configure_logging,
+    default_log_path,
     evaluate_candidates_at_time,
     evaluate_with_deepseek,
     fetch_bars_batched,
@@ -514,7 +516,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
         }
         with patch("scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
             "scripts.backtest.run_backtest", return_value=fake_result
-        ), patch("sys.argv", ["backtest.py", "--start", "2026-12-17", "--end", "2026-12-18", "--json"]):
+        ), patch("sys.argv", ["backtest.py", "--start", "2026-12-17", "--end", "2026-12-18", "--json", "--no-log-file"]):
             from io import StringIO
             buf = StringIO()
             with patch("sys.stdout", buf):
@@ -727,3 +729,108 @@ class TestBacktestReviewFixes(unittest.TestCase):
         client.get_stock_bars.side_effect = [spy_resp]
         days = get_trading_days(client, date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP)
         self.assertEqual(days, [date(2026, 12, 17)])
+
+
+class TestBacktestLogging(unittest.TestCase):
+    def test_logging_cli_flags_and_default_log_path(self):
+        parser = build_arg_parser()
+        args_default = parser.parse_args(["--start", "2026-12-17", "--end", "2026-12-18"])
+        self.assertEqual(args_default.log_file, "")
+        self.assertFalse(args_default.no_log_file)
+        self.assertFalse(args_default.verbose)
+        self.assertFalse(args_default.quiet)
+
+        args_custom = parser.parse_args(
+            ["--log-file", "/tmp/bt.log", "--verbose", "--quiet", "--no-log-file"]
+        )
+        self.assertEqual(args_custom.log_file, "/tmp/bt.log")
+        self.assertTrue(args_custom.no_log_file)
+        self.assertTrue(args_custom.verbose)
+        self.assertTrue(args_custom.quiet)
+
+        p = default_log_path(datetime(2026, 12, 21, 16, 30, 5, tzinfo=ET_TZ))
+        self.assertTrue(p.endswith("backtest_20261221_163005.log"))
+
+    def test_live_stderr_and_file_log_capture_progression_and_summary(self):
+        from io import StringIO
+
+        prior_dates = [date(2026, 11, 20) + timedelta(days=i) for i in range(25)]
+        daily_rows, daily_idx = [], []
+        for d_i in prior_dates + [date(2026, 12, 18)]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": 502.0, "low": 499.0, "close": 501.0, "volume": 50_000_000})
+            daily_idx.append(("MCHP", ts))
+            daily_rows.append({"open": 59.0, "high": 61.0, "low": 58.5, "close": 60.0, "volume": 2_000_000})
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+        min_df = _make_minute_df(
+            {
+                "MCHP": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 62.5, 63.2, 62.4, 63.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 63.0, 63.3, 62.9, 63.2, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 63.2, 63.4, 63.1, 63.35, 20000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 63.35, 65.50, 63.30, 65.00, 20000),
+                ]
+            }
+        )
+
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            req_syms = list(req.symbol_or_symbols)
+            if str(req.timeframe).endswith("Day"):
+                resp.df = daily_df[daily_df.index.get_level_values(0).isin(req_syms)]
+            else:
+                sub = min_df[min_df.index.get_level_values(0).isin(req_syms)]
+                ts_idx = sub.index.get_level_values(1).tz_convert("UTC")
+                s_ts = pd.Timestamp(req.start)
+                e_ts = pd.Timestamp(req.end)
+                start_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                end_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                resp.df = sub[(ts_idx >= start_utc) & (ts_idx <= end_utc)]
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = os.path.join(tmpdir, "nested", "run.log")
+            err_buf = StringIO()
+            out_buf = StringIO()
+            try:
+                with patch("scripts.backtest.get_clients", return_value=(MagicMock(), data_client, MagicMock())), patch(
+                    "scripts.backtest.resolve_scan_symbols", return_value=["MCHP"]
+                ), patch(
+                    "sys.argv",
+                    [
+                        "backtest.py",
+                        "--start",
+                        "2026-12-18",
+                        "--end",
+                        "2026-12-18",
+                        "--log-file",
+                        log_path,
+                        "--json",
+                    ],
+                ), patch("sys.stderr", err_buf), patch("sys.stdout", out_buf):
+                    main()
+
+                # stdout stays strictly valid JSON while stderr received live INFO progress
+                parsed = json.loads(out_buf.getvalue())
+                self.assertEqual(parsed["summary"]["trades"], 1)
+                stderr_text = err_buf.getvalue()
+                self.assertIn("[1/1] 2026-12-18", stderr_text)
+                self.assertIn("08:45 ET", stderr_text)
+                self.assertIn("09:35 ET", stderr_text)
+                self.assertIn("MCHP", stderr_text)
+
+                self.assertTrue(os.path.exists(log_path))
+                with open(log_path, "r", encoding="utf-8") as fh:
+                    file_text = fh.read()
+                self.assertIn("[1/1] 2026-12-18", file_text)
+                self.assertIn("[DEBUG]", file_text)
+                self.assertIn("Win Rate", file_text)
+            finally:
+                configure_logging(log_file=None, verbose=False, quiet=False)

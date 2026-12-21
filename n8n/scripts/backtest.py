@@ -10,6 +10,7 @@ point-in-time using Alpaca historical bars and bounded Alpaca news.
 import argparse
 import csv
 import json
+import logging
 import math
 import os
 import sys
@@ -46,6 +47,60 @@ from scripts.scan_gappers import (
 
 ET_TZ = ZoneInfo("America/New_York")
 BARS_BATCH_SIZE = 200
+logger = logging.getLogger("backtest")
+
+
+def default_log_path(now: datetime | None = None) -> str:
+    """Returns default `.log` file path in `/workspace/logs` (Docker) or `n8n/logs`."""
+    stamp = (now or datetime.now(ET_TZ)).strftime("%Y%m%d_%H%M%S")
+    filename = f"backtest_{stamp}.log"
+    if os.path.isdir("/workspace/logs") and os.access("/workspace/logs", os.W_OK):
+        return os.path.join("/workspace/logs", filename)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(repo_root, "n8n", "logs", filename)
+
+
+def configure_logging(
+    log_file: str | None = None,
+    verbose: bool = False,
+    quiet: bool = False,
+) -> tuple[logging.Logger, str | None]:
+    """Configures live stderr logging and optional DEBUG-level `.log` file output."""
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+
+    console_level = logging.WARNING if quiet else (logging.DEBUG if verbose else logging.INFO)
+    console_handler = logging.StreamHandler(sys.stderr)
+    console_handler.setLevel(console_level)
+    console_handler.setFormatter(
+        logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+    )
+    logger.addHandler(console_handler)
+
+    resolved_path: str | None = None
+    if log_file:
+        try:
+            parent = os.path.dirname(os.path.abspath(log_file))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            file_handler = logging.FileHandler(log_file, encoding="utf-8")
+            file_handler.setLevel(logging.DEBUG)
+            file_handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+            )
+            logger.addHandler(file_handler)
+            resolved_path = log_file
+        except OSError as exc:
+            logger.warning("Could not open log file %s (%s); logging to stderr only.", log_file, exc)
+
+    return logger, resolved_path
 
 
 def _ensure_et_index(df: pd.DataFrame) -> pd.DataFrame:
@@ -74,8 +129,11 @@ def fetch_bars_batched(
     if not symbols:
         return pd.DataFrame()
     dfs = []
+    total_batches = (len(symbols) + batch_size - 1) // batch_size
+    tf_label = getattr(timeframe, "value", str(timeframe))
     for i in range(0, len(symbols), batch_size):
         batch = symbols[i : i + batch_size]
+        batch_num = (i // batch_size) + 1
         try:
             df_batch = data_client.get_stock_bars(
                 StockBarsRequest(
@@ -88,8 +146,12 @@ def fetch_bars_batched(
             ).df
             if not df_batch.empty:
                 dfs.append(df_batch)
+            if total_batches > 1 and (batch_num == 1 or batch_num % 5 == 0 or batch_num == total_batches):
+                logger.info("Fetching %s bars: batch %d/%d (%d symbols)", tf_label, batch_num, total_batches, len(batch))
+            else:
+                logger.debug("Fetched %s bars: batch %d/%d (%d rows)", tf_label, batch_num, total_batches, len(df_batch))
         except Exception as exc:
-            print(f"[Warning] Backtest bars batch {i} failed: {exc}", file=sys.stderr)
+            logger.warning("Backtest bars batch %d/%d failed: %s", batch_num, total_batches, exc)
     return pd.concat(dfs) if dfs else pd.DataFrame()
 
 
@@ -479,7 +541,7 @@ def fetch_historical_news(
                     if formatted not in headlines_by_sym[sym]:
                         headlines_by_sym[sym].append(formatted)
     except Exception as exc:
-        print(f"[Warning] Historical news fetch failed: {exc}", file=sys.stderr)
+        logger.warning("Historical news fetch failed: %s", exc)
 
     return {
         sym: (" // ".join(items) if items else "No 72h Alpaca headline")
@@ -497,7 +559,7 @@ def evaluate_with_deepseek(
     if not tickers:
         return {}, ""
     if not api_key:
-        print("[Warning] DEEPSEEK_API_KEY not set; skipping AI filter.", file=sys.stderr)
+        logger.warning("DEEPSEEK_API_KEY not set; skipping AI filter.")
         return {t: ("not_run", "") for t in tickers}, ""
 
     system_prompt = (
@@ -533,7 +595,7 @@ def evaluate_with_deepseek(
         ai_text = parsed["choices"][0]["message"]["content"]
         return parse_ai_decisions(ai_text, tickers), ai_text
     except Exception as exc:
-        print(f"[Warning] DeepSeek evaluation failed ({exc}); keeping watchlist.", file=sys.stderr)
+        logger.warning("DeepSeek evaluation failed (%s); keeping watchlist.", exc)
         return {t: ("not_run", "") for t in tickers}, ""
 
 
@@ -575,9 +637,24 @@ def run_backtest(
     db_path: str = "",
 ) -> dict:
     """Runs the historical two-pass simulation over `[start_date, end_date]`."""
+    logger.info(
+        "Backtest start: %s to %s | equity=$%s | risk=%.2f%% | rr=%.2f | spus=%s | allow_short=%s | use_ai=%s | price_filter=%s | compound=%s",
+        start_date.isoformat(),
+        end_date.isoformat(),
+        f"{starting_equity:,.2f}",
+        risk_pct,
+        rr,
+        spus_only,
+        allow_short,
+        use_ai,
+        enforce_price_filter,
+        compound,
+    )
     symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only)
     trading_days = get_trading_days(data_client, start_date, end_date, feed)
+    logger.info("Universe: %d symbol(s) | Trading days: %d", len(symbols), len(trading_days))
     if not symbols or not trading_days:
+        logger.warning("Empty symbol universe or trading-day calendar; skipping simulation.")
         summary = compute_portfolio_metrics([], starting_equity)
         if csv_path:
             _write_trades_csv(csv_path, [])
@@ -596,7 +673,7 @@ def run_backtest(
     equity = float(starting_equity)
     trades: list[dict] = []
 
-    for trade_date in trading_days:
+    for day_idx, trade_date in enumerate(trading_days, start=1):
         sim_equity = equity if compound else float(starting_equity)
         buying_power = sim_equity * 4.0
         max_dollar_risk = sim_equity * (risk_pct / 100.0)
@@ -621,7 +698,24 @@ def run_backtest(
             minute_fetch_syms.append(sym)
 
         if not minute_fetch_syms:
+            logger.info(
+                "[%d/%d] %s | 0/%d symbol(s) passed daily pre-filter (skipped)",
+                day_idx,
+                len(trading_days),
+                trade_date.isoformat(),
+                len(daily_by_sym),
+            )
             continue
+
+        logger.info(
+            "[%d/%d] %s | %d/%d symbol(s) passed daily pre-filter (sim_equity=$%s)",
+            day_idx,
+            len(trading_days),
+            trade_date.isoformat(),
+            len(minute_fetch_syms),
+            len(daily_by_sym),
+            f"{sim_equity:,.2f}",
+        )
 
         day_start = datetime.combine(trade_date, time(4, 0), tzinfo=ET_TZ)
         day_end = datetime.combine(trade_date, time(15, 59), tzinfo=ET_TZ)
@@ -645,6 +739,23 @@ def run_backtest(
         ]
         watchlist_rows = pm_candidates[:5]
         watchlist_syms = [r["Ticker"] for r in watchlist_rows]
+        logger.info(
+            "  08:45 ET | %d candidate(s) | Watchlist: %s",
+            len(pm_candidates),
+            ", ".join(watchlist_syms) if watchlist_syms else "none",
+        )
+        for row in watchlist_rows:
+            logger.debug(
+                "    PM %s | %s | Gap=%.2f%% 3D=%.2f%% Vol=%s Price=$%.2f VWAP=$%.2f Bias=%s",
+                row["Ticker"],
+                row["Track"],
+                row["Gap %"],
+                row["3D Move %"],
+                row["PM Vol"],
+                row["Price"],
+                row["VWAP"],
+                row["Bias"],
+            )
 
         if db_path:
             handle_event(
@@ -672,6 +783,19 @@ def run_backtest(
                 watchlist_rows, deepseek_api_key, model=deepseek_model
             )
             kept = [t for t in watchlist_syms if ai_decisions.get(t, ("not_run", ""))[0] == "kept"]
+            disc = [t for t in watchlist_syms if ai_decisions.get(t, ("not_run", ""))[0] == "discarded"]
+            with_news = sum(
+                1 for v in news_map.values() if v and v != "No 72h Alpaca headline"
+            )
+            logger.info(
+                "  AI Filter | headlines=%d/%d | kept=%s | discarded=%s",
+                with_news,
+                len(watchlist_rows),
+                ", ".join(kept) if kept else "none",
+                ", ".join(disc) if disc else "none",
+            )
+            for t, (dec, note) in ai_decisions.items():
+                logger.debug("    AI %s -> %s (%s)", t, dec, note)
             if kept:
                 watchlist_syms = kept
             elif any(v[0] == "discarded" for v in ai_decisions.values()):
@@ -714,6 +838,20 @@ def run_backtest(
             for r in open_rows
             if r["Bias"] in ("LONG (Buy)", "SHORT", "EXTREME REVERSAL SHORT")
         ]
+        logger.info(
+            "  09:35 ET | %d actionable | Top: %s",
+            len(actionable),
+            actionable[0]["Ticker"] if actionable else "none",
+        )
+        for row in open_rows:
+            logger.debug(
+                "    OR %s | Price=$%.2f VWAP=$%.2f Bias=%s | %s",
+                row["Ticker"],
+                row["Price"],
+                row["VWAP"],
+                row["Bias"],
+                row.get("Notes", ""),
+            )
 
         if db_path:
             handle_event(
@@ -761,6 +899,22 @@ def run_backtest(
 
         if sim["status"] in ("win", "loss", "eod_close"):
             equity += sim["pnl"]
+
+        exit_str = f"${sim['exit_price']:.2f}" if sim["exit_price"] is not None else "n/a"
+        pnl_str = f"{'-' if sim['pnl'] < 0 else '+'}${abs(sim['pnl']):,.2f}"
+        logger.info(
+            "  Trade    | %s %s qty=%d entry=$%.2f stop=$%.2f exit=%s status=%s pnl=%s (%+.2fR) | equity=$%s",
+            sim["ticker"],
+            sim["side"].upper(),
+            sim["qty"],
+            sim["entry_price"],
+            sim["stop_price"],
+            exit_str,
+            sim["status"].upper(),
+            pnl_str,
+            sim["r_multiple"],
+            f"{equity:,.2f}",
+        )
 
         if db_path:
             order_action = "skipped" if sim["status"] in ("no_fill", "invalid") else "dry_run"
@@ -842,6 +996,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON report")
     parser.add_argument("--csv", default="", help="Optional path to write per-trade CSV")
     parser.add_argument("--db", default="", help="Optional SQLite DB path (separate from live logs)")
+    parser.add_argument(
+        "--log-file",
+        default="",
+        help="Optional path to write detailed run log (default: /workspace/logs or n8n/logs).",
+    )
+    parser.add_argument(
+        "--no-log-file",
+        action="store_true",
+        help="Disable writing a .log file for this run.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print DEBUG-level per-ticker details to stderr.",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress INFO progress on stderr (still logs to file).",
+    )
     return parser
 
 
@@ -859,6 +1035,15 @@ def main() -> None:
     if args.use_ai and not deepseek_key:
         print("Error: DEEPSEEK_API_KEY is required when --use-ai is enabled.", file=sys.stderr)
         sys.exit(1)
+
+    selected_log_path = None if args.no_log_file else (args.log_file or default_log_path())
+    _, active_log_path = configure_logging(
+        log_file=selected_log_path,
+        verbose=args.verbose,
+        quiet=args.quiet,
+    )
+    if active_log_path:
+        logger.info("Log file: %s", active_log_path)
 
     trading_client, data_client, news_client = get_clients()
     feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
@@ -886,23 +1071,39 @@ def main() -> None:
         db_path=args.db,
     )
 
+    s = result["summary"]
+    pf_display = "inf" if s["profit_factor"] is None else s["profit_factor"]
+    summary_lines = [
+        f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})",
+        f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}",
+        f"Starting Equity: ${s['starting_equity']:,.2f}",
+        f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)",
+        (
+            f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | "
+            f"No-Fills: {s['no_fills']} | Invalid: {s['invalid']}"
+        ),
+        f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display}",
+        f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%",
+    ]
+    for line in summary_lines:
+        logger.debug("Summary | %s", line)
+    if active_log_path:
+        logger.debug("Saved log: %s", active_log_path)
+
     if args.json_output:
+        logger.info(
+            "Finished | signals=%d trades=%d win_rate=%.2f%% ending_equity=$%s",
+            s["signals"],
+            s["trades"],
+            s["win_rate_pct"],
+            f"{s['ending_equity']:,.2f}",
+        )
         print(json.dumps(result, indent=2, allow_nan=False))
         return
 
-    s = result["summary"]
-    pf_display = "inf" if s["profit_factor"] is None else s["profit_factor"]
     print("\n=== BACKTEST SUMMARY ===")
-    print(f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})")
-    print(f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}")
-    print(f"Starting Equity: ${s['starting_equity']:,.2f}")
-    print(f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)")
-    print(
-        f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | "
-        f"No-Fills: {s['no_fills']} | Invalid: {s['invalid']}"
-    )
-    print(f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display}")
-    print(f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%")
+    for line in summary_lines:
+        print(line)
     print("========================\n")
     if result["trades"]:
         print(pd.DataFrame(result["trades"]).to_markdown(index=False))
