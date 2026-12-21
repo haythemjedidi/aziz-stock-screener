@@ -216,3 +216,12 @@ class TestScanGappersSpus(unittest.TestCase):
             )
         self.assertTrue(df.empty)
         data_client.get_stock_snapshot.assert_not_called()
+
+    def test_format_dataframe_table_falls_back_when_tabulate_missing(self):
+        import pandas as pd
+
+        df = pd.DataFrame([{"Ticker": "MCHP", "Price": 63.35}])
+        with patch.object(pd.DataFrame, "to_markdown", side_effect=ImportError("no tabulate")):
+            out = scan_gappers.format_dataframe_table(df)
+        self.assertIn("MCHP", out)
+        self.assertIn("63.35", out)

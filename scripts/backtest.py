@@ -41,6 +41,7 @@ from scripts.scan_gappers import (
     STOP_BUFFER,
     calculate_daily_metrics,
     calculate_trade_plan,
+    format_dataframe_table,
     get_clients,
     resolve_scan_symbols,
 )
@@ -1106,7 +1107,7 @@ def main() -> None:
         print(line)
     print("========================\n")
     if result["trades"]:
-        print(pd.DataFrame(result["trades"]).to_markdown(index=False))
+        print(format_dataframe_table(pd.DataFrame(result["trades"])))
 
 
 if __name__ == "__main__":

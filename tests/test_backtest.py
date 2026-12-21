@@ -834,3 +834,45 @@ class TestBacktestLogging(unittest.TestCase):
                 self.assertIn("Win Rate", file_text)
             finally:
                 configure_logging(log_file=None, verbose=False, quiet=False)
+
+    def test_main_falls_back_to_plain_table_when_tabulate_missing(self):
+        from io import StringIO
+
+        fake_result = {
+            "summary": compute_portfolio_metrics(
+                [{"status": "win", "pnl": 4000.0, "r_multiple": 2.0}], 100000.0
+            ),
+            "trades": [
+                {
+                    "date": "2026-12-18",
+                    "ticker": "MCHP",
+                    "side": "long",
+                    "entry_price": 63.35,
+                    "stop_price": 62.95,
+                    "target_price": 64.15,
+                    "qty": 5000,
+                    "exit_price": 64.15,
+                    "status": "win",
+                    "pnl": 4000.0,
+                    "r_multiple": 2.0,
+                }
+            ],
+        }
+        out_buf = StringIO()
+        err_buf = StringIO()
+        try:
+            with patch("scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
+                "scripts.backtest.run_backtest", return_value=fake_result
+            ), patch(
+                "pandas.DataFrame.to_markdown", side_effect=ImportError("Missing optional dependency 'tabulate'")
+            ), patch(
+                "sys.argv",
+                ["backtest.py", "--start", "2026-12-18", "--end", "2026-12-18", "--no-log-file"],
+            ), patch("sys.stdout", out_buf), patch("sys.stderr", err_buf):
+                main()
+            stdout_text = out_buf.getvalue()
+            self.assertIn("=== BACKTEST SUMMARY ===", stdout_text)
+            self.assertIn("MCHP", stdout_text)
+            self.assertIn("64.15", stdout_text)
+        finally:
+            configure_logging(log_file=None, verbose=False, quiet=False)

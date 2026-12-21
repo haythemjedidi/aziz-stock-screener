@@ -586,6 +586,14 @@ def scan_market(
     return pd.DataFrame(rows)
 
 
+def format_dataframe_table(df: pd.DataFrame) -> str:
+    """Formats a DataFrame as Markdown when tabulate is available, or plain text otherwise."""
+    try:
+        return df.to_markdown(index=False)
+    except ImportError:
+        return df.to_string(index=False)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Andrew Aziz Alpaca Screener with 72h News, % Risk & ATR Check")
     parser.add_argument(
@@ -689,7 +697,7 @@ def main():
     if args.json_output:
         print(json.dumps(df[cols].to_dict(orient="records"), indent=2))
     else:
-        print(df[cols].to_markdown(index=False))
+        print(format_dataframe_table(df[cols]))
 
 
 if __name__ == "__main__":
