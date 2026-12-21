@@ -7,21 +7,28 @@ Reconstructs 08:45 ET pre-market scans, optional DeepSeek catalyst filtering,
 point-in-time using Alpaca historical bars and bounded Alpaca news.
 """
 
+import argparse
+import csv
+import json
 import math
 import os
 import sys
+import urllib.request
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from alpaca.data.requests import StockBarsRequest
+from alpaca.data.enums import DataFeed
+from alpaca.data.requests import NewsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
 if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from scripts.log_run import handle_event, parse_ai_decisions
 from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
 from scripts.scan_gappers import (
+    DEFAULT_RISK_PCT,
     MAX_PRICE,
     MIN_3D_MOVE_PCT,
     MIN_ATR,
@@ -33,6 +40,7 @@ from scripts.scan_gappers import (
     STOP_BUFFER,
     calculate_daily_metrics,
     calculate_trade_plan,
+    get_clients,
     resolve_scan_symbols,
 )
 
@@ -428,3 +436,466 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
         "profit_factor": profit_factor,
         "max_drawdown_pct": round(max_dd_pct, 2),
     }
+
+
+def fetch_historical_news(
+    news_client,
+    symbols: list[str],
+    as_of_et: datetime,
+    max_per_ticker: int = 2,
+) -> dict[str, str]:
+    """Fetches point-in-time Alpaca news headlines bounded strictly at `as_of_et`."""
+    if not symbols:
+        return {}
+    start_et = as_of_et - timedelta(hours=72)
+    headlines_by_sym: dict[str, list[str]] = {sym: [] for sym in symbols}
+
+    try:
+        req = NewsRequest(
+            symbols=",".join(symbols),
+            start=start_et,
+            end=as_of_et,
+            limit=50,
+            sort="desc",
+        )
+        news_set = news_client.get_news(req)
+        articles = (
+            news_set.data.get("news", [])
+            if hasattr(news_set, "data") and isinstance(news_set.data, dict)
+            else getattr(news_set, "news", [])
+        )
+        for article in articles:
+            art_symbols = getattr(article, "symbols", []) or []
+            headline = (getattr(article, "headline", "") or "").strip().replace("|", "-")
+            created_at = getattr(article, "created_at", None)
+            time_tag = created_at.strftime("%m/%d %H:%M") if created_at else ""
+            if not headline:
+                continue
+            formatted = f"[{time_tag} UTC] {headline}" if time_tag else headline
+            for sym in art_symbols:
+                if sym in headlines_by_sym and len(headlines_by_sym[sym]) < max_per_ticker:
+                    if formatted not in headlines_by_sym[sym]:
+                        headlines_by_sym[sym].append(formatted)
+    except Exception as exc:
+        print(f"[Warning] Historical news fetch failed: {exc}", file=sys.stderr)
+
+    return {
+        sym: (" // ".join(items) if items else "No 72h Alpaca headline")
+        for sym, items in headlines_by_sym.items()
+    }
+
+
+def evaluate_with_deepseek(
+    candidates: list[dict],
+    api_key: str,
+    model: str = "deepseek-chat",
+) -> tuple[dict[str, tuple[str, str]], str]:
+    """Runs point-in-time DeepSeek catalyst filtering without SearXNG or look-ahead knowledge."""
+    tickers = [str(c.get("Ticker") or "").upper() for c in candidates if c.get("Ticker")]
+    if not tickers:
+        return {}, ""
+    if not api_key:
+        print("[Warning] DEEPSEEK_API_KEY not set; skipping AI filter.", file=sys.stderr)
+        return {t: ("not_run", "") for t in tickers}, ""
+
+    system_prompt = (
+        "You are an Andrew Aziz Stocks in Play analyst in a historical backtest.\n"
+        "1. Judge ONLY from the provided JSON fields and '72h Catalyst Headlines' — never use outside memory of future events.\n"
+        "2. If a ticker shows 'No 72h Alpaca headline', do NOT discard it for missing news alone; evaluate its technical gap/3D/RVOL setup.\n"
+        "3. Only discard a ticker if its headlines clearly show slow drift or non-catalyst noise.\n"
+        "4. List the top 2-3 kept tickers first, then a 'Discarded:' section listing any rejected tickers."
+    )
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(candidates, indent=2)},
+            ],
+        }
+    ).encode("utf-8")
+
+    try:
+        req = urllib.request.Request(
+            "https://api.deepseek.com/chat/completions",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+        ai_text = parsed["choices"][0]["message"]["content"]
+        return parse_ai_decisions(ai_text, tickers), ai_text
+    except Exception as exc:
+        print(f"[Warning] DeepSeek evaluation failed ({exc}); keeping watchlist.", file=sys.stderr)
+        return {t: ("not_run", "") for t in tickers}, ""
+
+
+def _write_trades_csv(csv_path: str, trades: list[dict]) -> None:
+    parent = os.path.dirname(os.path.abspath(csv_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fieldnames = [
+        "date", "ticker", "track", "bias", "side", "ai_decision",
+        "entry_price", "stop_price", "target_price", "qty",
+        "exit_price", "status", "pnl", "r_multiple", "fill_time", "exit_time",
+    ]
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for t in trades:
+            writer.writerow({k: t.get(k, "") for k in fieldnames})
+
+
+def run_backtest(
+    trading_client,
+    data_client,
+    news_client,
+    start_date: date,
+    end_date: date,
+    feed,
+    starting_equity: float = 100_000.0,
+    risk_pct: float = DEFAULT_RISK_PCT,
+    rr: float = 2.0,
+    custom_symbols: list[str] | None = None,
+    allow_short: bool = False,
+    spus_only: bool = False,
+    use_ai: bool = False,
+    enforce_price_filter: bool = True,
+    compound: bool = True,
+    deepseek_api_key: str = "",
+    deepseek_model: str = "deepseek-chat",
+    csv_path: str = "",
+    db_path: str = "",
+) -> dict:
+    """Runs the historical two-pass simulation over `[start_date, end_date]`."""
+    symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only)
+    trading_days = get_trading_days(data_client, start_date, end_date, feed)
+    if not symbols or not trading_days:
+        summary = compute_portfolio_metrics([], starting_equity)
+        if csv_path:
+            _write_trades_csv(csv_path, [])
+        return {"summary": summary, "trades": []}
+
+    daily_start = datetime.combine(start_date - timedelta(days=35), time(0, 0), tzinfo=ET_TZ)
+    daily_end = datetime.combine(end_date, time(23, 59), tzinfo=ET_TZ)
+    daily_bars = fetch_bars_batched(data_client, symbols, TimeFrame.Day, daily_start, daily_end, feed)
+
+    has_daily = not daily_bars.empty and isinstance(daily_bars.index, pd.MultiIndex)
+    daily_by_sym: dict[str, pd.DataFrame] = {}
+    if has_daily:
+        for sym in set(daily_bars.index.get_level_values(0)):
+            daily_by_sym[sym] = _ensure_et_index(daily_bars.loc[sym].sort_index())
+
+    equity = float(starting_equity)
+    trades: list[dict] = []
+
+    for trade_date in trading_days:
+        sim_equity = equity if compound else float(starting_equity)
+        buying_power = sim_equity * 4.0
+        max_dollar_risk = sim_equity * (risk_pct / 100.0)
+
+        daily_metrics_map: dict[str, dict] = {}
+        prev_close_map: dict[str, float] = {}
+        minute_fetch_syms: list[str] = []
+
+        for sym, sym_daily in daily_by_sym.items():
+            completed = sym_daily[sym_daily.index.date < trade_date]
+            if completed.empty:
+                continue
+            prev_close = float(completed["close"].iloc[-1])
+            metrics = calculate_daily_metrics(completed, 14)
+            if not custom_symbols and not spus_only:
+                if metrics["avg_vol"] < MIN_AVG_DAILY_VOL or metrics["atr"] < MIN_ATR:
+                    continue
+                if enforce_price_filter and not (5.0 <= prev_close <= 150.0):
+                    continue
+            daily_metrics_map[sym] = metrics
+            prev_close_map[sym] = prev_close
+            minute_fetch_syms.append(sym)
+
+        if not minute_fetch_syms:
+            continue
+
+        day_start = datetime.combine(trade_date, time(4, 0), tzinfo=ET_TZ)
+        day_end = datetime.combine(trade_date, time(16, 0), tzinfo=ET_TZ)
+        day_min_bars = fetch_bars_batched(
+            data_client, minute_fetch_syms, TimeFrame.Minute, day_start, day_end, feed
+        )
+
+        pm_rows = evaluate_candidates_at_time(
+            trade_date=trade_date,
+            as_of_time=time(8, 45),
+            daily_metrics_map=daily_metrics_map,
+            prev_close_map=prev_close_map,
+            minute_bars_df=day_min_bars,
+            max_dollar_risk=max_dollar_risk,
+            buying_power=buying_power,
+            allow_short=allow_short,
+            enforce_price_filter=enforce_price_filter,
+        )
+        pm_candidates = [
+            r for r in pm_rows if r["Bias"] not in ("FILTERED OUT", "SKIP (ATR Exhausted)")
+        ]
+        watchlist_rows = pm_candidates[:5]
+        watchlist_syms = [r["Ticker"] for r in watchlist_rows]
+
+        if db_path:
+            handle_event(
+                db_path,
+                "log-premarket",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "rows": pm_rows,
+                    "has_candidates": bool(watchlist_syms),
+                    "summary": f"Backtest 08:45 ET ({len(pm_candidates)} candidates)",
+                },
+            )
+
+        if not watchlist_syms:
+            continue
+
+        ai_decisions: dict[str, tuple[str, str]] = {t: ("not_run", "") for t in watchlist_syms}
+        if use_ai:
+            as_of_0845 = datetime.combine(trade_date, time(8, 45), tzinfo=ET_TZ)
+            news_map = fetch_historical_news(news_client, watchlist_syms, as_of_0845)
+            for row in watchlist_rows:
+                row["72h Catalyst Headlines"] = news_map.get(row["Ticker"], "No 72h Alpaca headline")
+            ai_decisions, ai_raw = evaluate_with_deepseek(
+                watchlist_rows, deepseek_api_key, model=deepseek_model
+            )
+            kept = [t for t in watchlist_syms if ai_decisions.get(t, ("not_run", ""))[0] == "kept"]
+            if kept:
+                watchlist_syms = kept
+            elif any(v[0] == "discarded" for v in ai_decisions.values()):
+                watchlist_syms = []
+
+            if db_path:
+                handle_event(
+                    db_path,
+                    "log-ai",
+                    {
+                        "run_date": trade_date.isoformat(),
+                        "execution_id": f"bt-{trade_date.isoformat()}",
+                        "has_candidates": True,
+                        "watchlist_tickers": " ".join(watchlist_syms),
+                        "ai_output": ai_raw,
+                        "telegram_status": "skipped",
+                        "telegram_message": "Backtest mode",
+                    },
+                )
+
+            if not watchlist_syms:
+                continue
+
+        wl_metrics = {s: daily_metrics_map[s] for s in watchlist_syms if s in daily_metrics_map}
+        wl_prev = {s: prev_close_map[s] for s in watchlist_syms if s in prev_close_map}
+        open_rows = evaluate_candidates_at_time(
+            trade_date=trade_date,
+            as_of_time=time(9, 35),
+            daily_metrics_map=wl_metrics,
+            prev_close_map=wl_prev,
+            minute_bars_df=day_min_bars,
+            max_dollar_risk=max_dollar_risk,
+            buying_power=buying_power,
+            allow_short=allow_short,
+            enforce_price_filter=enforce_price_filter,
+        )
+        actionable = [
+            r
+            for r in open_rows
+            if r["Bias"] in ("LONG (Buy)", "SHORT", "EXTREME REVERSAL SHORT")
+        ]
+
+        if db_path:
+            handle_event(
+                db_path,
+                "log-open",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "rows": open_rows,
+                    "has_actionable": bool(actionable),
+                    "top_ticker": actionable[0]["Ticker"] if actionable else "",
+                    "summary": f"Backtest 09:35 ET ({len(actionable)} actionable)",
+                },
+            )
+
+        if not actionable:
+            continue
+
+        top = actionable[0]
+        top_ticker = top["Ticker"]
+        side = "long" if "LONG" in top["Bias"] else "short"
+
+        if not day_min_bars.empty and top_ticker in day_min_bars.index.get_level_values(0):
+            sym_day_bars = _ensure_et_index(day_min_bars.loc[top_ticker].sort_index())
+            sym_day_bars = sym_day_bars[sym_day_bars.index.date == trade_date]
+        else:
+            sym_day_bars = pd.DataFrame()
+
+        sim = simulate_bracket_trade(
+            intraday_bars_df=sym_day_bars,
+            ticker=top_ticker,
+            side=side,
+            ref_entry=top["Price"],
+            vwap=top["VWAP"],
+            equity=sim_equity,
+            risk_pct=risk_pct,
+            rr=rr,
+            buying_power=buying_power,
+        )
+        sim["date"] = trade_date.isoformat()
+        sim["track"] = top["Track"]
+        sim["bias"] = top["Bias"]
+        sim["ai_decision"] = ai_decisions.get(top_ticker, ("not_run", ""))[0]
+        trades.append(sim)
+
+        if sim["status"] in ("win", "loss", "eod_close"):
+            equity += sim["pnl"]
+
+        if db_path:
+            order_action = "skipped" if sim["status"] in ("no_fill", "invalid") else "dry_run"
+            handle_event(
+                db_path,
+                "log-order",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "has_actionable": True,
+                    "ticker": top_ticker,
+                    "order_action": order_action,
+                    "order_detail": (
+                        f"{sim['status']} | qty={sim['qty']} | entry=${sim['entry_price']} | "
+                        f"exit=${sim['exit_price']} | pnl=${sim['pnl']:,.2f} ({sim['r_multiple']}R)"
+                    ),
+                    "telegram_status": "skipped",
+                    "telegram_message": "Backtest mode",
+                },
+            )
+
+    summary = compute_portfolio_metrics(trades, starting_equity)
+    if csv_path:
+        _write_trades_csv(csv_path, trades)
+    return {"summary": summary, "trades": trades}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_end = datetime.now(ET_TZ).date() - timedelta(days=1)
+    default_start = default_end - timedelta(days=30)
+    parser = argparse.ArgumentParser(
+        description="Historical backtester for the Andrew Aziz two-pass screener pipeline"
+    )
+    parser.add_argument("tickers", nargs="*", help="Optional specific tickers to backtest")
+    parser.add_argument("--start", default=default_start.isoformat(), help="Start date YYYY-MM-DD")
+    parser.add_argument("--end", default=default_end.isoformat(), help="End date YYYY-MM-DD")
+    parser.add_argument(
+        "--spus",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Restrict universe to SPUS ETF holdings (default: disabled).",
+    )
+    parser.add_argument(
+        "--allow-short",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include SHORT and EXTREME REVERSAL SHORT setups (default: disabled).",
+    )
+    parser.add_argument(
+        "--use-ai",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable DeepSeek catalyst filtering on pre-market watchlist (default: disabled).",
+    )
+    parser.add_argument(
+        "--no-price-filter",
+        action="store_true",
+        help="Disable the $10-$100 baseline price filter.",
+    )
+    parser.add_argument(
+        "--feed",
+        choices=["sip", "iex"],
+        default="sip",
+        help="Alpaca historical bar feed (default: sip).",
+    )
+    parser.add_argument("--equity", type=float, default=100_000.0, help="Starting equity in USD")
+    parser.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Risk %% per trade")
+    parser.add_argument("--rr", type=float, default=2.0, help="Reward-to-risk target multiple")
+    parser.add_argument(
+        "--no-compound",
+        action="store_true",
+        help="Size all trades off starting equity instead of compounding.",
+    )
+    parser.add_argument(
+        "--deepseek-model",
+        default="deepseek-chat",
+        help="DeepSeek model used when --use-ai is enabled (default: deepseek-chat).",
+    )
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON report")
+    parser.add_argument("--csv", default="", help="Optional path to write per-trade CSV")
+    parser.add_argument("--db", default="", help="Optional SQLite DB path (separate from live logs)")
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    start_date = date.fromisoformat(args.start)
+    end_date = date.fromisoformat(args.end)
+    if start_date > end_date:
+        print("Error: --start must be <= --end.", file=sys.stderr)
+        sys.exit(1)
+
+    trading_client, data_client, news_client = get_clients()
+    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
+    custom_syms = [t.upper() for t in args.tickers] if args.tickers else None
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "")
+
+    result = run_backtest(
+        trading_client=trading_client,
+        data_client=data_client,
+        news_client=news_client,
+        start_date=start_date,
+        end_date=end_date,
+        feed=feed,
+        starting_equity=args.equity,
+        risk_pct=args.risk_pct,
+        rr=args.rr,
+        custom_symbols=custom_syms,
+        allow_short=args.allow_short,
+        spus_only=args.spus,
+        use_ai=args.use_ai,
+        enforce_price_filter=not args.no_price_filter,
+        compound=not args.no_compound,
+        deepseek_api_key=deepseek_key,
+        deepseek_model=args.deepseek_model,
+        csv_path=args.csv,
+        db_path=args.db,
+    )
+
+    if args.json_output:
+        print(json.dumps(result, indent=2))
+        return
+
+    s = result["summary"]
+    print("\n=== BACKTEST SUMMARY ===")
+    print(f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})")
+    print(f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}")
+    print(f"Starting Equity: ${s['starting_equity']:,.2f}")
+    print(f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)")
+    print(f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | No-Fills: {s['no_fills']}")
+    print(f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {s['profit_factor']}")
+    print(f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%")
+    print("========================\n")
+    if result["trades"]:
+        print(pd.DataFrame(result["trades"]).to_markdown(index=False))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,901 @@
+#!/usr/bin/env python3
+"""
+Historical Two-Pass Pipeline Backtester for the Andrew Aziz Screener.
+
+Reconstructs 08:45 ET pre-market scans, optional DeepSeek catalyst filtering,
+09:35 ET opening-range checks, and 09:36-16:00 ET bracket order simulations
+point-in-time using Alpaca historical bars and bounded Alpaca news.
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import sys
+import urllib.request
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+from alpaca.data.enums import DataFeed
+from alpaca.data.requests import NewsRequest, StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+
+if __name__ == "__main__" and __package__ is None:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from scripts.log_run import handle_event, parse_ai_decisions
+from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
+from scripts.scan_gappers import (
+    DEFAULT_RISK_PCT,
+    MAX_PRICE,
+    MIN_3D_MOVE_PCT,
+    MIN_ATR,
+    MIN_AVG_DAILY_VOL,
+    MIN_GAP_PCT,
+    MIN_PREMARKET_VOL,
+    MIN_PRICE,
+    MIN_RECENT_RVOL,
+    STOP_BUFFER,
+    calculate_daily_metrics,
+    calculate_trade_plan,
+    get_clients,
+    resolve_scan_symbols,
+)
+
+ET_TZ = ZoneInfo("America/New_York")
+BARS_BATCH_SIZE = 200
+
+
+def _ensure_et_index(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    idx = df.index
+    if idx.tzinfo is None:
+        df = df.copy()
+        df.index = idx.tz_localize(ET_TZ)
+    else:
+        df = df.copy()
+        df.index = idx.tz_convert(ET_TZ)
+    return df
+
+
+def fetch_bars_batched(
+    data_client,
+    symbols: list[str],
+    timeframe: TimeFrame,
+    start: datetime,
+    end: datetime,
+    feed,
+    batch_size: int = BARS_BATCH_SIZE,
+) -> pd.DataFrame:
+    """Fetches historical bars in URL-safe symbol batches and returns a combined DataFrame."""
+    if not symbols:
+        return pd.DataFrame()
+    dfs = []
+    for i in range(0, len(symbols), batch_size):
+        batch = symbols[i : i + batch_size]
+        try:
+            df_batch = data_client.get_stock_bars(
+                StockBarsRequest(
+                    symbol_or_symbols=batch,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    feed=feed,
+                )
+            ).df
+            if not df_batch.empty:
+                dfs.append(df_batch)
+        except Exception as exc:
+            print(f"[Warning] Backtest bars batch {i} failed: {exc}", file=sys.stderr)
+    return pd.concat(dfs) if dfs else pd.DataFrame()
+
+
+def get_trading_days(data_client, start_date: date, end_date: date, feed) -> list[date]:
+    """Determines historical US trading dates from SPY daily bars."""
+    start_dt = datetime.combine(start_date, time(0, 0), tzinfo=ET_TZ)
+    end_dt = datetime.combine(end_date, time(23, 59), tzinfo=ET_TZ)
+    spy_df = fetch_bars_batched(data_client, ["SPY"], TimeFrame.Day, start_dt, end_dt, feed)
+    if spy_df.empty or "SPY" not in spy_df.index.get_level_values(0):
+        return []
+    spy_days = _ensure_et_index(spy_df.loc["SPY"].sort_index())
+    return sorted({ts.date() for ts in spy_days.index if start_date <= ts.date() <= end_date})
+
+
+def evaluate_candidates_at_time(
+    trade_date: date,
+    as_of_time: time,
+    daily_metrics_map: dict[str, dict],
+    prev_close_map: dict[str, float],
+    minute_bars_df: pd.DataFrame,
+    max_dollar_risk: float,
+    buying_power: float,
+    allow_short: bool = False,
+    enforce_price_filter: bool = True,
+) -> list[dict]:
+    """Evaluates candidates strictly using 1-minute bars up to `as_of_time` on `trade_date`."""
+    cutoff_et = datetime.combine(trade_date, as_of_time, tzinfo=ET_TZ)
+    is_post_open = as_of_time >= time(9, 35)
+    has_min_symbols = (
+        not minute_bars_df.empty and isinstance(minute_bars_df.index, pd.MultiIndex)
+    )
+    available_min_syms = (
+        set(minute_bars_df.index.get_level_values(0)) if has_min_symbols else set()
+    )
+
+    rows: list[dict] = []
+    for sym, metrics in daily_metrics_map.items():
+        prev_close = float(prev_close_map.get(sym, 0.0) or 0.0)
+        if prev_close <= 0:
+            continue
+
+        atr_14 = float(metrics.get("atr", 0.0))
+        avg_vol = float(metrics.get("avg_vol", 0.0))
+        move_3d = float(metrics.get("move_3d_pct", 0.0))
+        prev_rvol = float(metrics.get("prev_rvol", 0.0))
+
+        pm_vol = 0
+        or_5m_str = "Pre-Open"
+        or_range = 0.0
+        today_move_used = 0.0
+        price = prev_close
+        vwap = prev_close
+        gap_ref = prev_close
+
+        if sym in available_min_syms:
+            sym_min = _ensure_et_index(minute_bars_df.loc[sym].sort_index())
+            sym_min = sym_min[(sym_min.index.date == trade_date) & (sym_min.index <= cutoff_et)]
+            if not sym_min.empty:
+                price = round(float(sym_min["close"].iloc[-1]), 2)
+                total_vol = float(sym_min["volume"].sum())
+                if total_vol > 0:
+                    tp = (sym_min["high"] + sym_min["low"] + sym_min["close"]) / 3.0
+                    vwap = round(float((tp * sym_min["volume"]).sum() / total_vol), 2)
+                else:
+                    vwap = price
+
+                pm_end = "09:29" if is_post_open else as_of_time.strftime("%H:%M")
+                pm_slice = sym_min.between_time("04:00", pm_end)
+                pm_vol = int(pm_slice["volume"].sum()) if not pm_slice.empty else 0
+
+                if is_post_open:
+                    reg_slice = sym_min.between_time("09:30", as_of_time.strftime("%H:%M"))
+                    if not reg_slice.empty:
+                        gap_ref = float(reg_slice["open"].iloc[0])
+                        today_move_used = float(reg_slice["high"].max() - reg_slice["low"].min())
+                    else:
+                        gap_ref = price
+
+                    or_slice = sym_min.between_time("09:30", "09:34")
+                    if not or_slice.empty:
+                        or_high = float(or_slice["high"].max())
+                        or_low = float(or_slice["low"].min())
+                        or_range = or_high - or_low
+                        or_5m_str = f"{or_low:.2f}-{or_high:.2f}"
+                else:
+                    gap_ref = price
+
+        gap_pct = round(((gap_ref - prev_close) / prev_close) * 100.0, 2)
+        qualifies_day1 = abs(gap_pct) >= MIN_GAP_PCT and pm_vol >= MIN_PREMARKET_VOL
+        qualifies_day23 = abs(move_3d) >= MIN_3D_MOVE_PCT and prev_rvol >= MIN_RECENT_RVOL
+
+        reasons = []
+        if enforce_price_filter and not (MIN_PRICE <= price <= MAX_PRICE):
+            reasons.append(f"Price ${price:.2f} outside $10-$100")
+        if avg_vol < MIN_AVG_DAILY_VOL:
+            reasons.append(f"Avg Vol {avg_vol:,.0f} < {MIN_AVG_DAILY_VOL:,}")
+        if atr_14 < MIN_ATR:
+            reasons.append(f"ATR ${atr_14:.2f} < ${MIN_ATR:.2f}")
+        if not qualifies_day1 and not qualifies_day23:
+            reasons.append(
+                f"Neither Day 1 Gapper (Gap {gap_pct:+.1f}%, PM {pm_vol:,}) "
+                f"nor Day 2-3 Mover (3d {move_3d:+.1f}%, RVOL {prev_rvol:.1f}x)"
+            )
+
+        if qualifies_day1 and qualifies_day23:
+            track = "Day 1 + Day 2-3"
+        elif qualifies_day1:
+            track = "Day 1 Gapper"
+        elif qualifies_day23:
+            track = "Day 2-3 Cont."
+        else:
+            track = "None"
+
+        above_vwap = price > vwap
+        vwap_pos = "ABOVE" if above_vwap else "BELOW"
+        directional_driver = gap_pct if qualifies_day1 else move_3d
+
+        if reasons:
+            bias = "FILTERED OUT"
+        elif or_range > atr_14:
+            bias = "SKIP (ATR Exhausted)"
+        elif gap_pct >= 15.0 and not above_vwap:
+            bias = "EXTREME REVERSAL SHORT"
+        elif directional_driver > 0 and above_vwap:
+            bias = "LONG (Buy)"
+        elif directional_driver < 0 and not above_vwap:
+            bias = "SHORT"
+        else:
+            bias = "WATCH / WAIT"
+
+        if not allow_short and "SHORT" in bias:
+            bias = "FILTERED OUT"
+            reasons.append("Shorting disabled (pass --allow-short to enable)")
+
+        stop_str, size_str, targets_str = calculate_trade_plan(
+            price=price,
+            vwap=vwap,
+            bias=bias,
+            atr_14=atr_14,
+            today_move_used=today_move_used,
+            max_dollar_risk=max_dollar_risk,
+            buying_power=buying_power,
+        )
+
+        rows.append(
+            {
+                "Ticker": sym,
+                "Track": track,
+                "Price": round(price, 2),
+                "Gap %": gap_pct,
+                "3D Move %": round(move_3d, 2),
+                "PM Vol": pm_vol,
+                "ATR": round(atr_14, 2),
+                "VWAP": round(vwap, 2),
+                "vs VWAP": vwap_pos,
+                "5m OR": or_5m_str,
+                "Bias": bias,
+                "VWAP Stop (Risk/sh)": stop_str,
+                "Size": size_str,
+                "2:1 / 3:1 Targets": targets_str,
+                "Notes": "; ".join(reasons) if reasons else "In Play",
+            }
+        )
+
+    rows.sort(key=lambda r: max(abs(r["Gap %"]), abs(r["3D Move %"])), reverse=True)
+    return rows
+
+
+def simulate_bracket_trade(
+    intraday_bars_df: pd.DataFrame,
+    ticker: str,
+    side: str,
+    ref_entry: float,
+    vwap: float,
+    equity: float,
+    risk_pct: float,
+    rr: float,
+    buying_power: float,
+) -> dict:
+    """Simulates a LIMIT bracket order across 09:36-16:00 ET 1-minute bars."""
+    is_long = side in ("long", "buy")
+    ref_entry = round(float(ref_entry), 2)
+    stop_price = round(float(vwap) - STOP_BUFFER, 2) if is_long else round(float(vwap) + STOP_BUFFER, 2)
+
+    base = {
+        "ticker": ticker,
+        "side": "long" if is_long else "short",
+        "entry_price": ref_entry,
+        "stop_price": stop_price,
+        "target_price": None,
+        "qty": 0,
+        "exit_price": None,
+        "status": "invalid",
+        "pnl": 0.0,
+        "r_multiple": 0.0,
+        "fill_time": None,
+        "exit_time": None,
+    }
+
+    if is_long and stop_price >= ref_entry:
+        return base
+    if not is_long and stop_price <= ref_entry:
+        return base
+
+    stop_dist = round(abs(ref_entry - stop_price), 2)
+    if stop_dist < ORDER_MIN_STOP_DISTANCE:
+        return base
+
+    target_price = (
+        round(ref_entry + (rr * stop_dist), 2)
+        if is_long
+        else round(max(0.01, ref_entry - (rr * stop_dist)), 2)
+    )
+    max_dollar_risk = equity * (risk_pct / 100.0)
+    shares_by_risk = math.floor(max_dollar_risk / stop_dist)
+    max_shares_by_bp = math.floor(buying_power / ref_entry) if ref_entry > 0 else 0
+    qty = max(0, min(shares_by_risk, max_shares_by_bp))
+    base["target_price"] = target_price
+    base["qty"] = qty
+    if qty <= 0:
+        return base
+
+    bars = _ensure_et_index(intraday_bars_df.sort_index()) if not intraday_bars_df.empty else intraday_bars_df
+    if not bars.empty:
+        bars = bars.between_time("09:36", "16:00")
+    if bars.empty:
+        base["status"] = "no_fill"
+        return base
+
+    filled = False
+    fill_time = None
+    exit_price = None
+    exit_time = None
+    status = "no_fill"
+
+    for ts, bar in bars.iterrows():
+        low = float(bar["low"])
+        high = float(bar["high"])
+        if not filled:
+            if (is_long and low <= ref_entry) or (not is_long and high >= ref_entry):
+                filled = True
+                fill_time = ts.isoformat()
+            else:
+                continue
+
+        hit_stop = (low <= stop_price) if is_long else (high >= stop_price)
+        hit_target = (high >= target_price) if is_long else (low <= target_price)
+        if hit_stop:
+            exit_price = stop_price
+            exit_time = ts.isoformat()
+            status = "loss"
+            break
+        if hit_target:
+            exit_price = target_price
+            exit_time = ts.isoformat()
+            status = "win"
+            break
+
+    if not filled:
+        base["status"] = "no_fill"
+        return base
+
+    if exit_price is None:
+        last_ts = bars.index[-1]
+        exit_price = round(float(bars["close"].iloc[-1]), 2)
+        exit_time = last_ts.isoformat()
+        status = "eod_close"
+
+    pnl = round(
+        ((exit_price - ref_entry) * qty) if is_long else ((ref_entry - exit_price) * qty),
+        2,
+    )
+    risk_dollars = qty * stop_dist
+    r_mult = round(pnl / risk_dollars, 2) if risk_dollars > 0 else 0.0
+
+    base.update(
+        {
+            "exit_price": exit_price,
+            "status": status,
+            "pnl": pnl,
+            "r_multiple": r_mult,
+            "fill_time": fill_time,
+            "exit_time": exit_time,
+        }
+    )
+    return base
+
+
+def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dict:
+    """Computes summary performance metrics over filled trades while reporting no-fills separately."""
+    signals = len(trades)
+    filled = [t for t in trades if t.get("status") in ("win", "loss", "eod_close")]
+    no_fills = sum(1 for t in trades if t.get("status") == "no_fill")
+
+    equity = float(starting_equity)
+    peak = equity
+    max_dd_pct = 0.0
+    wins = 0
+    gross_profit = 0.0
+    gross_loss = 0.0
+    r_values = []
+
+    for t in filled:
+        pnl = float(t.get("pnl", 0.0))
+        r_values.append(float(t.get("r_multiple", 0.0)))
+        equity += pnl
+        if equity > peak:
+            peak = equity
+        if peak > 0:
+            dd = ((peak - equity) / peak) * 100.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+        if pnl > 0:
+            wins += 1
+            gross_profit += pnl
+        elif pnl < 0:
+            gross_loss += abs(pnl)
+
+    trade_count = len(filled)
+    win_rate_pct = round((wins / trade_count) * 100.0, 2) if trade_count > 0 else 0.0
+    avg_r = round(sum(r_values) / trade_count, 2) if trade_count > 0 else 0.0
+    if gross_loss > 0:
+        profit_factor = round(gross_profit / gross_loss, 2)
+    elif gross_profit > 0:
+        profit_factor = float("inf")
+    else:
+        profit_factor = 0.0
+
+    total_return_pct = (
+        round(((equity - starting_equity) / starting_equity) * 100.0, 2)
+        if starting_equity > 0
+        else 0.0
+    )
+
+    return {
+        "starting_equity": round(starting_equity, 2),
+        "ending_equity": round(equity, 2),
+        "total_return_pct": total_return_pct,
+        "signals": signals,
+        "trades": trade_count,
+        "no_fills": no_fills,
+        "win_rate_pct": win_rate_pct,
+        "avg_r": avg_r,
+        "profit_factor": profit_factor,
+        "max_drawdown_pct": round(max_dd_pct, 2),
+    }
+
+
+def fetch_historical_news(
+    news_client,
+    symbols: list[str],
+    as_of_et: datetime,
+    max_per_ticker: int = 2,
+) -> dict[str, str]:
+    """Fetches point-in-time Alpaca news headlines bounded strictly at `as_of_et`."""
+    if not symbols:
+        return {}
+    start_et = as_of_et - timedelta(hours=72)
+    headlines_by_sym: dict[str, list[str]] = {sym: [] for sym in symbols}
+
+    try:
+        req = NewsRequest(
+            symbols=",".join(symbols),
+            start=start_et,
+            end=as_of_et,
+            limit=50,
+            sort="desc",
+        )
+        news_set = news_client.get_news(req)
+        articles = (
+            news_set.data.get("news", [])
+            if hasattr(news_set, "data") and isinstance(news_set.data, dict)
+            else getattr(news_set, "news", [])
+        )
+        for article in articles:
+            art_symbols = getattr(article, "symbols", []) or []
+            headline = (getattr(article, "headline", "") or "").strip().replace("|", "-")
+            created_at = getattr(article, "created_at", None)
+            time_tag = created_at.strftime("%m/%d %H:%M") if created_at else ""
+            if not headline:
+                continue
+            formatted = f"[{time_tag} UTC] {headline}" if time_tag else headline
+            for sym in art_symbols:
+                if sym in headlines_by_sym and len(headlines_by_sym[sym]) < max_per_ticker:
+                    if formatted not in headlines_by_sym[sym]:
+                        headlines_by_sym[sym].append(formatted)
+    except Exception as exc:
+        print(f"[Warning] Historical news fetch failed: {exc}", file=sys.stderr)
+
+    return {
+        sym: (" // ".join(items) if items else "No 72h Alpaca headline")
+        for sym, items in headlines_by_sym.items()
+    }
+
+
+def evaluate_with_deepseek(
+    candidates: list[dict],
+    api_key: str,
+    model: str = "deepseek-chat",
+) -> tuple[dict[str, tuple[str, str]], str]:
+    """Runs point-in-time DeepSeek catalyst filtering without SearXNG or look-ahead knowledge."""
+    tickers = [str(c.get("Ticker") or "").upper() for c in candidates if c.get("Ticker")]
+    if not tickers:
+        return {}, ""
+    if not api_key:
+        print("[Warning] DEEPSEEK_API_KEY not set; skipping AI filter.", file=sys.stderr)
+        return {t: ("not_run", "") for t in tickers}, ""
+
+    system_prompt = (
+        "You are an Andrew Aziz Stocks in Play analyst in a historical backtest.\n"
+        "1. Judge ONLY from the provided JSON fields and '72h Catalyst Headlines' — never use outside memory of future events.\n"
+        "2. If a ticker shows 'No 72h Alpaca headline', do NOT discard it for missing news alone; evaluate its technical gap/3D/RVOL setup.\n"
+        "3. Only discard a ticker if its headlines clearly show slow drift or non-catalyst noise.\n"
+        "4. List the top 2-3 kept tickers first, then a 'Discarded:' section listing any rejected tickers."
+    )
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": json.dumps(candidates, indent=2)},
+            ],
+        }
+    ).encode("utf-8")
+
+    try:
+        req = urllib.request.Request(
+            "https://api.deepseek.com/chat/completions",
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            parsed = json.loads(resp.read().decode("utf-8"))
+        ai_text = parsed["choices"][0]["message"]["content"]
+        return parse_ai_decisions(ai_text, tickers), ai_text
+    except Exception as exc:
+        print(f"[Warning] DeepSeek evaluation failed ({exc}); keeping watchlist.", file=sys.stderr)
+        return {t: ("not_run", "") for t in tickers}, ""
+
+
+def _write_trades_csv(csv_path: str, trades: list[dict]) -> None:
+    parent = os.path.dirname(os.path.abspath(csv_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fieldnames = [
+        "date", "ticker", "track", "bias", "side", "ai_decision",
+        "entry_price", "stop_price", "target_price", "qty",
+        "exit_price", "status", "pnl", "r_multiple", "fill_time", "exit_time",
+    ]
+    with open(csv_path, "w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        for t in trades:
+            writer.writerow({k: t.get(k, "") for k in fieldnames})
+
+
+def run_backtest(
+    trading_client,
+    data_client,
+    news_client,
+    start_date: date,
+    end_date: date,
+    feed,
+    starting_equity: float = 100_000.0,
+    risk_pct: float = DEFAULT_RISK_PCT,
+    rr: float = 2.0,
+    custom_symbols: list[str] | None = None,
+    allow_short: bool = False,
+    spus_only: bool = False,
+    use_ai: bool = False,
+    enforce_price_filter: bool = True,
+    compound: bool = True,
+    deepseek_api_key: str = "",
+    deepseek_model: str = "deepseek-chat",
+    csv_path: str = "",
+    db_path: str = "",
+) -> dict:
+    """Runs the historical two-pass simulation over `[start_date, end_date]`."""
+    symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only)
+    trading_days = get_trading_days(data_client, start_date, end_date, feed)
+    if not symbols or not trading_days:
+        summary = compute_portfolio_metrics([], starting_equity)
+        if csv_path:
+            _write_trades_csv(csv_path, [])
+        return {"summary": summary, "trades": []}
+
+    daily_start = datetime.combine(start_date - timedelta(days=35), time(0, 0), tzinfo=ET_TZ)
+    daily_end = datetime.combine(end_date, time(23, 59), tzinfo=ET_TZ)
+    daily_bars = fetch_bars_batched(data_client, symbols, TimeFrame.Day, daily_start, daily_end, feed)
+
+    has_daily = not daily_bars.empty and isinstance(daily_bars.index, pd.MultiIndex)
+    daily_by_sym: dict[str, pd.DataFrame] = {}
+    if has_daily:
+        for sym in set(daily_bars.index.get_level_values(0)):
+            daily_by_sym[sym] = _ensure_et_index(daily_bars.loc[sym].sort_index())
+
+    equity = float(starting_equity)
+    trades: list[dict] = []
+
+    for trade_date in trading_days:
+        sim_equity = equity if compound else float(starting_equity)
+        buying_power = sim_equity * 4.0
+        max_dollar_risk = sim_equity * (risk_pct / 100.0)
+
+        daily_metrics_map: dict[str, dict] = {}
+        prev_close_map: dict[str, float] = {}
+        minute_fetch_syms: list[str] = []
+
+        for sym, sym_daily in daily_by_sym.items():
+            completed = sym_daily[sym_daily.index.date < trade_date]
+            if completed.empty:
+                continue
+            prev_close = float(completed["close"].iloc[-1])
+            metrics = calculate_daily_metrics(completed, 14)
+            if not custom_symbols and not spus_only:
+                if metrics["avg_vol"] < MIN_AVG_DAILY_VOL or metrics["atr"] < MIN_ATR:
+                    continue
+                if enforce_price_filter and not (5.0 <= prev_close <= 150.0):
+                    continue
+            daily_metrics_map[sym] = metrics
+            prev_close_map[sym] = prev_close
+            minute_fetch_syms.append(sym)
+
+        if not minute_fetch_syms:
+            continue
+
+        day_start = datetime.combine(trade_date, time(4, 0), tzinfo=ET_TZ)
+        day_end = datetime.combine(trade_date, time(16, 0), tzinfo=ET_TZ)
+        day_min_bars = fetch_bars_batched(
+            data_client, minute_fetch_syms, TimeFrame.Minute, day_start, day_end, feed
+        )
+
+        pm_rows = evaluate_candidates_at_time(
+            trade_date=trade_date,
+            as_of_time=time(8, 45),
+            daily_metrics_map=daily_metrics_map,
+            prev_close_map=prev_close_map,
+            minute_bars_df=day_min_bars,
+            max_dollar_risk=max_dollar_risk,
+            buying_power=buying_power,
+            allow_short=allow_short,
+            enforce_price_filter=enforce_price_filter,
+        )
+        pm_candidates = [
+            r for r in pm_rows if r["Bias"] not in ("FILTERED OUT", "SKIP (ATR Exhausted)")
+        ]
+        watchlist_rows = pm_candidates[:5]
+        watchlist_syms = [r["Ticker"] for r in watchlist_rows]
+
+        if db_path:
+            handle_event(
+                db_path,
+                "log-premarket",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "rows": pm_rows,
+                    "has_candidates": bool(watchlist_syms),
+                    "summary": f"Backtest 08:45 ET ({len(pm_candidates)} candidates)",
+                },
+            )
+
+        if not watchlist_syms:
+            continue
+
+        ai_decisions: dict[str, tuple[str, str]] = {t: ("not_run", "") for t in watchlist_syms}
+        if use_ai:
+            as_of_0845 = datetime.combine(trade_date, time(8, 45), tzinfo=ET_TZ)
+            news_map = fetch_historical_news(news_client, watchlist_syms, as_of_0845)
+            for row in watchlist_rows:
+                row["72h Catalyst Headlines"] = news_map.get(row["Ticker"], "No 72h Alpaca headline")
+            ai_decisions, ai_raw = evaluate_with_deepseek(
+                watchlist_rows, deepseek_api_key, model=deepseek_model
+            )
+            kept = [t for t in watchlist_syms if ai_decisions.get(t, ("not_run", ""))[0] == "kept"]
+            if kept:
+                watchlist_syms = kept
+            elif any(v[0] == "discarded" for v in ai_decisions.values()):
+                watchlist_syms = []
+
+            if db_path:
+                handle_event(
+                    db_path,
+                    "log-ai",
+                    {
+                        "run_date": trade_date.isoformat(),
+                        "execution_id": f"bt-{trade_date.isoformat()}",
+                        "has_candidates": True,
+                        "watchlist_tickers": " ".join(watchlist_syms),
+                        "ai_output": ai_raw,
+                        "telegram_status": "skipped",
+                        "telegram_message": "Backtest mode",
+                    },
+                )
+
+            if not watchlist_syms:
+                continue
+
+        wl_metrics = {s: daily_metrics_map[s] for s in watchlist_syms if s in daily_metrics_map}
+        wl_prev = {s: prev_close_map[s] for s in watchlist_syms if s in prev_close_map}
+        open_rows = evaluate_candidates_at_time(
+            trade_date=trade_date,
+            as_of_time=time(9, 35),
+            daily_metrics_map=wl_metrics,
+            prev_close_map=wl_prev,
+            minute_bars_df=day_min_bars,
+            max_dollar_risk=max_dollar_risk,
+            buying_power=buying_power,
+            allow_short=allow_short,
+            enforce_price_filter=enforce_price_filter,
+        )
+        actionable = [
+            r
+            for r in open_rows
+            if r["Bias"] in ("LONG (Buy)", "SHORT", "EXTREME REVERSAL SHORT")
+        ]
+
+        if db_path:
+            handle_event(
+                db_path,
+                "log-open",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "rows": open_rows,
+                    "has_actionable": bool(actionable),
+                    "top_ticker": actionable[0]["Ticker"] if actionable else "",
+                    "summary": f"Backtest 09:35 ET ({len(actionable)} actionable)",
+                },
+            )
+
+        if not actionable:
+            continue
+
+        top = actionable[0]
+        top_ticker = top["Ticker"]
+        side = "long" if "LONG" in top["Bias"] else "short"
+
+        if not day_min_bars.empty and top_ticker in day_min_bars.index.get_level_values(0):
+            sym_day_bars = _ensure_et_index(day_min_bars.loc[top_ticker].sort_index())
+            sym_day_bars = sym_day_bars[sym_day_bars.index.date == trade_date]
+        else:
+            sym_day_bars = pd.DataFrame()
+
+        sim = simulate_bracket_trade(
+            intraday_bars_df=sym_day_bars,
+            ticker=top_ticker,
+            side=side,
+            ref_entry=top["Price"],
+            vwap=top["VWAP"],
+            equity=sim_equity,
+            risk_pct=risk_pct,
+            rr=rr,
+            buying_power=buying_power,
+        )
+        sim["date"] = trade_date.isoformat()
+        sim["track"] = top["Track"]
+        sim["bias"] = top["Bias"]
+        sim["ai_decision"] = ai_decisions.get(top_ticker, ("not_run", ""))[0]
+        trades.append(sim)
+
+        if sim["status"] in ("win", "loss", "eod_close"):
+            equity += sim["pnl"]
+
+        if db_path:
+            order_action = "skipped" if sim["status"] in ("no_fill", "invalid") else "dry_run"
+            handle_event(
+                db_path,
+                "log-order",
+                {
+                    "run_date": trade_date.isoformat(),
+                    "execution_id": f"bt-{trade_date.isoformat()}",
+                    "has_actionable": True,
+                    "ticker": top_ticker,
+                    "order_action": order_action,
+                    "order_detail": (
+                        f"{sim['status']} | qty={sim['qty']} | entry=${sim['entry_price']} | "
+                        f"exit=${sim['exit_price']} | pnl=${sim['pnl']:,.2f} ({sim['r_multiple']}R)"
+                    ),
+                    "telegram_status": "skipped",
+                    "telegram_message": "Backtest mode",
+                },
+            )
+
+    summary = compute_portfolio_metrics(trades, starting_equity)
+    if csv_path:
+        _write_trades_csv(csv_path, trades)
+    return {"summary": summary, "trades": trades}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    default_end = datetime.now(ET_TZ).date() - timedelta(days=1)
+    default_start = default_end - timedelta(days=30)
+    parser = argparse.ArgumentParser(
+        description="Historical backtester for the Andrew Aziz two-pass screener pipeline"
+    )
+    parser.add_argument("tickers", nargs="*", help="Optional specific tickers to backtest")
+    parser.add_argument("--start", default=default_start.isoformat(), help="Start date YYYY-MM-DD")
+    parser.add_argument("--end", default=default_end.isoformat(), help="End date YYYY-MM-DD")
+    parser.add_argument(
+        "--spus",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Restrict universe to SPUS ETF holdings (default: disabled).",
+    )
+    parser.add_argument(
+        "--allow-short",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Include SHORT and EXTREME REVERSAL SHORT setups (default: disabled).",
+    )
+    parser.add_argument(
+        "--use-ai",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable DeepSeek catalyst filtering on pre-market watchlist (default: disabled).",
+    )
+    parser.add_argument(
+        "--no-price-filter",
+        action="store_true",
+        help="Disable the $10-$100 baseline price filter.",
+    )
+    parser.add_argument(
+        "--feed",
+        choices=["sip", "iex"],
+        default="sip",
+        help="Alpaca historical bar feed (default: sip).",
+    )
+    parser.add_argument("--equity", type=float, default=100_000.0, help="Starting equity in USD")
+    parser.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Risk %% per trade")
+    parser.add_argument("--rr", type=float, default=2.0, help="Reward-to-risk target multiple")
+    parser.add_argument(
+        "--no-compound",
+        action="store_true",
+        help="Size all trades off starting equity instead of compounding.",
+    )
+    parser.add_argument(
+        "--deepseek-model",
+        default="deepseek-chat",
+        help="DeepSeek model used when --use-ai is enabled (default: deepseek-chat).",
+    )
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Emit JSON report")
+    parser.add_argument("--csv", default="", help="Optional path to write per-trade CSV")
+    parser.add_argument("--db", default="", help="Optional SQLite DB path (separate from live logs)")
+    return parser
+
+
+def main() -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+
+    start_date = date.fromisoformat(args.start)
+    end_date = date.fromisoformat(args.end)
+    if start_date > end_date:
+        print("Error: --start must be <= --end.", file=sys.stderr)
+        sys.exit(1)
+
+    trading_client, data_client, news_client = get_clients()
+    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
+    custom_syms = [t.upper() for t in args.tickers] if args.tickers else None
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "")
+
+    result = run_backtest(
+        trading_client=trading_client,
+        data_client=data_client,
+        news_client=news_client,
+        start_date=start_date,
+        end_date=end_date,
+        feed=feed,
+        starting_equity=args.equity,
+        risk_pct=args.risk_pct,
+        rr=args.rr,
+        custom_symbols=custom_syms,
+        allow_short=args.allow_short,
+        spus_only=args.spus,
+        use_ai=args.use_ai,
+        enforce_price_filter=not args.no_price_filter,
+        compound=not args.no_compound,
+        deepseek_api_key=deepseek_key,
+        deepseek_model=args.deepseek_model,
+        csv_path=args.csv,
+        db_path=args.db,
+    )
+
+    if args.json_output:
+        print(json.dumps(result, indent=2))
+        return
+
+    s = result["summary"]
+    print("\n=== BACKTEST SUMMARY ===")
+    print(f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})")
+    print(f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}")
+    print(f"Starting Equity: ${s['starting_equity']:,.2f}")
+    print(f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)")
+    print(f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | No-Fills: {s['no_fills']}")
+    print(f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {s['profit_factor']}")
+    print(f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%")
+    print("========================\n")
+    if result["trades"]:
+        print(pd.DataFrame(result["trades"]).to_markdown(index=False))
+
+
+if __name__ == "__main__":
+    main()
