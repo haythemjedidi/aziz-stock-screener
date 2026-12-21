@@ -10,10 +10,14 @@ and outputs 2:1 and 3:1 profit targets with an ATR realism check.
 """
 
 import argparse
+import csv
+import io
 import json
 import math
 import os
 import sys
+import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -44,6 +48,10 @@ STOP_BUFFER = 0.05        # $0.05 buffer past VWAP
 MIN_STOP_DISTANCE = 0.10  # Floor to avoid oversized positions right on VWAP
 
 BATCH_SIZE = 500
+
+SPUS_HOLDINGS_URL = "https://www.sp-funds.com/wp-content/uploads/data/TidalFG_Holdings_SPUS.csv"
+SPUS_CACHE_TTL_SECONDS = 86_400
+DEFAULT_SPUS_CACHE_PATH = os.environ.get("SPUS_CACHE_PATH", "/tmp/spus_holdings.csv")
 
 
 def get_clients() -> tuple[TradingClient, StockHistoricalDataClient, NewsClient]:
@@ -92,6 +100,93 @@ def get_tradable_us_symbols(trading_client: TradingClient) -> list[str]:
         and a.symbol.isalpha()
         and len(a.symbol) <= 4
     ]
+
+
+def parse_spus_csv(csv_text: str) -> list[str]:
+    """Parses SP Funds SPUS holdings CSV text into unique valid equity ticker symbols."""
+    if not csv_text or "StockTicker" not in csv_text:
+        return []
+    reader = csv.DictReader(io.StringIO(csv_text))
+    if not reader.fieldnames or "StockTicker" not in reader.fieldnames:
+        return []
+
+    seen: set[str] = set()
+    tickers: list[str] = []
+    for row in reader:
+        sym = str(row.get("StockTicker") or "").strip().upper()
+        if not sym or not sym.isalpha() or len(sym) > 5 or sym in seen:
+            continue
+        raw_price = row.get("Price")
+        if raw_price is not None and str(raw_price).strip() != "":
+            try:
+                if float(raw_price) <= 0:
+                    continue
+            except ValueError:
+                continue
+        seen.add(sym)
+        tickers.append(sym)
+    return tickers
+
+
+def _read_cached_spus(cache_path: str) -> list[str]:
+    if not os.path.exists(cache_path):
+        return []
+    with open(cache_path, "r", encoding="utf-8") as fh:
+        return parse_spus_csv(fh.read())
+
+
+def fetch_spus_symbols(
+    cache_path: str = DEFAULT_SPUS_CACHE_PATH,
+    ttl_seconds: int = SPUS_CACHE_TTL_SECONDS,
+    url: str = SPUS_HOLDINGS_URL,
+) -> list[str]:
+    """Fetches SPUS ETF constituent tickers with 24h local cache and stale-cache fallback."""
+    if os.path.exists(cache_path):
+        age = time.time() - os.path.getmtime(cache_path)
+        if age < ttl_seconds:
+            cached = _read_cached_spus(cache_path)
+            if cached:
+                return cached
+
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            csv_text = resp.read().decode("utf-8", errors="replace")
+        tickers = parse_spus_csv(csv_text)
+        if not tickers:
+            raise ValueError("SPUS holdings response did not contain valid CSV tickers")
+        parent = os.path.dirname(os.path.abspath(cache_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{cache_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(csv_text)
+        os.replace(tmp_path, cache_path)
+        return tickers
+    except Exception as exc:
+        stale = _read_cached_spus(cache_path)
+        if stale:
+            print(
+                f"[Warning] Failed to refresh SPUS holdings ({exc}); using cached list ({len(stale)} tickers).",
+                file=sys.stderr,
+            )
+            return stale
+        raise RuntimeError(f"Failed to fetch SPUS holdings and no cached list is available: {exc}") from exc
+
+
+def resolve_scan_symbols(
+    trading_client: TradingClient,
+    custom_symbols: list[str] | None,
+    spus_only: bool,
+) -> list[str]:
+    """Resolves the ticker list from Alpaca US equities or SPUS ETF holdings."""
+    if not spus_only:
+        return custom_symbols if custom_symbols else get_tradable_us_symbols(trading_client)
+    spus_symbols = fetch_spus_symbols()
+    if not custom_symbols:
+        return spus_symbols
+    spus_set = set(spus_symbols)
+    return [sym for sym in custom_symbols if sym in spus_set]
 
 
 def calculate_daily_metrics(bars_df: pd.DataFrame, period: int = 14) -> dict:
@@ -232,13 +327,17 @@ def scan_market(
     buying_power: float,
     custom_symbols: list[str] | None = None,
     allow_short: bool = False,
+    spus_only: bool = False,
 ) -> pd.DataFrame:
     et_tz = ZoneInfo("America/New_York")
     now_et = datetime.now(et_tz)
     today_date = now_et.date()
 
-    symbols = custom_symbols if custom_symbols else get_tradable_us_symbols(trading_client)
-    print(f"Scanning {len(symbols)} US equities via Alpaca ({feed.value.upper()} feed)...", file=sys.stderr)
+    symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only)
+    universe_label = "SPUS ETF" if spus_only else "US"
+    print(f"Scanning {len(symbols)} {universe_label} equities via Alpaca ({feed.value.upper()} feed)...", file=sys.stderr)
+    if not symbols:
+        return pd.DataFrame()
 
     price_candidates = {}
 
@@ -501,6 +600,11 @@ def main():
         action="store_true",
         help="Include short setups (SHORT and EXTREME REVERSAL SHORT). Disabled by default.",
     )
+    parser.add_argument(
+        "--spus",
+        action="store_true",
+        help="Restrict scan universe to SPUS ETF (Sharia-compliant S&P 500) holdings. Disabled by default.",
+    )
     args = parser.parse_args()
 
     trading_client, data_client, news_client = get_clients()
@@ -523,6 +627,7 @@ def main():
         buying_power,
         custom_syms,
         allow_short=args.allow_short,
+        spus_only=args.spus,
     )
 
     if df.empty:
