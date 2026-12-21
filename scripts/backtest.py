@@ -314,7 +314,7 @@ def simulate_bracket_trade(
 
     bars = _ensure_et_index(intraday_bars_df.sort_index()) if not intraday_bars_df.empty else intraday_bars_df
     if not bars.empty:
-        bars = bars.between_time("09:36", "16:00")
+        bars = bars.between_time("09:36", "15:59")
     if bars.empty:
         base["status"] = "no_fill"
         return base
@@ -383,6 +383,7 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
     signals = len(trades)
     filled = [t for t in trades if t.get("status") in ("win", "loss", "eod_close")]
     no_fills = sum(1 for t in trades if t.get("status") == "no_fill")
+    invalid_orders = sum(1 for t in trades if t.get("status") == "invalid")
 
     equity = float(starting_equity)
     peak = equity
@@ -414,7 +415,7 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
     if gross_loss > 0:
         profit_factor = round(gross_profit / gross_loss, 2)
     elif gross_profit > 0:
-        profit_factor = float("inf")
+        profit_factor = None
     else:
         profit_factor = 0.0
 
@@ -431,6 +432,7 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
         "signals": signals,
         "trades": trade_count,
         "no_fills": no_fills,
+        "invalid": invalid_orders,
         "win_rate_pct": win_rate_pct,
         "avg_r": avg_r,
         "profit_factor": profit_factor,
@@ -622,7 +624,7 @@ def run_backtest(
             continue
 
         day_start = datetime.combine(trade_date, time(4, 0), tzinfo=ET_TZ)
-        day_end = datetime.combine(trade_date, time(16, 0), tzinfo=ET_TZ)
+        day_end = datetime.combine(trade_date, time(15, 59), tzinfo=ET_TZ)
         day_min_bars = fetch_bars_batched(
             data_client, minute_fetch_syms, TimeFrame.Minute, day_start, day_end, feed
         )
@@ -684,6 +686,7 @@ def run_backtest(
                         "execution_id": f"bt-{trade_date.isoformat()}",
                         "has_candidates": True,
                         "watchlist_tickers": " ".join(watchlist_syms),
+                        "evaluated_tickers": [r["Ticker"] for r in watchlist_rows],
                         "ai_output": ai_raw,
                         "telegram_status": "skipped",
                         "telegram_message": "Backtest mode",
@@ -852,10 +855,14 @@ def main() -> None:
         print("Error: --start must be <= --end.", file=sys.stderr)
         sys.exit(1)
 
+    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if args.use_ai and not deepseek_key:
+        print("Error: DEEPSEEK_API_KEY is required when --use-ai is enabled.", file=sys.stderr)
+        sys.exit(1)
+
     trading_client, data_client, news_client = get_clients()
     feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
     custom_syms = [t.upper() for t in args.tickers] if args.tickers else None
-    deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "")
 
     result = run_backtest(
         trading_client=trading_client,
@@ -880,17 +887,21 @@ def main() -> None:
     )
 
     if args.json_output:
-        print(json.dumps(result, indent=2))
+        print(json.dumps(result, indent=2, allow_nan=False))
         return
 
     s = result["summary"]
+    pf_display = "inf" if s["profit_factor"] is None else s["profit_factor"]
     print("\n=== BACKTEST SUMMARY ===")
     print(f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})")
     print(f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}")
     print(f"Starting Equity: ${s['starting_equity']:,.2f}")
     print(f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)")
-    print(f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | No-Fills: {s['no_fills']}")
-    print(f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {s['profit_factor']}")
+    print(
+        f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | "
+        f"No-Fills: {s['no_fills']} | Invalid: {s['invalid']}"
+    )
+    print(f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display}")
     print(f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%")
     print("========================\n")
     if result["trades"]:

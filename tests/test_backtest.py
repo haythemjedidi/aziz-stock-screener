@@ -17,7 +17,10 @@ from scripts.backtest import (
     compute_portfolio_metrics,
     evaluate_candidates_at_time,
     evaluate_with_deepseek,
+    fetch_bars_batched,
     fetch_historical_news,
+    get_trading_days,
+    main,
     run_backtest,
     simulate_bracket_trade,
 )
@@ -392,3 +395,335 @@ class TestBacktestOrchestrator(unittest.TestCase):
             "n8n/scripts/backtest.py", "r", encoding="utf-8"
         ) as f2:
             self.assertEqual(f1.read(), f2.read())
+
+
+class TestBacktestReviewFixes(unittest.TestCase):
+    def test_1600_bar_excluded_for_day_bracket_realism(self):
+        bars = pd.DataFrame(
+            [
+                {"open": 50.30, "high": 50.40, "low": 50.20, "close": 50.35, "volume": 10000},
+                {"open": 50.35, "high": 50.60, "low": 50.30, "close": 50.55, "volume": 10000},
+                # 16:00 bar is [16:00, 16:01) post-close; DAY bracket order cannot trigger on it
+                {"open": 50.55, "high": 52.00, "low": 49.00, "close": 49.50, "volume": 50000},
+            ],
+            index=[
+                datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 15, 59, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 16, 0, tzinfo=ET_TZ),
+            ],
+        )
+        res = simulate_bracket_trade(
+            bars, "TEST", "long", ref_entry=50.25, vwap=50.00,
+            equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0,
+        )
+        self.assertEqual(res["status"], "eod_close")
+        self.assertEqual(res["exit_price"], 50.55)
+        self.assertIn("15:59:00", res["exit_time"])
+
+    def test_short_and_post_fill_same_bar_stop_invalid_and_bp_cap(self):
+        # Short same-bar stop+target -> conservative stop wins
+        bars_short_same = pd.DataFrame(
+            [{"open": 49.70, "high": 50.20, "low": 49.00, "close": 49.50, "volume": 10000}],
+            index=[datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ)],
+        )
+        res_short_same = simulate_bracket_trade(
+            bars_short_same, "TEST", "short", ref_entry=49.75, vwap=50.00,
+            equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0,
+        )
+        self.assertEqual(res_short_same["status"], "loss")
+        self.assertEqual(res_short_same["exit_price"], 50.05)
+
+        # Post-fill same-bar stop+target: bar 1 fills, bar 2 hits both SL and TP -> loss
+        bars_post = pd.DataFrame(
+            [
+                {"open": 50.30, "high": 50.40, "low": 50.20, "close": 50.35, "volume": 10000},
+                {"open": 50.35, "high": 51.00, "low": 49.90, "close": 50.80, "volume": 10000},
+            ],
+            index=[
+                datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 9, 37, tzinfo=ET_TZ),
+            ],
+        )
+        res_post = simulate_bracket_trade(
+            bars_post, "TEST", "long", ref_entry=50.25, vwap=50.00,
+            equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0,
+        )
+        self.assertEqual(res_post["status"], "loss")
+        self.assertEqual(res_post["exit_price"], 49.95)
+
+        # Invalid due to stop distance < 0.05 (entry=50.02, vwap=50.00 -> stop=49.95? Wait: 50.02-49.99)
+        res_min_stop = simulate_bracket_trade(
+            bars_post, "TEST", "long", ref_entry=50.02, vwap=50.04,
+            equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0,
+        )
+        self.assertEqual(res_min_stop["status"], "invalid")
+
+        # Invalid due to qty <= 0 on tiny equity
+        res_zero_qty = simulate_bracket_trade(
+            bars_post, "TEST", "long", ref_entry=50.25, vwap=50.00,
+            equity=10.0, risk_pct=2.0, rr=2.0, buying_power=40.0,
+        )
+        self.assertEqual(res_zero_qty["status"], "invalid")
+        self.assertEqual(res_zero_qty["qty"], 0)
+
+        # Buying power cap limits qty below risk-based share count
+        res_bp = simulate_bracket_trade(
+            bars_post, "TEST", "long", ref_entry=50.25, vwap=50.00,
+            equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=1005.0,
+        )
+        self.assertEqual(res_bp["qty"], 20)
+
+    def test_compute_portfolio_metrics_zero_loss_json_valid_and_invalid_count(self):
+        trades = [
+            {"status": "win", "pnl": 4000.0, "r_multiple": 2.0},
+            {"status": "no_fill", "pnl": 0.0, "r_multiple": 0.0},
+            {"status": "invalid", "pnl": 0.0, "r_multiple": 0.0},
+        ]
+        m = compute_portfolio_metrics(trades, starting_equity=100000.0)
+        self.assertEqual(m["signals"], 3)
+        self.assertEqual(m["trades"], 1)
+        self.assertEqual(m["no_fills"], 1)
+        self.assertEqual(m["invalid"], 1)
+        self.assertIsNone(m["profit_factor"])
+        serialized = json.dumps(m, allow_nan=False)
+        self.assertEqual(json.loads(serialized)["profit_factor"], None)
+
+    def test_main_requires_deepseek_key_validates_dates_and_emits_strict_json(self):
+        from io import StringIO
+        err_buf = StringIO()
+        with patch.object(
+            os, "environ", {k: v for k, v in os.environ.items() if k != "DEEPSEEK_API_KEY"}
+        ), patch("sys.argv", ["backtest.py", "--start", "2026-12-17", "--end", "2026-12-18", "--use-ai"]), patch(
+            "sys.stderr", err_buf
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertNotEqual(cm.exception.code, 0)
+        self.assertIn("DEEPSEEK_API_KEY", err_buf.getvalue())
+
+        with patch("sys.argv", ["backtest.py", "--start", "2026-12-19", "--end", "2026-12-18"]):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+            self.assertNotEqual(cm.exception.code, 0)
+
+        fake_result = {
+            "summary": compute_portfolio_metrics(
+                [{"status": "win", "pnl": 1000.0, "r_multiple": 1.0}], 100000.0
+            ),
+            "trades": [],
+        }
+        with patch("scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
+            "scripts.backtest.run_backtest", return_value=fake_result
+        ), patch("sys.argv", ["backtest.py", "--start", "2026-12-17", "--end", "2026-12-18", "--json"]):
+            from io import StringIO
+            buf = StringIO()
+            with patch("sys.stdout", buf):
+                main()
+            parsed = json.loads(buf.getvalue())
+            self.assertIsNone(parsed["summary"]["profit_factor"])
+
+    def test_use_ai_unformatted_prose_all_discarded_and_rank6_not_run_in_db(self):
+        candidates = [{"Ticker": "MCHP", "Bias": "LONG (Buy)", "72h Catalyst Headlines": "No 72h Alpaca headline"}]
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = json.dumps(
+            {"choices": [{"message": {"content": "Unable to decide right now."}}]}
+        ).encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        with patch("scripts.backtest.urllib.request.urlopen", return_value=fake_resp):
+            dec, _ = evaluate_with_deepseek(candidates, api_key="k", model="deepseek-chat")
+        self.assertEqual(dec["MCHP"][0], "not_run")
+
+        # 6 candidates: rank #6 ("SYMF") is outside watchlist[:5] -> must stay 'not_run' in SQLite
+        syms = ["SYMA", "SYMB", "SYMC", "SYMD", "SYME", "SYMF"]
+        prior_dates = [date(2026, 11, 20) + timedelta(days=i) for i in range(25)]
+        daily_rows, daily_idx = [], []
+        for d_i in prior_dates + [date(2026, 12, 18)]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": 502.0, "low": 499.0, "close": 501.0, "volume": 50_000_000})
+            for sym in syms:
+                daily_idx.append((sym, ts))
+                daily_rows.append({"open": 59.0, "high": 61.0, "low": 58.5, "close": 60.0, "volume": 2_000_000})
+        daily_df = pd.DataFrame(daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"]))
+
+        min_entries = {}
+        for i, sym in enumerate(syms):
+            px = 63.6 - i * 0.2  # Gaps: +6.0% down to +4.3% (< 1.5 * ATR=3.75) -> SYMF is #6
+            min_entries[sym] = [
+                (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), px - 0.5, px + 0.2, px - 0.6, px, 80000),
+                (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), px, px + 0.2, px - 0.1, px + 0.1, 40000),
+                (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), px + 0.1, px + 0.2, px, px + 0.15, 20000),
+                (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), px + 0.15, px + 3.0, px + 0.10, px + 2.9, 20000),
+            ]
+        min_df = _make_minute_df(min_entries)
+
+        data_client = MagicMock()
+        news_client = MagicMock()
+        news_resp = MagicMock()
+        news_resp.data = {"news": []}
+        news_client.get_news.return_value = news_resp
+
+        def fake_bars(req):
+            resp = MagicMock()
+            req_syms = list(req.symbol_or_symbols)
+            if str(req.timeframe).endswith("Day"):
+                resp.df = daily_df[daily_df.index.get_level_values(0).isin(req_syms)]
+            else:
+                sub = min_df[min_df.index.get_level_values(0).isin(req_syms)]
+                ts_idx = sub.index.get_level_values(1).tz_convert("UTC")
+                s_ts = pd.Timestamp(req.start)
+                e_ts = pd.Timestamp(req.end)
+                start_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                end_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                resp.df = sub[(ts_idx >= start_utc) & (ts_idx <= end_utc)]
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "bt_ai.db")
+            ai_summary = "1) SYMA kept\nDiscarded:\nSYMB, SYMC, SYMD, SYME"
+            with patch("scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
+                "scripts.backtest.evaluate_with_deepseek",
+                return_value=(
+                    {
+                        "SYMA": ("kept", "SYMA kept"),
+                        "SYMB": ("discarded", "No"),
+                        "SYMC": ("discarded", "No"),
+                        "SYMD": ("discarded", "No"),
+                        "SYME": ("discarded", "No"),
+                    },
+                    ai_summary,
+                ),
+            ):
+                res = run_backtest(
+                    MagicMock(), data_client, news_client,
+                    date(2026, 12, 18), date(2026, 12, 18), DataFeed.SIP,
+                    use_ai=True, deepseek_api_key="k", db_path=db_path,
+                )
+            self.assertEqual(res["summary"]["trades"], 1)
+            conn = sqlite3.connect(db_path)
+            symf_row = conn.execute(
+                "SELECT ai_decision FROM stock_picks WHERE ticker = 'SYMF' AND pass_type = '08:45 ET'"
+            ).fetchone()
+            conn.close()
+            self.assertIsNotNone(symf_row)
+            self.assertEqual(symf_row[0], "not_run")
+
+            # All-discarded AI response skips 09:35 execution -> 0 signals
+            with patch("scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
+                "scripts.backtest.evaluate_with_deepseek",
+                return_value=({s: ("discarded", "No") for s in syms[:5]}, "Discarded:\nALL"),
+            ):
+                res_disc = run_backtest(
+                    MagicMock(), data_client, news_client,
+                    date(2026, 12, 18), date(2026, 12, 18), DataFeed.SIP,
+                    use_ai=True, deepseek_api_key="k",
+                )
+            self.assertEqual(res_disc["summary"]["signals"], 0)
+
+    def test_daily_lookahead_allow_short_false_no_price_filter_and_no_compound(self):
+        # Prior bars ~60, but on 2026-12-17 (trade_date) daily bar drops to 5.0 (leaks only if < fails).
+        # HIGH ($155) only passes when enforce_price_filter=False on full-market scan.
+        prior_dates = [date(2026, 11, 20) + timedelta(days=i) for i in range(25)]
+        daily_rows, daily_idx = [], []
+        for d_i in prior_dates + [date(2026, 12, 17), date(2026, 12, 18)]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": 502.0, "low": 499.0, "close": 501.0, "volume": 50_000_000})
+            if d_i >= date(2026, 12, 17):
+                # Corrupt close=2.0 on trade_date so leaked daily bar fails price & gap checks
+                daily_idx.append(("SHRT", ts))
+                daily_rows.append({"open": 2.0, "high": 2.1, "low": 1.9, "close": 2.0, "volume": 100})
+                daily_idx.append(("HIGH", ts))
+                daily_rows.append({"open": 154.0, "high": 157.0, "low": 153.0, "close": 155.0, "volume": 2_000_000})
+            else:
+                daily_idx.append(("SHRT", ts))
+                daily_rows.append({"open": 59.0, "high": 61.0, "low": 58.5, "close": 60.0, "volume": 2_000_000})
+                daily_idx.append(("HIGH", ts))
+                daily_rows.append({"open": 154.0, "high": 157.0, "low": 153.0, "close": 155.0, "volume": 2_000_000})
+
+        daily_df = pd.DataFrame(daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"]))
+        min_df = _make_minute_df(
+            {
+                "SHRT": [
+                    (datetime(2026, 12, 17, 8, 30, tzinfo=ET_TZ), 57.5, 57.8, 56.9, 57.0, 80000),
+                    (datetime(2026, 12, 17, 9, 30, tzinfo=ET_TZ), 57.0, 57.2, 56.8, 56.9, 40000),
+                    (datetime(2026, 12, 17, 9, 35, tzinfo=ET_TZ), 56.9, 57.0, 56.8, 56.85, 20000),
+                    (datetime(2026, 12, 17, 9, 36, tzinfo=ET_TZ), 56.85, 56.90, 56.00, 56.10, 20000),
+                ],
+                "HIGH": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 162.5, 163.2, 162.4, 163.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 163.0, 163.3, 162.9, 163.2, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 163.2, 163.4, 163.1, 163.35, 20000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 163.35, 165.00, 163.30, 164.80, 20000),
+                ],
+            }
+        )
+
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            req_syms = list(req.symbol_or_symbols)
+            if str(req.timeframe).endswith("Day"):
+                resp.df = daily_df[daily_df.index.get_level_values(0).isin(req_syms)]
+            else:
+                sub = min_df[min_df.index.get_level_values(0).isin(req_syms)]
+                ts_idx = sub.index.get_level_values(1).tz_convert("UTC")
+                s_ts = pd.Timestamp(req.start)
+                e_ts = pd.Timestamp(req.end)
+                start_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                end_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                resp.df = sub[(ts_idx >= start_utc) & (ts_idx <= end_utc)]
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with patch("scripts.backtest.resolve_scan_symbols", return_value=["SHRT", "HIGH"]):
+            # allow_short=False, enforce_price_filter=True -> SHRT skipped, HIGH filtered out -> 0 trades
+            res_strict = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,
+                allow_short=False, enforce_price_filter=True,
+            )
+            self.assertEqual(res_strict["summary"]["signals"], 0)
+
+            # allow_short=True, enforce_price_filter=False, compound=False -> both trade, Day 2 sized off 100k
+            res_open = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,
+                allow_short=True, enforce_price_filter=False, compound=False,
+            )
+            self.assertEqual(res_open["summary"]["trades"], 2)
+            # With compound=False, 2 wins at rr=2.0 risk ~2000 -> pnl ~4000 each -> total <= 8000 (not compounded > 8150)
+            self.assertLessEqual(res_open["trades"][1]["pnl"], 4000.0)
+
+    def test_fetch_bars_batched_and_get_trading_days(self):
+        client = MagicMock()
+        df1 = _make_minute_df({"AAA": [(datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 10, 11, 9, 10.5, 100)]})
+        df2 = _make_minute_df({"BBB": [(datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 20, 21, 19, 20.5, 100)]})
+        r1, r2 = MagicMock(), MagicMock()
+        r1.df, r2.df = df1, df2
+        client.get_stock_bars.side_effect = [r1, r2]
+        from alpaca.data.timeframe import TimeFrame
+        out = fetch_bars_batched(
+            client, ["AAA", "BBB"], TimeFrame.Minute,
+            datetime(2026, 12, 18, 9, 0, tzinfo=ET_TZ),
+            datetime(2026, 12, 18, 10, 0, tzinfo=ET_TZ),
+            DataFeed.SIP,
+            batch_size=1,
+        )
+        self.assertEqual(sorted(set(out.index.get_level_values(0))), ["AAA", "BBB"])
+
+        spy_df = pd.DataFrame(
+            [{"open": 500, "high": 501, "low": 499, "close": 500, "volume": 1000}],
+            index=pd.MultiIndex.from_tuples(
+                [("SPY", datetime(2026, 12, 17, 0, 0, tzinfo=ET_TZ))], names=["symbol", "timestamp"]
+            ),
+        )
+        spy_resp = MagicMock()
+        spy_resp.df = spy_df
+        client.get_stock_bars.side_effect = [spy_resp]
+        days = get_trading_days(client, date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP)
+        self.assertEqual(days, [date(2026, 12, 17)])

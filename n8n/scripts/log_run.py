@@ -377,11 +377,20 @@ def _handle_ai(conn: sqlite3.Connection, run_date: str, execution_id: str | None
             1 if ai_output.strip() else 0,
             ai_output[:500] if ai_output.strip() else "No AI output",
         )
+        evaluated_raw = payload.get("evaluated_tickers")
+        evaluated_set = (
+            {str(t).upper() for t in evaluated_raw if str(t).strip()}
+            if isinstance(evaluated_raw, (list, tuple, set))
+            else None
+        )
         rows = conn.execute(
             "SELECT id, ticker, bias FROM stock_picks WHERE run_id = ?", (run_id,)
         ).fetchall()
         actionable_tickers = [
-            r[1] for r in rows if r[2] not in ("FILTERED OUT", "SKIP (ATR Exhausted)")
+            r[1]
+            for r in rows
+            if r[2] not in ("FILTERED OUT", "SKIP (ATR Exhausted)")
+            and (evaluated_set is None or r[1].upper() in evaluated_set)
         ]
         decisions = parse_ai_decisions(ai_output, actionable_tickers)
         for pick_id, ticker, bias in rows:
