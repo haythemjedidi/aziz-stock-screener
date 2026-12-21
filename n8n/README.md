@@ -75,3 +75,13 @@ If you want zero LLM usage and pure Python output:
 - `n8n/docker-compose.yml` mounts `./logs:/workspace/logs:rw` into both `n8n` and the `screener-ui` service (`python:3.12-alpine`, running as `1000:1000`).
 - Workflow checkpoints and `Error Trigger` events call `scripts/log_run.py` (non-fatal `continueRegularOutput`) to record `runs`, `node_events`, and `stock_picks` (including `--all` `FILTERED OUT` rows and rejection notes) into `n8n/logs/screener_logs.db`.
 - Open `http://localhost:5680/` (or `http://user-hp-pc:5680/` over Tailscale) to filter runs by date range, pass (`08:45 ET`, `09:35 ET`, `error`), node status, bias, outcome, and stock ticker checkboxes.
+
+## Historical Backtesting
+
+Run point-in-time historical simulations inside the `n8n` container (defaults to `--feed sip`; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
+
+```bash
+docker exec n8n python3 /workspace/aziz-stock-screener/scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18
+```
+
+Pass `--csv /workspace/logs/backtest.csv` or `--db /workspace/logs/backtest_logs.db` to export results without touching live `screener_logs.db`.

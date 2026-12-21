@@ -84,3 +84,11 @@ python3 scripts/place_order.py SOFI long --stop 19.70
 python3 scripts/place_order.py SOFI long --stop 19.70 --execute
 python3 scripts/place_order.py SOFI short --stop 20.30 --allow-short
 ```
+
+Backtest the two-pass pipeline over historical trading days (defaults to `--feed sip`, `--no-spus`, `--no-allow-short`, `--no-use-ai`; requires `DEEPSEEK_API_KEY` when `--use-ai` is passed):
+
+```bash
+python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18
+python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --spus --allow-short --use-ai --csv backtest.csv
+python3 scripts/backtest.py --start 2026-12-01 --end 2026-12-18 --no-spus --no-allow-short --no-use-ai --db /tmp/backtest_logs.db --json
+```
