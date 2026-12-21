@@ -76,6 +76,10 @@ SAMPLE_SPUS_CSV = """Date,Account,StockTicker,CUSIP,SecurityName,Shares,Price,Ma
 12/17/2026,SPUS,GOOGL,02079K305,Alphabet Inc,547552,266.0,145648832.0,4.57%
 12/17/2026,SPUS,MCHP,595017104,Microchip Technology,1000,64.53,64530.0,0.01%
 12/17/2026,SPUS,MCHP,595017104,Microchip Technology,1000,64.53,64530.0,0.01%
+12/17/2026,SPUS,ZERO,000000001,Zero Price Equity,10,0.0,0.0,0.00%
+12/17/2026,SPUS,BLNK,000000002,Blank Price Equity,10,,0.0,0.00%
+12/17/2026,SPUS,NANS,000000003,NaN Price Equity,10,NaN,0.0,0.00%
+12/17/2026,SPUS,INFS,000000004,Inf Price Equity,10,inf,0.0,0.00%
 12/17/2026,SPUS,003654100CVR,003654100CVR,ABIOMED INC,405,0.0,0.0,0.00%
 12/17/2026,SPUS,2602335D,BBG01Y2F01K3,TPG Inc,14708,0.0,0.0,0.00%
 12/17/2026,SPUS,Cash&Other,CASH,Cash,1,1.0,1.0,0.00%
@@ -99,6 +103,50 @@ class TestScanGappersSpus(unittest.TestCase):
             scan_gappers.parse_spus_csv("<!doctype html><html><body>Not Found</body></html>"),
             [],
         )
+
+    def test_parse_spus_csv_rejects_missing_price_column(self):
+        csv_no_price = "Date,Account,StockTicker\n12/17/2026,SPUS,AAPL\n"
+        self.assertEqual(scan_gappers.parse_spus_csv(csv_no_price), [])
+
+    def test_fetch_spus_symbols_populates_cache_on_miss_with_no_leftover_tmp(self):
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = SAMPLE_SPUS_CSV.encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        with patch.object(scan_gappers.urllib.request, "urlopen", return_value=fake_resp):
+            tickers = scan_gappers.fetch_spus_symbols(cache_path=self.cache_path, ttl_seconds=86400)
+        self.assertEqual(tickers, ["AAPL", "GOOGL", "MCHP"])
+        self.assertTrue(os.path.exists(self.cache_path))
+        self.assertEqual(os.listdir(self.tmp.name), ["spus_holdings.csv"])
+
+    def test_fetch_spus_symbols_raises_runtime_error_when_offline_and_no_cache(self):
+        with patch.object(scan_gappers.urllib.request, "urlopen", side_effect=URLError("offline")):
+            with self.assertRaises(RuntimeError):
+                scan_gappers.fetch_spus_symbols(cache_path=self.cache_path, ttl_seconds=86400)
+
+    def test_fetch_spus_symbols_refreshes_when_fresh_cache_is_corrupt_or_html(self):
+        with open(self.cache_path, "wb") as fh:
+            fh.write(b"\xff\xfe<!doctype html>corrupt")
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = SAMPLE_SPUS_CSV.encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        with patch.object(scan_gappers.urllib.request, "urlopen", return_value=fake_resp):
+            tickers = scan_gappers.fetch_spus_symbols(cache_path=self.cache_path, ttl_seconds=86400)
+        self.assertEqual(tickers, ["AAPL", "GOOGL", "MCHP"])
+
+    def test_fetch_spus_symbols_survives_unwritable_cache_and_invalid_utf8_stale_cache(self):
+        with open(self.cache_path, "wb") as fh:
+            fh.write(b"\xff\xfeinvalid-utf8")
+        old_ts = time.time() - 90000
+        os.utime(self.cache_path, (old_ts, old_ts))
+
+        fake_resp = MagicMock()
+        fake_resp.read.return_value = SAMPLE_SPUS_CSV.encode("utf-8")
+        fake_resp.__enter__.return_value = fake_resp
+        with patch.object(scan_gappers.urllib.request, "urlopen", return_value=fake_resp):
+            with patch.object(scan_gappers.os, "replace", side_effect=PermissionError("ro")):
+                tickers = scan_gappers.fetch_spus_symbols(cache_path=self.cache_path, ttl_seconds=86400)
+        self.assertEqual(tickers, ["AAPL", "GOOGL", "MCHP"])
+        self.assertEqual(os.listdir(self.tmp.name), ["spus_holdings.csv"])
 
     def test_fetch_spus_symbols_uses_fresh_cache_without_network(self):
         with open(self.cache_path, "w", encoding="utf-8") as fh:

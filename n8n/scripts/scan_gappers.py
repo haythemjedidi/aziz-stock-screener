@@ -16,6 +16,7 @@ import json
 import math
 import os
 import sys
+import tempfile
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -107,7 +108,7 @@ def parse_spus_csv(csv_text: str) -> list[str]:
     if not csv_text or "StockTicker" not in csv_text:
         return []
     reader = csv.DictReader(io.StringIO(csv_text))
-    if not reader.fieldnames or "StockTicker" not in reader.fieldnames:
+    if not reader.fieldnames or "StockTicker" not in reader.fieldnames or "Price" not in reader.fieldnames:
         return []
 
     seen: set[str] = set()
@@ -117,22 +118,51 @@ def parse_spus_csv(csv_text: str) -> list[str]:
         if not sym or not sym.isalpha() or len(sym) > 5 or sym in seen:
             continue
         raw_price = row.get("Price")
-        if raw_price is not None and str(raw_price).strip() != "":
-            try:
-                if float(raw_price) <= 0:
-                    continue
-            except ValueError:
-                continue
+        if raw_price is None or str(raw_price).strip() == "":
+            continue
+        try:
+            price = float(raw_price)
+        except ValueError:
+            continue
+        if not math.isfinite(price) or price <= 0:
+            continue
         seen.add(sym)
         tickers.append(sym)
     return tickers
 
 
 def _read_cached_spus(cache_path: str) -> list[str]:
-    if not os.path.exists(cache_path):
+    try:
+        with open(cache_path, "r", encoding="utf-8", errors="replace") as fh:
+            return parse_spus_csv(fh.read())
+    except OSError:
         return []
-    with open(cache_path, "r", encoding="utf-8") as fh:
-        return parse_spus_csv(fh.read())
+
+
+def _write_spus_cache(cache_path: str, csv_text: str) -> None:
+    tmp_path = ""
+    try:
+        parent = os.path.dirname(os.path.abspath(cache_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=parent or None,
+            prefix=".spus_holdings.",
+            suffix=".tmp",
+            mode="w",
+            encoding="utf-8",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(csv_text)
+        os.replace(tmp_path, cache_path)
+    except OSError as exc:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        print(f"[Warning] Could not write SPUS cache ({exc}).", file=sys.stderr)
 
 
 def fetch_spus_symbols(
@@ -141,12 +171,14 @@ def fetch_spus_symbols(
     url: str = SPUS_HOLDINGS_URL,
 ) -> list[str]:
     """Fetches SPUS ETF constituent tickers with 24h local cache and stale-cache fallback."""
-    if os.path.exists(cache_path):
+    try:
         age = time.time() - os.path.getmtime(cache_path)
         if age < ttl_seconds:
             cached = _read_cached_spus(cache_path)
             if cached:
                 return cached
+    except OSError:
+        pass
 
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -155,14 +187,6 @@ def fetch_spus_symbols(
         tickers = parse_spus_csv(csv_text)
         if not tickers:
             raise ValueError("SPUS holdings response did not contain valid CSV tickers")
-        parent = os.path.dirname(os.path.abspath(cache_path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        tmp_path = f"{cache_path}.tmp"
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            fh.write(csv_text)
-        os.replace(tmp_path, cache_path)
-        return tickers
     except Exception as exc:
         stale = _read_cached_spus(cache_path)
         if stale:
@@ -172,6 +196,9 @@ def fetch_spus_symbols(
             )
             return stale
         raise RuntimeError(f"Failed to fetch SPUS holdings and no cached list is available: {exc}") from exc
+
+    _write_spus_cache(cache_path, csv_text)
+    return tickers
 
 
 def resolve_scan_symbols(
