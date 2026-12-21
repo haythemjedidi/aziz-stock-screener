@@ -67,10 +67,11 @@ Clone or symlink into `~/.gemini/config/skills/aziz-stock-screener` (global) or 
 
 ## CLI Usage
 
-Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity; short setups are disabled by default unless `--allow-short` is passed):
+Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity; short setups and SPUS-only filtering are disabled by default unless `--allow-short` or `--spus` are passed):
 
 ```bash
 python3 scripts/scan_gappers.py
+python3 scripts/scan_gappers.py --spus
 python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json --allow-short
 ```
 

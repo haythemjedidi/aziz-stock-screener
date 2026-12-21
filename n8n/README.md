@@ -67,6 +67,7 @@ If you want zero LLM usage and pure Python output:
 
 - Days with zero qualifying candidates stop at `Has Pre-Market Candidates?` with **0 LLM tokens** spent.
 - **Shorting is disabled by default:** `scan_gappers.py` filters out short setups and `place_order.py` blocks short orders unless `--allow-short` is passed. To enable shorting in n8n, add `--allow-short` to `Run Pre-Market Scan`, `Refresh Finalists (5m OR & ATR Check)`, and `Execute Paper Bracket Order`.
+- **SPUS ETF filter is disabled by default:** `scan_gappers.py` scans all US equities unless `--spus` is passed. To restrict scans to SPUS ETF holdings in n8n, add `--spus` to `Run Pre-Market Scan` and `Refresh Finalists (5m OR & ATR Check)`.
 - `Execute Paper Bracket Order` runs `place_order.py` with `--execute`, automatically submitting a **paper-trading** bracket order (`paper=True` in `scripts/place_order.py`) when an actionable 09:35 ET setup is found. Remove `--execute` from that node if you prefer manual dry-run previews first.
 
 ## SQLite Run Logs & HTML Filter UI (Port 5680)
