@@ -263,6 +263,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
         with patch("scripts.backtest.urllib.request.urlopen", return_value=fake_resp) as mock_open:
             decisions, raw_text = evaluate_with_deepseek(candidates, api_key="k", model="deepseek-chat")
             sent_req = mock_open.call_args[0][0]
+            self.assertEqual(mock_open.call_args.kwargs.get("timeout"), 120)
             body = json.loads(sent_req.data.decode("utf-8"))
             sys_prompt = body["messages"][0]["content"]
 
