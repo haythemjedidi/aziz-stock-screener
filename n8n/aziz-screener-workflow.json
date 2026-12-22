@@ -36,7 +36,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '[]').trim();\nconst stderr = (item.stderr || '').trim();\nlet rows = [];\nlet parseError = false;\ntry {\n  rows = JSON.parse(raw);\n  if (!Array.isArray(rows)) rows = [];\n} catch (e) {\n  rows = [];\n  parseError = true;\n}\n\nconst candidates = rows.filter(\n  (r) => r.Bias && r.Bias !== 'FILTERED OUT' && r.Bias !== 'SKIP (ATR Exhausted)'\n);\n\nconst watchlistTickers = candidates.slice(0, 5).map((r) => r.Ticker).join(' ');\n\nconst lines = candidates.slice(0, 5).map((r) => (\n  `${r.Ticker} (${r.Track}) | $${r.Price} | Gap ${r['Gap %']}% | 3D ${r['3D Move %']}% | Bias: ${r.Bias} | Stop: ${r['VWAP Stop (Risk/sh)']} | Size: ${r.Size} | Targets: ${r['2:1 / 3:1 Targets']}\\nCatalyst: ${r['72h Catalyst Headlines']}`\n));\n\nreturn [{\n  json: {\n    hasCandidates: candidates.length > 0,\n    count: candidates.length,\n    watchlistTickers,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    allRowsJson: JSON.stringify(rows),\n    candidatesJson: JSON.stringify(candidates, null, 2),\n    deterministicSummary: candidates.length\n      ? `Pre-Market Stocks in Play (${candidates.length}):\\n\\n${lines.join('\\n\\n')}`\n      : 'Pre-Market Scan: No Stocks in Play qualified today.'\n  }\n}];"
+        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '[]').trim();\nconst stderr = (item.stderr || '').trim();\nlet rows = [];\nlet parseError = false;\ntry {\n  rows = JSON.parse(raw);\n  if (!Array.isArray(rows)) rows = [];\n} catch (e) {\n  rows = [];\n  parseError = true;\n}\n\nconst candidates = rows.filter(\n  (r) => r.Bias && r.Bias !== 'FILTERED OUT' && r.Bias !== 'SKIP (ATR Exhausted)'\n);\n\nconst candidateTickers = candidates.map((r) => r.Ticker);\nconst watchlistTickers = candidates.slice(0, 4).map((r) => r.Ticker).join(' ');\n\nconst lines = candidates.slice(0, 4).map((r) => (\n  `${r.Ticker} (${r.Track}) | $${r.Price} | Gap ${r['Gap %']}% | 3D ${r['3D Move %']}% | Bias: ${r.Bias} | Stop: ${r['VWAP Stop (Risk/sh)']} | Size: ${r.Size} | Targets: ${r['2:1 / 3:1 Targets']}\\nCatalyst: ${r['72h Catalyst Headlines']}`\n));\n\nreturn [{\n  json: {\n    hasCandidates: candidates.length > 0,\n    count: candidates.length,\n    candidateTickers,\n    watchlistTickers,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    allRowsJson: JSON.stringify(rows),\n    candidatesJson: JSON.stringify(candidates, null, 2),\n    deterministicSummary: candidates.length\n      ? `Pre-Market Stocks in Play (${candidates.length}):\\n\\n${lines.join('\\n\\n')}`\n      : 'Pre-Market Scan: No Stocks in Play qualified today.'\n  }\n}];"
       },
       "id": "ac940b3b-c295-4b03-92fe-2c17e732b594",
       "name": "Parse Pre-Market Candidates",
@@ -82,23 +82,10 @@
     },
     {
       "parameters": {
-        "command": "=printf '%s' '{{ $('Parse Pre-Market Candidates').item.json.watchlistTickers }}' > /tmp/aziz_watchlist.txt"
-      },
-      "id": "20919411-6440-4066-96d1-6e1d783293cb",
-      "name": "Save Watchlist",
-      "type": "n8n-nodes-base.executeCommand",
-      "typeVersion": 1,
-      "position": [
-        848,
-        752
-      ]
-    },
-    {
-      "parameters": {
         "promptType": "define",
         "text": "={{ $('Parse Pre-Market Candidates').item.json.candidatesJson }}",
         "options": {
-          "systemMessage": "You are an Andrew Aziz Stocks in Play analyst. Review the JSON array of pre-market candidates.\n1. Inspect each ticker's '72h Catalyst Headlines' field to identify the driving fundamental catalyst (earnings, guidance, FDA decision, analyst rating, major contract, sector sympathy).\n2. ONLY use the SearXNG Web Search tool if a ticker shows 'No 72h Alpaca headline' or needs float / short-interest (>30%) clarification.\n3. Discard tickers moving on slow drift with no real fundamental catalyst.\n4. Pick the top 2-3 cleanest Stocks in Play and return a concise Telegram-ready summary with: Ticker, Track, Price, Gap / 3D %, Catalyst, Bias, VWAP Stop & Share Size, and 2:1 / 3:1 Targets (preserving any ATR warnings)."
+          "systemMessage": "You are an Andrew Aziz Stocks in Play analyst. Review the JSON array of pre-market candidates.\n1. Inspect each ticker's '72h Catalyst Headlines' field to confirm a real company-specific fundamental catalyst (earnings, guidance, FDA decision, analyst rating, major contract).\n2. ONLY use the SearXNG Web Search tool if a ticker shows 'No 72h Alpaca headline' or needs float / short-interest (>30%) clarification.\n3. Discard: (a) leveraged, inverse, or index ETFs; (b) sector noise where multiple stocks in the same sector are moving together without a unique company catalyst; and (c) slow-drift stocks with no real fundamental catalyst.\n4. Pick the top 3-4 cleanest single-stock Stocks in Play first with: Ticker, Track, Price, Gap / 3D %, Catalyst, Bias, VWAP Stop & Share Size, and 2:1 / 3:1 Targets (preserving any ATR warnings), then add a 'Discarded:' section listing every rejected ticker and why."
         }
       },
       "id": "201e95e5-d729-4dc7-a6b1-cba4f84c1042",
@@ -106,7 +93,34 @@
       "type": "@n8n/n8n-nodes-langchain.agent",
       "typeVersion": 1.7,
       "position": [
+        848,
+        752
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = ($input.first() && $input.first().json) || {};\nconst pm = $('Parse Pre-Market Candidates').item.json;\nconst candidateTickers = Array.isArray(pm.candidateTickers) ? pm.candidateTickers : [];\nconst rawOutput = typeof item.output === 'string' ? item.output.trim() : '';\n\nconst fallback = () => ([{\n  json: {\n    watchlistTickers: pm.watchlistTickers || '',\n    evaluatedTickers: candidateTickers,\n    aiOutput: '',\n    telegramMessage: pm.deterministicSummary,\n    usedFallback: true\n  }\n}]);\n\nif (item.error || !rawOutput) {\n  return fallback();\n}\n\nconst escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\nconst splitIdx = rawOutput.search(/^\\s*(?:[*#_>-]+\\s*)*discarded\\b.*$/im);\nconst keptText = splitIdx >= 0 ? rawOutput.slice(0, splitIdx) : rawOutput;\nconst discardedText = splitIdx >= 0 ? rawOutput.slice(splitIdx) : '';\n\nlet matchedAny = false;\nconst keptTickers = [];\nfor (const ticker of candidateTickers) {\n  const sym = String(ticker || '').trim().toUpperCase();\n  if (!sym) continue;\n  const pat = new RegExp(`\\\\b${escapeRegExp(sym)}\\\\b`);\n  if (pat.test(keptText)) {\n    matchedAny = true;\n    keptTickers.push(sym);\n  } else if (pat.test(discardedText)) {\n    matchedAny = true;\n  }\n}\n\nif (!matchedAny) {\n  return fallback();\n}\n\nreturn [{\n  json: {\n    watchlistTickers: keptTickers.slice(0, 4).join(' '),\n    evaluatedTickers: candidateTickers,\n    aiOutput: rawOutput,\n    telegramMessage: rawOutput,\n    usedFallback: false\n  }\n}];"
+      },
+      "id": "b1a10001-0000-4000-8000-000000000007",
+      "name": "Parse AI Watchlist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
         1072,
+        752
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=printf '%s' '{{ $('Parse AI Watchlist').item.json.watchlistTickers }}' > /tmp/aziz_watchlist.txt"
+      },
+      "id": "20919411-6440-4066-96d1-6e1d783293cb",
+      "name": "Save Watchlist",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1280,
         752
       ]
     },
@@ -134,7 +148,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary }}",
+        "text": "={{ $('Parse AI Watchlist').item.json.telegramMessage }}",
         "additionalFields": {}
       },
       "id": "2e6d0062-994f-4e73-b619-0d31a66c9b12",
@@ -142,7 +156,7 @@
       "type": "n8n-nodes-base.telegram",
       "typeVersion": 1.2,
       "position": [
-        1344,
+        1488,
         752
       ],
       "webhookId": "0ea8c0a1-c223-4338-984a-aedd677ef772",
@@ -347,14 +361,14 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.watchlistTickers, ai_output: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? ($('AI Catalyst Evaluator (Optional)').item.json.output || '') : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? ($('AI Catalyst Evaluator (Optional)').item.json.output || $('Parse Pre-Market Candidates').item.json.deterministicSummary) : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.watchlistTickers : '', evaluated_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.evaluatedTickers : [], ai_output: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? $('Parse AI Watchlist').item.json.aiOutput : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.telegramMessage : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000002",
       "name": "Log AI & Pre-Market Telegram",
       "type": "n8n-nodes-base.executeCommand",
       "typeVersion": 1,
       "position": [
-        1584,
+        1712,
         832
       ],
       "onError": "continueRegularOutput"
@@ -452,7 +466,7 @@
       "main": [
         [
           {
-            "node": "Save Watchlist",
+            "node": "AI Catalyst Evaluator (Optional)",
             "type": "main",
             "index": 0
           }
@@ -466,18 +480,29 @@
         ]
       ]
     },
-    "Save Watchlist": {
+    "AI Catalyst Evaluator (Optional)": {
       "main": [
         [
           {
-            "node": "AI Catalyst Evaluator (Optional)",
+            "node": "Parse AI Watchlist",
             "type": "main",
             "index": 0
           }
         ]
       ]
     },
-    "AI Catalyst Evaluator (Optional)": {
+    "Parse AI Watchlist": {
+      "main": [
+        [
+          {
+            "node": "Save Watchlist",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Watchlist": {
       "main": [
         [
           {
