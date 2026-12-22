@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import unittest
 
 
@@ -169,3 +171,90 @@ class TestWorkflows(unittest.TestCase):
             for n in wf_tmpl["nodes"]
         ]
         self.assertEqual(live_norm, tmpl_norm)
+
+    def test_parse_ai_watchlist_runtime_edge_cases(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+
+        with open("n8n/Aziz_Stock_Screener.json", "r", encoding="utf-8") as fh:
+            wf = json.load(fh)
+        nodes_by_name = {n["name"]: n for n in wf["nodes"]}
+        pm_js = nodes_by_name["Parse Pre-Market Candidates"]["parameters"]["jsCode"]
+        ai_js = nodes_by_name["Parse AI Watchlist"]["parameters"]["jsCode"]
+
+        driver = """
+const assert = require('assert');
+const [pmCode, aiCode] = JSON.parse(process.argv[1]);
+const runPm = (stdout, exitCode = 0) => {
+  const fn = new Function('$input', pmCode);
+  return fn({ first: () => ({ json: { stdout, stderr: '', exitCode } }) })[0].json;
+};
+const runAi = (inputJson, pmJson) => {
+  const fn = new Function('$input', '$', aiCode);
+  return fn(
+    { first: () => ({ json: inputJson }) },
+    (name) => {
+      assert.strictEqual(name, 'Parse Pre-Market Candidates');
+      return { item: { json: pmJson } };
+    }
+  )[0].json;
+};
+
+const sampleRows = [
+  { Ticker: 'NVDA', Track: 'Day 1 Gapper', Price: 90, 'Gap %': 5, '3D Move %': 5, Bias: 'LONG (Buy)', 'VWAP Stop (Risk/sh)': '$89.00 ($1.00)', Size: '200 sh', '2:1 / 3:1 Targets': '$92 / $93', '72h Catalyst Headlines': 'Earnings beat' },
+  { Ticker: 'ON', Track: 'Day 1 Gapper', Price: 50, 'Gap %': 4, '3D Move %': 4, Bias: 'LONG (Buy)', 'VWAP Stop (Risk/sh)': '$49.00 ($1.00)', Size: '200 sh', '2:1 / 3:1 Targets': '$52 / $53', '72h Catalyst Headlines': 'Contract' },
+  { Ticker: 'AI', Track: 'Day 1 Gapper', Price: 30, 'Gap %': 3, '3D Move %': 3, Bias: 'LONG (Buy)', 'VWAP Stop (Risk/sh)': '$29.00 ($1.00)', Size: '200 sh', '2:1 / 3:1 Targets': '$32 / $33', '72h Catalyst Headlines': 'No 72h Alpaca headline' },
+  { Ticker: 'BRK.B', Track: 'Day 1 Gapper', Price: 80, 'Gap %': 2.5, '3D Move %': 2, Bias: 'LONG (Buy)', 'VWAP Stop (Risk/sh)': '$79.00 ($1.00)', Size: '200 sh', '2:1 / 3:1 Targets': '$82 / $83', '72h Catalyst Headlines': 'Guidance' },
+  { Ticker: 'SO', Track: 'Day 1 Gapper', Price: 70, 'Gap %': 2.1, '3D Move %': 1, Bias: 'LONG (Buy)', 'VWAP Stop (Risk/sh)': '$69.00 ($1.00)', Size: '200 sh', '2:1 / 3:1 Targets': '$72 / $73', '72h Catalyst Headlines': 'Sector' },
+];
+const pm = runPm(JSON.stringify(sampleRows));
+assert.strictEqual(pm.watchlistTickers, 'NVDA ON AI BRK.B');
+assert.deepStrictEqual(pm.candidateTickers, ['NVDA', 'ON', 'AI', 'BRK.B', 'SO']);
+
+// 1. Error / empty / whitespace / non-string / disconnect bypass fallback
+for (const bad of [{ error: { message: 'timeout' } }, { output: '' }, { output: '   ' }, { output: null }, pm]) {
+  const res = runAi(bad, pm);
+  assert.strictEqual(res.watchlistTickers, 'NVDA ON AI BRK.B');
+  assert.strictEqual(res.aiOutput, '');
+  assert.strictEqual(res.telegramMessage, pm.deterministicSummary);
+  assert.strictEqual(res.usedFallback, true);
+}
+
+// 2. Zero-match prose fallback
+const zeroMatch = runAi({ output: 'Cannot inspect tickers right now.' }, pm);
+assert.strictEqual(zeroMatch.watchlistTickers, 'NVDA ON AI BRK.B');
+assert.strictEqual(zeroMatch.usedFallback, true);
+
+// 3. Single-line and multiline all-discarded clear watchlist
+for (const discOut of [
+  'No clean setups.\\n**Discarded:** NVDA, ON, AI, BRK.B, SO',
+  'No clean setups.\\nDiscarded:\\n- NVDA\\n- ON\\n- AI\\n- BRK.B\\n- SO',
+]) {
+  const res = runAi({ output: discOut }, pm);
+  assert.strictEqual(res.watchlistTickers, '');
+  assert.strictEqual(res.usedFallback, false);
+  assert.strictEqual(res.telegramMessage, discOut);
+}
+
+// 4. Short-word boundaries and dotted ticker (BRK.B)
+const shortRes = runAi({ output: 'NVDA - earnings on guidance\\nBRK.B - strong quarter\\nDiscarded:\\n- ON, AI, SO' }, pm);
+assert.strictEqual(shortRes.watchlistTickers, 'NVDA BRK.B');
+assert.strictEqual(shortRes.usedFallback, false);
+
+// 5. >4 kept tickers capped at 4
+const capRes = runAi({ output: 'NVDA ON AI BRK.B SO\\nDiscarded: none' }, pm);
+assert.strictEqual(capRes.watchlistTickers, 'NVDA ON AI BRK.B');
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", driver, json.dumps([pm_js, ai_js])],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_n8n_readme_bypass_does_not_instruct_deleting_ai_node(self):
+        with open("n8n/README.md", "r", encoding="utf-8") as fh:
+            readme = fh.read()
+        self.assertNotIn("Delete (or disconnect) `AI Catalyst Evaluator (Optional)`", readme)
+        self.assertIn("`Parse AI Watchlist`", readme)

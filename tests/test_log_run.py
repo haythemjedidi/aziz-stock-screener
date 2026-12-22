@@ -214,6 +214,23 @@ class TestLogRun(unittest.TestCase):
         self.assertEqual(decisions_unparsed["BB"][0], "not_run")
         self.assertEqual(decisions_unparsed["MCHP"][0], "not_run")
 
+    def test_parse_ai_single_line_discarded_header_retained(self):
+        all_disc = parse_ai_decisions(
+            "No clean setups today.\n**Discarded:** NVDA, AMD, ON",
+            ["NVDA", "AMD", "ON"],
+        )
+        for sym in ("NVDA", "AMD", "ON"):
+            self.assertEqual(all_disc[sym][0], "discarded")
+            self.assertIn("Discarded:", all_disc[sym][1])
+
+        mixed = parse_ai_decisions(
+            "1) NVDA - earnings\n**Discarded:** AMD, ON",
+            ["NVDA", "AMD", "ON"],
+        )
+        self.assertEqual(mixed["NVDA"][0], "kept")
+        self.assertEqual(mixed["AMD"], ("discarded", "**Discarded:** AMD, ON"))
+        self.assertEqual(mixed["ON"], ("discarded", "**Discarded:** AMD, ON"))
+
     def test_mismatched_execution_id_does_not_overwrite_earlier_run(self):
         run1 = handle_event(
             self.db_path,

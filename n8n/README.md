@@ -59,8 +59,8 @@ export ALPACA_SECRET_KEY="your_secret"
 ## 4. Disabling / Bypassing the Optional AI Agent Node
 
 If you want zero LLM usage and pure Python output:
-1. Delete (or disconnect) `AI Catalyst Evaluator (Optional)`, `DeepSeek Chat Model`, and `SearXNG Web Search`.
-2. Connect the true branch of `Has Pre-Market Candidates?` directly to `Parse AI Watchlist` (which automatically falls back to the deterministic top 4 candidates and `deterministicSummary`, writes `/tmp/aziz_watchlist.txt` in `Save Watchlist`, and sends `Send Pre-Market Watchlist (Telegram)`).
+1. Disable or disconnect `AI Catalyst Evaluator (Optional)`, `DeepSeek Chat Model`, and `SearXNG Web Search` (keep the `AI Catalyst Evaluator (Optional)` node on the canvas so `Log AI & Pre-Market Telegram`'s `isExecuted` check stays valid).
+2. Connect the true branch of `Has Pre-Market Candidates?` directly to `Parse AI Watchlist` (not `Save Watchlist`, because downstream nodes read from `Parse AI Watchlist`, which automatically falls back to the deterministic top 4 candidates and `deterministicSummary`, writes `/tmp/aziz_watchlist.txt` in `Save Watchlist`, and sends `Send Pre-Market Watchlist (Telegram)`).
 
 When `AI Catalyst Evaluator (Optional)` is enabled, it locks up to 3–4 single-stock Stocks in Play (rejecting ETFs, sector-wide sympathy noise, and non-catalyst drift via a `Discarded:` section) before `Parse AI Watchlist` updates `/tmp/aziz_watchlist.txt`. If the AI node errors or returns unparseable output, `Parse AI Watchlist` automatically falls back to the deterministic top 4 summary.
 

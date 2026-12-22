@@ -24,7 +24,7 @@
 - AI returns prose containing zero candidate tickers (hallucinated symbols or non-watchlist message) -> `Parse AI Watchlist` treats `matchedAny === false` as unparseable and falls back to the deterministic top 4 tickers rather than wiping `/tmp/aziz_watchlist.txt`.
 - AI succeeds and explicitly places all candidate tickers under `Discarded:` -> `Parse AI Watchlist` sets `watchlistTickers = ""` (clearing `/tmp/aziz_watchlist.txt` via `Save Watchlist`) and sends the AI explanation to Telegram.
 - Short/ambiguous tickers (e.g., `ON`, `AI`, `SO`) in prose -> whole-word regex `\bTICKER\b` prevents partial-word false positives in `Parse AI Watchlist`.
-- Bypassing the AI node (`Has Pre-Market Candidates?` connected directly to `Parse AI Watchlist` or `Save Watchlist`) -> `Parse AI Watchlist` only reads `$input.first().json` and `$('Parse Pre-Market Candidates').item.json`, and `Log AI & Pre-Market Telegram` retains `$('AI Catalyst Evaluator (Optional)').isExecuted` safety.
+- Bypassing the AI node (`Has Pre-Market Candidates?` connected directly to `Parse AI Watchlist`, with `AI Catalyst Evaluator (Optional)` disconnected/disabled on the canvas) -> `Parse AI Watchlist` only reads `$input.first().json` and `$('Parse Pre-Market Candidates').item.json`, and `Log AI & Pre-Market Telegram` retains `$('AI Catalyst Evaluator (Optional)').isExecuted` safety.
 
 ---
 

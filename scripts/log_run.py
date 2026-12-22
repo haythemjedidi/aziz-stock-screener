@@ -145,9 +145,13 @@ def parse_ai_decisions(ai_text: str, tickers: list[str]) -> dict[str, tuple[str,
     if not cleaned:
         return {t: ("not_run", "") for t in tickers}
 
-    parts = re.split(r"(?im)^\s*(?:[*#_>-]+\s*)*discarded\b.*$", cleaned, maxsplit=1)
-    kept_text = parts[0]
-    discarded_text = parts[1] if len(parts) > 1 else ""
+    match = re.search(r"(?im)^\s*(?:[*#_>-]+\s*)*discarded\b.*$", cleaned)
+    if match:
+        kept_text = cleaned[: match.start()]
+        discarded_text = cleaned[match.start() :]
+    else:
+        kept_text = cleaned
+        discarded_text = ""
 
     results: dict[str, tuple[str, str]] = {}
     matched_any = False
