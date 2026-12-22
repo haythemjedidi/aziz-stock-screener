@@ -648,9 +648,9 @@ def find_and_simulate_aziz_trade(
             continue
 
         driver = float(row.get("_directional_driver", 0.0) or 0.0)
-        if bias == "EXTREME REVERSAL SHORT" or (driver < 0 and allow_short):
+        if (bias == "EXTREME REVERSAL SHORT" or driver < 0) and allow_short:
             side = "short"
-        elif driver > 0:
+        elif driver > 0 and bias != "EXTREME REVERSAL SHORT":
             side = "long"
         else:
             continue

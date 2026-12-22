@@ -1195,3 +1195,124 @@ class TestAzizExecutionCore(unittest.TestCase):
             conn.close()
             self.assertIsNotNone(day2_order)
             self.assertEqual(day2_order[0], "skipped")
+
+    def test_review_fixes_extreme_reversal_short_skip_atr_unmasked_and_zero_qty(self):
+        d = date(2026, 12, 18)
+        # 1. EXTREME REVERSAL SHORT must be blocked when allow_short=False
+        ers_bars = _make_minute_df(
+            {
+                "ERS": [
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 50.0, 50.5, 50.0, 50.2, 40000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 50.0, 50.1, 49.6, 49.7, 50000),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 49.7, 49.8, 48.0, 48.2, 50000),
+                ]
+            }
+        )
+        ers_rows = [
+            {
+                "Ticker": "ERS",
+                "Track": "Day 1 Gapper",
+                "Price": 50.1,
+                "Gap %": 18.0,
+                "3D Move %": 18.0,
+                "Bias": "EXTREME REVERSAL SHORT",
+                "Notes": "In Play",
+                "_or_high": 50.5,
+                "_or_low": 50.0,
+                "_atr": 5.0,
+                "_directional_driver": 18.0,
+            }
+        ]
+        self.assertIsNone(
+            find_and_simulate_aziz_trade(
+                ers_rows, ers_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+            )
+        )
+
+        # 2. Unmasked SKIP (ATR Exhausted) check: Notes == "In Play", 2R <= ATR, and post-entry bars exist
+        skip_bars = _make_minute_df(
+            {
+                "SKIP": [
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 50.1, 50.5, 50.0, 50.3, 40000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 50.4, 50.9, 50.3, 50.8, 50000),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 50.8, 53.0, 50.7, 52.8, 50000),
+                ]
+            }
+        )
+        skip_rows = [
+            {
+                "Ticker": "SKIP",
+                "Track": "Day 1 Gapper",
+                "Price": 50.3,
+                "Gap %": 5.0,
+                "3D Move %": 5.0,
+                "Bias": "SKIP (ATR Exhausted)",
+                "Notes": "In Play",
+                "_or_high": 50.5,
+                "_or_low": 50.0,
+                "_atr": 5.0,
+                "_directional_driver": 5.0,
+            }
+        ]
+        self.assertIsNone(
+            find_and_simulate_aziz_trade(
+                skip_rows, skip_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+            )
+        )
+
+        # 3. Buying power < entry_price yields qty == 0 -> skips costly ticker cleanly and trades cheaper one
+        bp_bars = _make_minute_df(
+            {
+                "EXP": [
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 99.0, 100.0, 98.5, 99.5, 40000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 100.0, 101.2, 99.9, 101.0, 50000),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 101.0, 106.0, 100.8, 105.5, 50000),
+                ],
+                "CHEP": [
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 19.5, 20.0, 19.0, 19.6, 40000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 19.8, 20.5, 19.7, 20.4, 50000),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 20.4, 25.0, 20.3, 24.8, 50000),
+                ],
+            }
+        )
+        bp_rows = [
+            {
+                "Ticker": "EXP",
+                "Track": "Day 1 Gapper",
+                "Price": 99.5,
+                "Gap %": 8.0,
+                "3D Move %": 8.0,
+                "Bias": "LONG (Buy)",
+                "Notes": "In Play",
+                "_or_high": 100.0,
+                "_or_low": 98.5,
+                "_atr": 8.0,
+                "_directional_driver": 8.0,
+            },
+            {
+                "Ticker": "CHEP",
+                "Track": "Day 1 Gapper",
+                "Price": 19.6,
+                "Gap %": 4.0,
+                "3D Move %": 4.0,
+                "Bias": "LONG (Buy)",
+                "Notes": "In Play",
+                "_or_high": 20.0,
+                "_or_low": 19.0,
+                "_atr": 5.0,
+                "_directional_driver": 4.0,
+            },
+        ]
+        # With buying_power=10.0, both yield qty == 0 -> returns None cleanly
+        self.assertIsNone(
+            find_and_simulate_aziz_trade(
+                bp_rows, bp_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=10.0, allow_short=False
+            )
+        )
+        # With buying_power=45.0, EXP yields qty == 0 (skipped) and CHEP trades qty=2
+        bp_trade = find_and_simulate_aziz_trade(
+            bp_rows, bp_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=45.0, allow_short=False
+        )
+        self.assertIsNotNone(bp_trade)
+        self.assertEqual(bp_trade["ticker"], "CHEP")
+        self.assertEqual(bp_trade["qty"], 2)
