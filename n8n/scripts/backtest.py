@@ -5,6 +5,33 @@ Historical Two-Pass Pipeline Backtester for the Andrew Aziz Screener.
 Reconstructs 08:45 ET pre-market scans, optional DeepSeek catalyst filtering,
 09:35 ET opening-range checks, and 09:36-16:00 ET bracket order simulations
 point-in-time using Alpaca historical bars and bounded Alpaca news.
+
+Example Commands (load n8n/.env first when running on host):
+    set -a && source n8n/.env && set +a
+
+    # Fast smoke test on specific tickers
+    python3 scripts/backtest.py NVDA AAPL --start 2026-11-01 --end 2026-11-30
+
+    # Fast SPUS ETF universe test (~110 Halal S&P 500 equities)
+    python3 scripts/backtest.py --spus --start 2026-11-01 --end 2026-11-30
+
+    # Full US market (defaults: --feed sip, --no-spus, --no-allow-short, --no-use-ai)
+    python3 scripts/backtest.py --start 2026-11-01 --end 2026-11-30
+
+    # Free IEX feed, shorts enabled, no $10-$100 filter, non-compounding sizing
+    python3 scripts/backtest.py --spus --feed iex --allow-short --no-price-filter --no-compound --equity 50000 --risk-pct 1.0 --rr 2.0 --start 2026-11-01 --end 2026-11-30
+
+    # With DeepSeek AI catalyst filtering (requires DEEPSEEK_API_KEY)
+    DEEPSEEK_API_KEY="your_key" python3 scripts/backtest.py --spus --use-ai --deepseek-model deepseek-chat --start 2026-12-01 --end 2026-12-18
+
+    # Export CSV, isolated SQLite DB, and custom verbose .log file
+    python3 scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18 --csv n8n/logs/backtest.csv --db /tmp/backtest_logs.db --log-file n8n/logs/spus_test.log -v
+
+    # Quiet JSON output without writing a .log file
+    python3 scripts/backtest.py NVDA --start 2026-12-01 --end 2026-12-18 --json --quiet --no-log-file
+
+    # Inside the n8n Docker container
+    docker exec n8n python3 /workspace/aziz-stock-screener/scripts/backtest.py --spus --start 2026-11-01 --end 2026-11-30
 """
 
 import argparse
