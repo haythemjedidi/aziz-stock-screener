@@ -228,6 +228,8 @@ def evaluate_candidates_at_time(
 
         pm_vol = 0
         or_5m_str = "Pre-Open"
+        or_high = 0.0
+        or_low = 0.0
         or_range = 0.0
         today_move_used = 0.0
         price = prev_close
@@ -341,6 +343,10 @@ def evaluate_candidates_at_time(
                 "Size": size_str,
                 "2:1 / 3:1 Targets": targets_str,
                 "Notes": "; ".join(reasons) if reasons else "In Play",
+                "_or_high": round(or_high, 2),
+                "_or_low": round(or_low, 2),
+                "_atr": round(atr_14, 4),
+                "_directional_driver": round(directional_driver, 4),
             }
         )
 
@@ -466,6 +472,285 @@ def simulate_bracket_trade(
         }
     )
     return base
+
+
+def compute_aziz_stop(
+    entry_price: float,
+    vwap_at_entry: float,
+    or_high: float,
+    or_low: float,
+    atr_14: float,
+    is_long: bool,
+) -> tuple[float, float] | None:
+    """Computes structural stop with minimum floor and 2R <= ATR realism check."""
+    entry_price = round(float(entry_price), 2)
+    if is_long:
+        struct_stop = round(min(float(vwap_at_entry), float(or_low)) - STOP_BUFFER, 2)
+        raw_dist = entry_price - struct_stop
+    else:
+        struct_stop = round(max(float(vwap_at_entry), float(or_high)) + STOP_BUFFER, 2)
+        raw_dist = struct_stop - entry_price
+
+    min_stop_floor = round(max(0.20, 0.003 * entry_price, 0.15 * float(atr_14)), 2)
+    if raw_dist < min_stop_floor:
+        stop_price = (
+            round(entry_price - min_stop_floor, 2)
+            if is_long
+            else round(entry_price + min_stop_floor, 2)
+        )
+    else:
+        stop_price = struct_stop
+
+    stop_dist = round((entry_price - stop_price) if is_long else (stop_price - entry_price), 2)
+    if stop_dist <= 0:
+        return None
+    if atr_14 > 0 and (2.0 * stop_dist) > float(atr_14):
+        return None
+    return stop_price, stop_dist
+
+
+def simulate_aziz_scaleout(
+    post_entry_bars: pd.DataFrame,
+    ticker: str,
+    side: str,
+    entry_price: float,
+    entry_time: datetime,
+    stop_price: float,
+    stop_dist: float,
+    qty: int,
+    rr: float = 2.0,
+) -> dict:
+    """Simulates 50%/25%/25% scale-out exits with break-even stop protection after T1."""
+    is_long = side in ("long", "buy")
+    entry_price = round(float(entry_price), 2)
+    stop_price = round(float(stop_price), 2)
+    stop_dist = round(float(stop_dist), 2)
+
+    if is_long:
+        t1_price = round(entry_price + stop_dist, 2)
+        t2_price = round(entry_price + (rr * stop_dist), 2)
+        t3_price = round(entry_price + ((rr + 1.0) * stop_dist), 2)
+    else:
+        t1_price = round(max(0.01, entry_price - stop_dist), 2)
+        t2_price = round(max(0.01, entry_price - (rr * stop_dist)), 2)
+        t3_price = round(max(0.01, entry_price - ((rr + 1.0) * stop_dist)), 2)
+
+    q1 = 1 if qty == 1 else qty // 2
+    q2 = qty // 4
+    q3 = qty - q1 - q2
+    open_q1, open_q2, open_q3 = q1, q2, q3
+
+    bars = _ensure_et_index(post_entry_bars.sort_index()) if not post_entry_bars.empty else post_entry_bars
+    if not bars.empty:
+        bars = bars[bars.index > entry_time].between_time("09:36", "15:59")
+
+    current_stop = stop_price
+    t1_filled = False
+    eod_closed = False
+    realized_legs: list[tuple[int, float]] = []
+    exit_time = None
+
+    for ts, bar in bars.iterrows():
+        low = float(bar["low"])
+        high = float(bar["high"])
+        hit_stop = (low <= current_stop) if is_long else (high >= current_stop)
+        if hit_stop:
+            rem = open_q1 + open_q2 + open_q3
+            if rem > 0:
+                realized_legs.append((rem, current_stop))
+                open_q1 = open_q2 = open_q3 = 0
+                exit_time = ts.isoformat()
+            break
+
+        if open_q1 > 0 and ((high >= t1_price) if is_long else (low <= t1_price)):
+            realized_legs.append((open_q1, t1_price))
+            open_q1 = 0
+            t1_filled = True
+            exit_time = ts.isoformat()
+        if open_q2 > 0 and ((high >= t2_price) if is_long else (low <= t2_price)):
+            realized_legs.append((open_q2, t2_price))
+            open_q2 = 0
+            exit_time = ts.isoformat()
+        if open_q3 > 0 and ((high >= t3_price) if is_long else (low <= t3_price)):
+            realized_legs.append((open_q3, t3_price))
+            open_q3 = 0
+            exit_time = ts.isoformat()
+
+        if open_q1 == 0 and open_q2 == 0 and open_q3 == 0:
+            break
+        if t1_filled:
+            current_stop = entry_price
+
+    rem = open_q1 + open_q2 + open_q3
+    if rem > 0 and not bars.empty:
+        eod_px = round(float(bars["close"].iloc[-1]), 2)
+        realized_legs.append((rem, eod_px))
+        exit_time = bars.index[-1].isoformat()
+        eod_closed = True
+
+    pnl = round(
+        sum((((px - entry_price) if is_long else (entry_price - px)) * q) for q, px in realized_legs),
+        2,
+    )
+    closed_qty = sum(q for q, _ in realized_legs)
+    avg_exit = round(sum(q * px for q, px in realized_legs) / closed_qty, 2) if closed_qty > 0 else None
+    risk_dollars = qty * stop_dist
+    r_mult = round(pnl / risk_dollars, 2) if risk_dollars > 0 else 0.0
+    status = "eod_close" if eod_closed else ("win" if pnl > 0 else "loss")
+
+    return {
+        "ticker": ticker,
+        "side": "long" if is_long else "short",
+        "strategy": "aziz",
+        "entry_price": entry_price,
+        "stop_price": stop_price,
+        "target_price": t2_price,
+        "t1_price": t1_price,
+        "t2_price": t2_price,
+        "t3_price": t3_price,
+        "qty": qty,
+        "exit_price": avg_exit,
+        "status": status,
+        "pnl": pnl,
+        "r_multiple": r_mult,
+        "fill_time": entry_time.isoformat(),
+        "exit_time": exit_time,
+    }
+
+
+def find_and_simulate_aziz_trade(
+    open_rows: list[dict],
+    day_min_bars: pd.DataFrame,
+    trade_date: date,
+    equity: float,
+    risk_pct: float,
+    rr: float,
+    buying_power: float,
+    allow_short: bool = False,
+) -> dict | None:
+    """Finds the first 5m ORB + VWAP confirmation in 09:36-11:30 ET and simulates exits."""
+    if day_min_bars.empty or not isinstance(day_min_bars.index, pd.MultiIndex):
+        return None
+    available_syms = set(day_min_bars.index.get_level_values(0))
+    eod_cutoff = datetime.combine(trade_date, time(15, 59), tzinfo=ET_TZ)
+    max_dollar_risk = equity * (risk_pct / 100.0)
+
+    candidates: list[dict] = []
+    all_window_times: set[datetime] = set()
+
+    for row in open_rows:
+        bias = row.get("Bias", "")
+        if bias in ("FILTERED OUT", "SKIP (ATR Exhausted)") or row.get("Notes") != "In Play":
+            continue
+        or_high = float(row.get("_or_high", 0.0) or 0.0)
+        or_low = float(row.get("_or_low", 0.0) or 0.0)
+        if not (or_high >= or_low > 0.0):
+            continue
+
+        driver = float(row.get("_directional_driver", 0.0) or 0.0)
+        if bias == "EXTREME REVERSAL SHORT" or (driver < 0 and allow_short):
+            side = "short"
+        elif driver > 0:
+            side = "long"
+        else:
+            continue
+
+        sym = row["Ticker"]
+        if sym not in available_syms:
+            continue
+        sym_bars = _ensure_et_index(day_min_bars.loc[sym].sort_index())
+        sym_bars = sym_bars[sym_bars.index.date == trade_date].between_time("04:00", "15:59")
+        if sym_bars.empty:
+            continue
+
+        tp = (sym_bars["high"] + sym_bars["low"] + sym_bars["close"]) / 3.0
+        cum_vol = sym_bars["volume"].astype(float).cumsum()
+        cum_pv = (tp * sym_bars["volume"].astype(float)).cumsum()
+        vwap_series = cum_pv.divide(cum_vol).where(cum_vol > 0, sym_bars["close"]).round(2)
+
+        window_bars = sym_bars.between_time("09:36", "11:30")
+        if window_bars.empty:
+            continue
+
+        all_window_times.update(window_bars.index.tolist())
+        candidates.append(
+            {
+                "row": row,
+                "ticker": sym,
+                "side": side,
+                "is_long": side == "long",
+                "or_high": or_high,
+                "or_low": or_low,
+                "atr_14": float(row.get("_atr", row.get("ATR", 0.0)) or 0.0),
+                "sym_bars": sym_bars,
+                "window_bars": window_bars,
+                "vwap_series": vwap_series,
+            }
+        )
+
+    for ts in sorted(all_window_times):
+        for cand in candidates:
+            if ts not in cand["window_bars"].index:
+                continue
+            bar = cand["window_bars"].loc[ts]
+            if isinstance(bar, pd.DataFrame):
+                bar = bar.iloc[-1]
+            if float(bar["volume"]) <= 0:
+                continue
+            close_px = round(float(bar["close"]), 2)
+            vwap_val = cand["vwap_series"].loc[ts]
+            if isinstance(vwap_val, pd.Series):
+                vwap_val = vwap_val.iloc[-1]
+            vwap_px = round(float(vwap_val), 2)
+
+            if cand["is_long"]:
+                confirmed = close_px >= round(cand["or_high"] + 0.01, 2) and close_px > vwap_px
+            else:
+                confirmed = close_px <= round(cand["or_low"] - 0.01, 2) and close_px < vwap_px
+            if not confirmed:
+                continue
+
+            stop_res = compute_aziz_stop(
+                entry_price=close_px,
+                vwap_at_entry=vwap_px,
+                or_high=cand["or_high"],
+                or_low=cand["or_low"],
+                atr_14=cand["atr_14"],
+                is_long=cand["is_long"],
+            )
+            if stop_res is None:
+                continue
+            stop_price, stop_dist = stop_res
+
+            shares_by_risk = math.floor(max_dollar_risk / stop_dist)
+            max_shares_by_bp = math.floor(buying_power / close_px) if close_px > 0 else 0
+            qty = max(0, min(shares_by_risk, max_shares_by_bp))
+            if qty <= 0:
+                continue
+
+            post_bars = cand["sym_bars"][
+                (cand["sym_bars"].index > ts) & (cand["sym_bars"].index <= eod_cutoff)
+            ]
+            if post_bars.empty:
+                continue
+
+            sim = simulate_aziz_scaleout(
+                post_entry_bars=post_bars,
+                ticker=cand["ticker"],
+                side=cand["side"],
+                entry_price=close_px,
+                entry_time=ts,
+                stop_price=stop_price,
+                stop_dist=stop_dist,
+                qty=qty,
+                rr=rr,
+            )
+            sim["date"] = trade_date.isoformat()
+            sim["track"] = cand["row"]["Track"]
+            sim["bias"] = cand["row"]["Bias"]
+            return sim
+
+    return None
 
 
 def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dict:

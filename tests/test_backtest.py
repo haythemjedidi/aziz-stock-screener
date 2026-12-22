@@ -14,6 +14,7 @@ from alpaca.data.enums import DataFeed
 
 from scripts.backtest import (
     build_arg_parser,
+    compute_aziz_stop,
     compute_portfolio_metrics,
     configure_logging,
     default_log_path,
@@ -21,9 +22,11 @@ from scripts.backtest import (
     evaluate_with_deepseek,
     fetch_bars_batched,
     fetch_historical_news,
+    find_and_simulate_aziz_trade,
     get_trading_days,
     main,
     run_backtest,
+    simulate_aziz_scaleout,
     simulate_bracket_trade,
 )
 
@@ -877,3 +880,220 @@ class TestBacktestLogging(unittest.TestCase):
             self.assertIn("64.15", stdout_text)
         finally:
             configure_logging(log_file=None, verbose=False, quiet=False)
+
+
+class TestAzizExecutionCore(unittest.TestCase):
+    def test_compute_aziz_stop_floor_widening_and_atr_rejection(self):
+        # Long: struct_stop = 108.20 - 0.05 = 108.15 (dist=0.23) < min_floor=max(0.20, 0.325, 0.45)=0.45
+        stop_long = compute_aziz_stop(
+            entry_price=108.38, vwap_at_entry=108.27, or_high=108.35, or_low=108.20, atr_14=3.0, is_long=True
+        )
+        self.assertEqual(stop_long, (107.93, 0.45))
+
+        # Short: struct_stop = 50.15 + 0.05 = 50.20 (dist=0.20) < min_floor=max(0.20, 0.15, 0.30)=0.30
+        stop_short = compute_aziz_stop(
+            entry_price=50.00, vwap_at_entry=50.10, or_high=50.15, or_low=49.80, atr_14=2.0, is_long=False
+        )
+        self.assertEqual(stop_short, (50.30, 0.30))
+
+        # Extended: 2R > atr_14 -> rejected (None)
+        rejected = compute_aziz_stop(
+            entry_price=110.00, vwap_at_entry=107.00, or_high=109.50, or_low=106.00, atr_14=4.0, is_long=True
+        )
+        self.assertIsNone(rejected)
+
+    def test_simulate_aziz_scaleout_50_25_25_and_breakeven_ordering(self):
+        entry_ts = datetime(2026, 12, 18, 9, 39, tzinfo=ET_TZ)
+
+        # 1. T1 fills on bar 1 (low 99.80 stays above initial stop 99.00), then BE stop triggers first on bar 2
+        bars_be = pd.DataFrame(
+            [
+                {"open": 100.10, "high": 101.20, "low": 99.80, "close": 100.80, "volume": 10000},
+                {"open": 100.80, "high": 102.50, "low": 99.90, "close": 102.20, "volume": 10000},
+            ],
+            index=[
+                datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 9, 41, tzinfo=ET_TZ),
+            ],
+        )
+        res_be = simulate_aziz_scaleout(
+            bars_be, "TEST", "long", entry_price=100.00, entry_time=entry_ts,
+            stop_price=99.00, stop_dist=1.00, qty=100, rr=2.0,
+        )
+        self.assertEqual(res_be["status"], "win")
+        self.assertAlmostEqual(res_be["pnl"], 50.00, places=2)
+        self.assertAlmostEqual(res_be["r_multiple"], 0.50, places=2)
+        self.assertEqual(res_be["strategy"], "aziz")
+
+        # 2. Full 3-leg win (50% @ +1R, 25% @ +2R, 25% @ +3R)
+        bars_3leg = pd.DataFrame(
+            [
+                {"open": 100.20, "high": 101.10, "low": 100.10, "close": 101.05, "volume": 10000},
+                {"open": 101.05, "high": 102.10, "low": 100.90, "close": 102.05, "volume": 10000},
+                {"open": 102.05, "high": 103.20, "low": 101.90, "close": 103.00, "volume": 10000},
+            ],
+            index=[
+                datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 9, 41, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 9, 42, tzinfo=ET_TZ),
+            ],
+        )
+        res_3leg = simulate_aziz_scaleout(
+            bars_3leg, "TEST", "long", entry_price=100.00, entry_time=entry_ts,
+            stop_price=99.00, stop_dist=1.00, qty=100, rr=2.0,
+        )
+        self.assertEqual(res_3leg["status"], "win")
+        self.assertAlmostEqual(res_3leg["pnl"], 175.00, places=2)
+        self.assertAlmostEqual(res_3leg["r_multiple"], 1.75, places=2)
+
+        # 3. Runner closes at 15:59 EOD close after T1 & T2
+        bars_eod = pd.DataFrame(
+            [
+                {"open": 100.20, "high": 102.20, "low": 100.10, "close": 102.00, "volume": 10000},
+                {"open": 102.00, "high": 102.60, "low": 101.80, "close": 102.40, "volume": 10000},
+            ],
+            index=[
+                datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ),
+                datetime(2026, 12, 18, 15, 59, tzinfo=ET_TZ),
+            ],
+        )
+        res_eod = simulate_aziz_scaleout(
+            bars_eod, "TEST", "long", entry_price=100.00, entry_time=entry_ts,
+            stop_price=99.00, stop_dist=1.00, qty=100, rr=2.0,
+        )
+        self.assertEqual(res_eod["status"], "eod_close")
+        self.assertAlmostEqual(res_eod["pnl"], 160.00, places=2)
+
+        # 4. Tiny share counts (qty=1 and qty=3)
+        res_q1 = simulate_aziz_scaleout(
+            bars_3leg, "TEST", "long", entry_price=100.00, entry_time=entry_ts,
+            stop_price=99.00, stop_dist=1.00, qty=1, rr=2.0,
+        )
+        self.assertEqual(res_q1["status"], "win")
+        self.assertAlmostEqual(res_q1["pnl"], 1.00, places=2)
+
+        res_q3 = simulate_aziz_scaleout(
+            bars_3leg, "TEST", "long", entry_price=100.00, entry_time=entry_ts,
+            stop_price=99.00, stop_dist=1.00, qty=3, rr=2.0,
+        )
+        self.assertEqual(res_q3["status"], "win")
+        self.assertAlmostEqual(res_q3["pnl"], 7.00, places=2)
+
+    def test_find_and_simulate_aziz_trade_orb_vwap_cutoff_and_filters(self):
+        d = date(2026, 12, 18)
+        metrics = {
+            "EXHA": {"atr": 1.0, "avg_vol": 1_000_000, "move_3d_pct": 1.0, "prev_rvol": 1.0},
+            "RECL": {"atr": 3.0, "avg_vol": 1_000_000, "move_3d_pct": 1.0, "prev_rvol": 1.0},
+        }
+        prev_closes = {"EXHA": 40.0, "RECL": 50.0}
+
+        # EXHA has 5m OR 2.0 > ATR 1.0 -> SKIP (ATR Exhausted) even though Notes == In Play
+        # RECL is WATCH / WAIT at 09:35 (52.50 < VWAP 52.80), wicks at 09:38 (close < or_high),
+        # spikes extended at 09:40 (2R > ATR 3.0), then pulls back and confirms cleanly at 09:42!
+        bars = _make_minute_df(
+            {
+                "EXHA": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 43.0, 43.2, 42.8, 43.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 42.0, 44.0, 42.0, 43.5, 50000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 43.5, 43.6, 43.4, 43.5, 20000),
+                    (datetime(2026, 12, 18, 9, 36, tzinfo=ET_TZ), 43.6, 45.0, 43.5, 44.9, 30000),
+                ],
+                "RECL": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.8, 53.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.2, 52.4, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 52.4, 52.6, 52.3, 52.5, 10000),
+                    # Zero-volume bar must not divide by zero or confirm
+                    (datetime(2026, 12, 18, 9, 37, tzinfo=ET_TZ), 53.3, 53.5, 53.2, 53.4, 0),
+                    # Wick-only breakout (close 53.15 < 53.21) -> ignore
+                    (datetime(2026, 12, 18, 9, 38, tzinfo=ET_TZ), 53.0, 53.35, 52.9, 53.15, 15000),
+                    # Over-extended close (54.50 vs stop 52.15 => dist=2.35, 2R=4.70 > ATR 3.0) -> skip bar
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 53.2, 54.60, 53.1, 54.50, 15000),
+                    # Clean ORB + VWAP confirmation (close 53.30 >= 53.21, above VWAP, 2R <= 3.0)
+                    (datetime(2026, 12, 18, 9, 42, tzinfo=ET_TZ), 53.1, 53.40, 53.05, 53.30, 50000),
+                    # Post-entry bar hits T1, T2, T3
+                    (datetime(2026, 12, 18, 9, 45, tzinfo=ET_TZ), 53.35, 57.50, 53.20, 57.00, 50000),
+                ],
+            }
+        )
+        open_rows = evaluate_candidates_at_time(
+            d, time(9, 35), metrics, prev_closes, bars,
+            max_dollar_risk=2000.0, buying_power=400000.0, allow_short=False, enforce_price_filter=True,
+        )
+        trade = find_and_simulate_aziz_trade(
+            open_rows, bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+        )
+        self.assertIsNotNone(trade)
+        self.assertEqual(trade["ticker"], "RECL")
+        self.assertEqual(trade["entry_price"], 53.30)
+        self.assertEqual(trade["status"], "win")
+        self.assertGreater(trade["pnl"], 0)
+
+        # Breakout after 11:30 cutoff returns None; confirmation with no subsequent bar returns None
+        late_bars = _make_minute_df(
+            {
+                "RECL": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.8, 53.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.2, 52.8, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 52.8, 53.0, 52.7, 52.9, 10000),
+                    (datetime(2026, 12, 18, 11, 31, tzinfo=ET_TZ), 53.1, 53.5, 53.0, 53.4, 50000),
+                    (datetime(2026, 12, 18, 11, 35, tzinfo=ET_TZ), 53.4, 55.0, 53.3, 54.8, 50000),
+                ]
+            }
+        )
+        late_rows = evaluate_candidates_at_time(
+            d, time(9, 35), {"RECL": metrics["RECL"]}, {"RECL": 50.0}, late_bars,
+            max_dollar_risk=2000.0, buying_power=400000.0, allow_short=False, enforce_price_filter=True,
+        )
+        self.assertIsNone(
+            find_and_simulate_aziz_trade(
+                late_rows, late_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+            )
+        )
+
+        # Confirmation on the last bar (no post-entry bars) returns None
+        no_post_bars = _make_minute_df(
+            {
+                "RECL": [
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.8, 53.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.2, 52.8, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 52.8, 53.0, 52.7, 52.9, 10000),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 53.1, 53.5, 53.0, 53.4, 50000),
+                ]
+            }
+        )
+        self.assertIsNone(
+            find_and_simulate_aziz_trade(
+                late_rows, no_post_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+            )
+        )
+
+        # Cumulative zero-volume bars fall back running_vwap to close without ZeroDivisionError
+        zero_vol_bars = _make_minute_df(
+            {
+                "ZVOL": [
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 53.0, 53.2, 52.2, 52.8, 0),
+                    (datetime(2026, 12, 18, 9, 37, tzinfo=ET_TZ), 53.1, 53.5, 53.0, 53.4, 0),
+                    (datetime(2026, 12, 18, 9, 40, tzinfo=ET_TZ), 53.4, 55.0, 53.3, 54.8, 10000),
+                ]
+            }
+        )
+        zvol_rows = [
+            {
+                "Ticker": "ZVOL",
+                "Track": "Day 2-3 Cont.",
+                "Price": 52.8,
+                "Gap %": 0.0,
+                "3D Move %": 12.0,
+                "Bias": "WATCH / WAIT",
+                "Notes": "In Play",
+                "_or_high": 53.2,
+                "_or_low": 52.2,
+                "_atr": 5.0,
+                "_directional_driver": 12.0,
+            }
+        ]
+        # 09:37 has vol=0 -> running_vwap=53.4 (close > close is False), so only 09:40 confirms!
+        zvol_trade = find_and_simulate_aziz_trade(
+            zvol_rows, zero_vol_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
+        )
+        self.assertIsNone(zvol_trade)
