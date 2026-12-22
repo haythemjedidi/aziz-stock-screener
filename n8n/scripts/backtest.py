@@ -917,7 +917,7 @@ def _write_trades_csv(csv_path: str, trades: list[dict]) -> None:
     if parent:
         os.makedirs(parent, exist_ok=True)
     fieldnames = [
-        "date", "ticker", "track", "bias", "side", "ai_decision",
+        "date", "ticker", "track", "bias", "side", "strategy", "ai_decision",
         "entry_price", "stop_price", "target_price", "qty",
         "exit_price", "status", "pnl", "r_multiple", "fill_time", "exit_time",
     ]
@@ -948,15 +948,17 @@ def run_backtest(
     deepseek_model: str = "deepseek-chat",
     csv_path: str = "",
     db_path: str = "",
+    strategy: str = "aziz",
 ) -> dict:
     """Runs the historical two-pass simulation over `[start_date, end_date]`."""
     logger.info(
-        "Backtest start: %s to %s | equity=$%s | risk=%.2f%% | rr=%.2f | spus=%s | allow_short=%s | use_ai=%s | price_filter=%s | compound=%s",
+        "Backtest start: %s to %s | equity=$%s | risk=%.2f%% | rr=%.2f | strategy=%s | spus=%s | allow_short=%s | use_ai=%s | price_filter=%s | compound=%s",
         start_date.isoformat(),
         end_date.isoformat(),
         f"{starting_equity:,.2f}",
         risk_pct,
         rr,
+        strategy,
         spus_only,
         allow_short,
         use_ai,
@@ -1180,34 +1182,68 @@ def run_backtest(
                 },
             )
 
-        if not actionable:
-            continue
+        if strategy == "legacy":
+            if not actionable:
+                continue
 
-        top = actionable[0]
-        top_ticker = top["Ticker"]
-        side = "long" if "LONG" in top["Bias"] else "short"
+            top = actionable[0]
+            top_ticker = top["Ticker"]
+            side = "long" if "LONG" in top["Bias"] else "short"
 
-        if not day_min_bars.empty and top_ticker in day_min_bars.index.get_level_values(0):
-            sym_day_bars = _ensure_et_index(day_min_bars.loc[top_ticker].sort_index())
-            sym_day_bars = sym_day_bars[sym_day_bars.index.date == trade_date]
+            if not day_min_bars.empty and top_ticker in day_min_bars.index.get_level_values(0):
+                sym_day_bars = _ensure_et_index(day_min_bars.loc[top_ticker].sort_index())
+                sym_day_bars = sym_day_bars[sym_day_bars.index.date == trade_date]
+            else:
+                sym_day_bars = pd.DataFrame()
+
+            sim = simulate_bracket_trade(
+                intraday_bars_df=sym_day_bars,
+                ticker=top_ticker,
+                side=side,
+                ref_entry=top["Price"],
+                vwap=top["VWAP"],
+                equity=sim_equity,
+                risk_pct=risk_pct,
+                rr=rr,
+                buying_power=buying_power,
+            )
+            sim["date"] = trade_date.isoformat()
+            sim["track"] = top["Track"]
+            sim["bias"] = top["Bias"]
+            sim["strategy"] = "legacy"
+            sim["ai_decision"] = ai_decisions.get(top_ticker, ("not_run", ""))[0]
         else:
-            sym_day_bars = pd.DataFrame()
+            sim = find_and_simulate_aziz_trade(
+                open_rows=open_rows,
+                day_min_bars=day_min_bars,
+                trade_date=trade_date,
+                equity=sim_equity,
+                risk_pct=risk_pct,
+                rr=rr,
+                buying_power=buying_power,
+                allow_short=allow_short,
+            )
+            if sim is None:
+                logger.info("  09:36-11:30 | No confirmed 5m ORB setup")
+                if db_path and actionable:
+                    handle_event(
+                        db_path,
+                        "log-order",
+                        {
+                            "run_date": trade_date.isoformat(),
+                            "execution_id": f"bt-{trade_date.isoformat()}",
+                            "has_actionable": True,
+                            "ticker": actionable[0]["Ticker"],
+                            "order_action": "skipped",
+                            "order_detail": "No confirmed 5m ORB setup by 11:30 ET",
+                            "telegram_status": "skipped",
+                            "telegram_message": "Backtest mode",
+                        },
+                    )
+                continue
+            top_ticker = sim["ticker"]
+            sim["ai_decision"] = ai_decisions.get(top_ticker, ("not_run", ""))[0]
 
-        sim = simulate_bracket_trade(
-            intraday_bars_df=sym_day_bars,
-            ticker=top_ticker,
-            side=side,
-            ref_entry=top["Price"],
-            vwap=top["VWAP"],
-            equity=sim_equity,
-            risk_pct=risk_pct,
-            rr=rr,
-            buying_power=buying_power,
-        )
-        sim["date"] = trade_date.isoformat()
-        sim["track"] = top["Track"]
-        sim["bias"] = top["Bias"]
-        sim["ai_decision"] = ai_decisions.get(top_ticker, ("not_run", ""))[0]
         trades.append(sim)
 
         if sim["status"] in ("win", "loss", "eod_close"):
@@ -1302,6 +1338,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Size all trades off starting equity instead of compounding.",
     )
     parser.add_argument(
+        "--strategy",
+        choices=["aziz", "legacy"],
+        default="aziz",
+        help="Execution rule-set: 'aziz' (5m ORB + structural stop + 50/25/25 BE) or 'legacy' (default: aziz).",
+    )
+    parser.add_argument(
         "--deepseek-model",
         default="deepseek-chat",
         help="DeepSeek model used when --use-ai is enabled (default: deepseek-chat).",
@@ -1382,13 +1424,14 @@ def main() -> None:
         deepseek_model=args.deepseek_model,
         csv_path=args.csv,
         db_path=args.db,
+        strategy=args.strategy,
     )
 
     s = result["summary"]
     pf_display = "inf" if s["profit_factor"] is None else s["profit_factor"]
     summary_lines = [
         f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})",
-        f"Flags:           spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}",
+        f"Flags:           strategy={args.strategy} | spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}",
         f"Starting Equity: ${s['starting_equity']:,.2f}",
         f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)",
         (

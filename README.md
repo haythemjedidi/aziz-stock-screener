@@ -85,10 +85,11 @@ python3 scripts/place_order.py SOFI long --stop 19.70 --execute
 python3 scripts/place_order.py SOFI short --stop 20.30 --allow-short
 ```
 
-Backtest the two-pass pipeline over historical trading days (defaults to `--feed sip`, `--no-spus`, `--no-allow-short`, `--no-use-ai`; streams live progress to `stderr` and writes a debug `.log` file to `/workspace/logs` or `n8n/logs` unless `--no-log-file` is passed; requires `DEEPSEEK_API_KEY` when `--use-ai` is passed):
+Backtest the two-pass pipeline over historical trading days (defaults to `--strategy aziz` with 5m ORB + VWAP confirmation, structural stop floor + `2R <= ATR`, and 50/25/25 break-even scaling, `--feed sip`, `--no-spus`, `--no-allow-short`, `--no-use-ai`; pass `--strategy legacy` for the older 09:35 limit-bracket model; streams live progress to `stderr` and writes a debug `.log` file to `/workspace/logs` or `n8n/logs` unless `--no-log-file` is passed; requires `DEEPSEEK_API_KEY` when `--use-ai` is passed):
 
 ```bash
 python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18
+python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --strategy legacy
 python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --spus --allow-short --use-ai --csv backtest.csv --log-file n8n/logs/spus_run.log
 python3 scripts/backtest.py --start 2026-12-01 --end 2026-12-18 --no-spus --no-allow-short --no-use-ai --db /tmp/backtest_logs.db --json --quiet
 ```

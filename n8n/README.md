@@ -79,7 +79,7 @@ When `AI Catalyst Evaluator (Optional)` is enabled, it locks up to 3–4 single-
 
 ## Historical Backtesting
 
-Run point-in-time historical simulations inside the `n8n` container (defaults to `--feed sip`; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
+Run point-in-time historical simulations inside the `n8n` container (defaults to `--strategy aziz` and `--feed sip`; pass `--strategy legacy` for the older 09:35 bracket model; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
 
 ```bash
 docker exec n8n python3 /workspace/aziz-stock-screener/scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18

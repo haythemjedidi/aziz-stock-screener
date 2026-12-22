@@ -384,6 +384,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
                     deepseek_model="deepseek-chat",
                     csv_path=csv_path,
                     db_path=db_path,
+                    strategy="legacy",
                 )
 
             self.assertEqual(result["summary"]["trades"], 2)
@@ -605,7 +606,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
                 res = run_backtest(
                     MagicMock(), data_client, news_client,
                     date(2026, 12, 18), date(2026, 12, 18), DataFeed.SIP,
-                    use_ai=True, deepseek_api_key="k", db_path=db_path,
+                    use_ai=True, deepseek_api_key="k", db_path=db_path, strategy="legacy",
                 )
             self.assertEqual(res["summary"]["trades"], 1)
             conn = sqlite3.connect(db_path)
@@ -624,7 +625,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
                 res_disc = run_backtest(
                     MagicMock(), data_client, news_client,
                     date(2026, 12, 18), date(2026, 12, 18), DataFeed.SIP,
-                    use_ai=True, deepseek_api_key="k",
+                    use_ai=True, deepseek_api_key="k", strategy="legacy",
                 )
             self.assertEqual(res_disc["summary"]["signals"], 0)
 
@@ -691,7 +692,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
             res_strict = run_backtest(
                 MagicMock(), data_client, MagicMock(),
                 date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,
-                allow_short=False, enforce_price_filter=True,
+                allow_short=False, enforce_price_filter=True, strategy="legacy",
             )
             self.assertEqual(res_strict["summary"]["signals"], 0)
 
@@ -699,7 +700,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
             res_open = run_backtest(
                 MagicMock(), data_client, MagicMock(),
                 date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,
-                allow_short=True, enforce_price_filter=False, compound=False,
+                allow_short=True, enforce_price_filter=False, compound=False, strategy="legacy",
             )
             self.assertEqual(res_open["summary"]["trades"], 2)
             # With compound=False, 2 wins at rr=2.0 risk ~2000 -> pnl ~4000 each -> total <= 8000 (not compounded > 8150)
@@ -816,6 +817,8 @@ class TestBacktestLogging(unittest.TestCase):
                         "2026-12-18",
                         "--log-file",
                         log_path,
+                        "--strategy",
+                        "legacy",
                         "--json",
                     ],
                 ), patch("sys.stderr", err_buf), patch("sys.stdout", out_buf):
@@ -1097,3 +1100,98 @@ class TestAzizExecutionCore(unittest.TestCase):
             zvol_rows, zero_vol_bars, d, equity=100000.0, risk_pct=2.0, rr=2.0, buying_power=400000.0, allow_short=False
         )
         self.assertIsNone(zvol_trade)
+
+    def test_cli_strategy_default_and_run_backtest_aziz_end_to_end(self):
+        parser = build_arg_parser()
+        args_def = parser.parse_args(["--start", "2026-12-17", "--end", "2026-12-18"])
+        self.assertEqual(args_def.strategy, "aziz")
+        args_leg = parser.parse_args(["--start", "2026-12-17", "--end", "2026-12-18", "--strategy", "legacy"])
+        self.assertEqual(args_leg.strategy, "legacy")
+
+        prior_dates = [date(2026, 11, 20) + timedelta(days=i) for i in range(25)]
+        daily_rows, daily_idx = [], []
+        for d_i in prior_dates + [date(2026, 12, 17), date(2026, 12, 18)]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": 502.0, "low": 499.0, "close": 501.0, "volume": 50_000_000})
+            for sym in ("STAL", "RUNN"):
+                daily_idx.append((sym, ts))
+                daily_rows.append({"open": 49.0, "high": 51.5, "low": 48.5, "close": 50.0, "volume": 2_000_000})
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+
+        # Day 1 (2026-12-17): STAL (+10% gap) never breaks 5m OR high (56.0);
+        # RUNN (+5% gap, WATCH / WAIT below VWAP at 09:35) reclaims & breaks 5m OR high (52.60) at 09:40 -> scales 50/25/25!
+        # Day 2 (2026-12-18): RUNN (+4% gap) never confirms by 11:30 -> skipped in DB log-order, trades=1 total.
+        min_df = _make_minute_df(
+            {
+                "STAL": [
+                    (datetime(2026, 12, 17, 8, 30, tzinfo=ET_TZ), 54.5, 55.2, 54.4, 55.0, 80000),
+                    (datetime(2026, 12, 17, 9, 30, tzinfo=ET_TZ), 55.0, 56.0, 54.8, 55.8, 40000),
+                    (datetime(2026, 12, 17, 9, 35, tzinfo=ET_TZ), 55.8, 55.9, 55.5, 55.7, 20000),
+                    (datetime(2026, 12, 17, 9, 40, tzinfo=ET_TZ), 55.7, 55.8, 55.2, 55.4, 20000),
+                ],
+                "RUNN": [
+                    (datetime(2026, 12, 17, 8, 30, tzinfo=ET_TZ), 52.8, 53.0, 52.7, 52.9, 80000),
+                    (datetime(2026, 12, 17, 9, 30, tzinfo=ET_TZ), 52.5, 52.6, 51.8, 52.0, 40000),
+                    (datetime(2026, 12, 17, 9, 35, tzinfo=ET_TZ), 52.0, 52.3, 51.9, 52.1, 10000),
+                    # Breaks 5m OR high (52.60) and closes > running VWAP (~52.58) at 09:40 -> stop = 51.75 (dist 1.00)
+                    (datetime(2026, 12, 17, 9, 40, tzinfo=ET_TZ), 52.2, 52.80, 52.15, 52.75, 50000),
+                    # T1=53.75, T2=54.75, T3=55.75
+                    (datetime(2026, 12, 17, 9, 45, tzinfo=ET_TZ), 52.8, 56.00, 52.70, 55.90, 50000),
+                    # Day 2: qualifies at 09:35 (actionable), never confirms by 11:30
+                    (datetime(2026, 12, 18, 8, 30, tzinfo=ET_TZ), 51.8, 52.2, 51.7, 52.0, 80000),
+                    (datetime(2026, 12, 18, 9, 30, tzinfo=ET_TZ), 52.0, 53.0, 51.8, 52.8, 40000),
+                    (datetime(2026, 12, 18, 9, 35, tzinfo=ET_TZ), 52.8, 52.9, 52.6, 52.85, 10000),
+                    (datetime(2026, 12, 18, 9, 45, tzinfo=ET_TZ), 52.8, 52.9, 52.5, 52.7, 10000),
+                ],
+            }
+        )
+
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            req_syms = list(req.symbol_or_symbols)
+            if str(req.timeframe).endswith("Day"):
+                resp.df = daily_df[daily_df.index.get_level_values(0).isin(req_syms)]
+            else:
+                sub = min_df[min_df.index.get_level_values(0).isin(req_syms)]
+                ts_idx = sub.index.get_level_values(1).tz_convert("UTC")
+                s_ts = pd.Timestamp(req.start)
+                e_ts = pd.Timestamp(req.end)
+                start_utc = s_ts.tz_localize("UTC") if s_ts.tzinfo is None else s_ts.tz_convert("UTC")
+                end_utc = e_ts.tz_localize("UTC") if e_ts.tzinfo is None else e_ts.tz_convert("UTC")
+                resp.df = sub[(ts_idx >= start_utc) & (ts_idx <= end_utc)]
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "aziz.csv")
+            db_path = os.path.join(tmpdir, "aziz.db")
+            with patch("scripts.backtest.resolve_scan_symbols", return_value=["STAL", "RUNN"]):
+                res = run_backtest(
+                    MagicMock(), data_client, MagicMock(),
+                    date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,
+                    csv_path=csv_path, db_path=db_path, strategy="aziz",
+                )
+
+            self.assertEqual(res["summary"]["trades"], 1)
+            self.assertEqual(res["trades"][0]["ticker"], "RUNN")
+            self.assertEqual(res["trades"][0]["strategy"], "aziz")
+            self.assertGreater(res["summary"]["ending_equity"], 100000.0)
+
+            with open(csv_path, "r", encoding="utf-8") as fh:
+                csv_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(csv_rows), 1)
+            self.assertEqual(csv_rows[0]["strategy"], "aziz")
+
+            conn = sqlite3.connect(db_path)
+            day2_order = conn.execute(
+                "SELECT order_action FROM stock_picks WHERE run_date='2026-12-18' AND pass_type='09:35 ET' AND ticker='RUNN'"
+            ).fetchone()
+            conn.close()
+            self.assertIsNotNone(day2_order)
+            self.assertEqual(day2_order[0], "skipped")
