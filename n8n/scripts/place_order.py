@@ -42,6 +42,49 @@ def get_clients() -> tuple[TradingClient, StockHistoricalDataClient]:
     return trading_client, data_client
 
 
+def _parse_optional_float(value) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def get_effective_buying_power(acct, asset, is_long: bool) -> float:
+    """Computes asset-aware buying power from account and asset margin requirements."""
+    equity = _parse_optional_float(getattr(acct, "equity", None)) or 0.0
+    raw_bp = _parse_optional_float(getattr(acct, "effective_buying_power", None))
+    if raw_bp is None:
+        raw_bp = _parse_optional_float(getattr(acct, "buying_power", None))
+    if raw_bp is None:
+        raw_bp = equity * 4.0
+
+    if asset is None:
+        return max(0.0, raw_bp)
+
+    non_marg_bp = _parse_optional_float(getattr(acct, "non_marginable_buying_power", None))
+    base_1x = non_marg_bp if non_marg_bp is not None else max(0.0, equity)
+
+    marginable = getattr(asset, "marginable", None)
+    req_field = "margin_requirement_long" if is_long else "margin_requirement_short"
+    side_req = _parse_optional_float(getattr(asset, req_field, None))
+    maint_req = _parse_optional_float(getattr(asset, "maintenance_margin_requirement", None))
+
+    if marginable is False:
+        return max(0.0, min(raw_bp, base_1x))
+    if side_req is not None and side_req > 0:
+        if side_req >= 100.0:
+            return max(0.0, min(raw_bp, base_1x))
+        if side_req > 25.0:
+            return max(0.0, min(raw_bp, base_1x * (100.0 / side_req)))
+    elif maint_req is not None and maint_req >= 100.0:
+        return max(0.0, min(raw_bp, base_1x))
+
+    return max(0.0, raw_bp)
+
+
 def get_live_price(data_client: StockHistoricalDataClient, symbol: str, feed: DataFeed) -> float:
     req = StockLatestTradeRequest(symbol_or_symbols=symbol, feed=feed)
     trades = data_client.get_stock_latest_trade(req)
@@ -128,7 +171,12 @@ def main():
     trading_client, data_client = get_clients()
     acct = trading_client.get_account()
     equity = float(acct.equity)
-    buying_power = float(acct.buying_power or equity * 4.0)
+    try:
+        asset = trading_client.get_asset(symbol)
+    except Exception as exc:
+        print(f"[Warning] Could not fetch asset metadata for {symbol} ({exc}).", file=sys.stderr)
+        asset = None
+    buying_power = get_effective_buying_power(acct, asset, is_long=is_long)
 
     ref_entry = args.entry if args.entry is not None else get_live_price(data_client, symbol, feed)
     stop_price = round(args.stop, 2)
@@ -189,7 +237,8 @@ def main():
         qty = args.qty
     else:
         shares_by_risk = math.floor(max_dollar_risk / stop_dist)
-        max_shares_by_bp = math.floor(buying_power / ref_entry)
+        entry_price = round(ref_entry, 2)
+        max_shares_by_bp = math.floor(buying_power / entry_price) if entry_price > 0 else 0
         qty = max(0, min(shares_by_risk, max_shares_by_bp))
 
     if qty <= 0:
