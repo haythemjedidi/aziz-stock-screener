@@ -614,16 +614,16 @@ def _find_active_trade_id(
 ) -> int | None:
     if client_order_id:
         row = conn.execute(
-            "SELECT id, state FROM trades WHERE client_order_id = ? ORDER BY id DESC LIMIT 1",
-            (client_order_id,),
+            "SELECT id, state FROM trades WHERE run_date = ? AND client_order_id = ? ORDER BY id DESC LIMIT 1",
+            (run_date, client_order_id),
         ).fetchone()
         if row and str(row[1] or "").upper() not in _INACTIVE_DB_STATES:
             return int(row[0])
 
     if entry_order_id:
         row = conn.execute(
-            "SELECT id, state FROM trades WHERE entry_order_id = ? ORDER BY id DESC LIMIT 1",
-            (entry_order_id,),
+            "SELECT id, state FROM trades WHERE run_date = ? AND entry_order_id = ? ORDER BY id DESC LIMIT 1",
+            (run_date, entry_order_id),
         ).fetchone()
         if row and str(row[1] or "").upper() not in _INACTIVE_DB_STATES:
             return int(row[0])
@@ -633,14 +633,6 @@ def _find_active_trade_id(
         (run_date, symbol),
     ).fetchall()
     for row in rows:
-        if str(row[1] or "").upper() not in _INACTIVE_DB_STATES:
-            return int(row[0])
-
-    fallback_rows = conn.execute(
-        "SELECT id, state FROM trades WHERE symbol = ? ORDER BY id DESC",
-        (symbol,),
-    ).fetchall()
-    for row in fallback_rows:
         if str(row[1] or "").upper() not in _INACTIVE_DB_STATES:
             return int(row[0])
     return None

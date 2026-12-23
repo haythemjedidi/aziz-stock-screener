@@ -585,6 +585,66 @@ class TestOneHourLogRun(unittest.TestCase):
         conn.close()
         self.assertGreaterEqual(len(err_nodes), 1)
 
+    def test_cross_date_register_trade_creates_fresh_row_preserving_prior_day(self):
+        day_1 = "2026-12-23"
+        day_2 = "2026-12-24"
+
+        log_run.handle_event(
+            self.db_path,
+            "register-trade",
+            {
+                "run_date": day_1,
+                "symbol": "DGLY",
+                "entry_order_id": "entry-day1",
+                "client_order_id": "1hr_DGLY_20261223_094500",
+                "qty": 100,
+                "entry_price": 5.16,
+                "initial_stop": 4.89,
+                "next_resistance": 6.20,
+            },
+        )
+        log_run.handle_event(
+            self.db_path,
+            "register-trade",
+            {
+                "run_date": day_2,
+                "symbol": "DGLY",
+                "entry_order_id": "entry-day2",
+                "client_order_id": "1hr_DGLY_20261224_094500",
+                "qty": 150,
+                "entry_price": 6.10,
+                "initial_stop": 5.80,
+                "next_resistance": 7.50,
+            },
+        )
+
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM trades WHERE symbol='DGLY' ORDER BY id ASC"
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["run_date"], day_1)
+        self.assertEqual(rows[0]["entry_order_id"], "entry-day1")
+        self.assertEqual(rows[0]["client_order_id"], "1hr_DGLY_20261223_094500")
+        self.assertEqual(rows[0]["qty"], 100)
+        self.assertAlmostEqual(rows[0]["entry_price"], 5.16)
+        self.assertEqual(rows[0]["state"], "OPEN")
+
+        self.assertEqual(rows[1]["run_date"], day_2)
+        self.assertEqual(rows[1]["entry_order_id"], "entry-day2")
+        self.assertEqual(rows[1]["client_order_id"], "1hr_DGLY_20261224_094500")
+        self.assertEqual(rows[1]["qty"], 150)
+        self.assertAlmostEqual(rows[1]["entry_price"], 6.10)
+        self.assertEqual(rows[1]["state"], "OPEN")
+
     def test_no_emojis_in_log_run_files(self):
         emoji_re = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]")
         for path in (_LOG_RUN_PATH, os.path.abspath(__file__)):
