@@ -531,5 +531,33 @@ class TestBacktestOrchestrator(unittest.TestCase):
         self.assertEqual(mock_rb.call_args.kwargs["max_open_positions"], 1)
 
 
+class TestBacktestDocs(unittest.TestCase):
+    def test_readme_documents_backtest_cli_and_no_emojis(self):
+        readme_path = os.path.join(REPO_ROOT, "n8n-1-hour-trade", "README.md")
+        with open(readme_path, "r", encoding="utf-8") as fh:
+            readme_text = fh.read()
+
+        self.assertIn("Historical Backtesting", readme_text)
+        for token in ("backtest.py", "--start-date", "--end", "--equity", "--feed", "--max-open-positions", "--csv", "--db", "--json"):
+            self.assertIn(token, readme_text)
+
+        for rel in (
+            os.path.join("n8n-1-hour-trade", "scripts", "backtest.py"),
+            os.path.join("n8n-1-hour-trade", "README.md"),
+            os.path.join("tests", "one_hour_trade", "test_backtest.py"),
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:
+                content = fh.read()
+            emojis = [
+                ch
+                for ch in content
+                if (0x1F300 <= ord(ch) <= 0x1FAFF or 0x2600 <= ord(ch) <= 0x27BF or ord(ch) in (0xFE0F, 0x200D))
+            ]
+            self.assertEqual(emojis, [], f"Unexpected emoji in {rel}: {emojis[:5]}")
+            if not rel.endswith("README.md"):
+                non_ascii = [ch for ch in content if ord(ch) > 127]
+                self.assertEqual(non_ascii, [], f"Unexpected non-ASCII in {rel}: {non_ascii[:5]}")
+
+
 if __name__ == "__main__":
     unittest.main()

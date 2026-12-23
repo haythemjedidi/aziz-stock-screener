@@ -20,7 +20,8 @@ n8n-1-hour-trade/
 │   ├── scan_runners.py       # Phase 1-2 runner scanner & multi-timeframe gate evaluator
 │   ├── place_oto_order.py    # Phase 3 Stop-Limit OTO order placer (paper=True)
 │   ├── manage_position.py    # Phase 4 monotonic stop-advance & stale entry manager
-│   └── log_run.py            # SQLite WAL run/node/pick/trade logger
+│   ├── log_run.py            # SQLite WAL run/node/pick/trade logger
+│   └── backtest.py           # Point-in-time historical strategy backtester
 └── ui/
     └── server.py             # Lightweight HTML dashboard on port 5681
 ```
@@ -93,3 +94,25 @@ When enabled, `AI Flag & Catalyst Sanity Check (Optional)` uses `onError: contin
 - **Dry-run testing:** Remove `--execute` from `Place Stop-Limit OTO Order` or `Manage Positions` if you want dry-run previews before enabling live paper execution.
 - **Non-fatal logging:** All `log_run.py` nodes and `Place Stop-Limit OTO Order` set `onError: continueRegularOutput` so logging issues never block Telegram notifications.
 - **Stale entries & stops:** Unfilled `1hr_` entry orders are never modified; they are canceled at or after `10:15 ET`. Active `DAY` protective sell-stop orders remain open after `10:30 ET`.
+
+## 7. Historical Backtesting
+
+Run point-in-time historical simulations using `n8n-1-hour-trade/scripts/backtest.py` (defaults: `--feed sip`, `--equity 100000`, `--risk-pct 2.0`, `--max-open-positions 1` trade per day, `--resistance-action tighten`, `--no-use-ai`):
+
+```bash
+set -a && source .env && set +a
+
+# Backtest specific tickers over a date range
+python3 n8n-1-hour-trade/scripts/backtest.py DGLY GIGA --start-date 2026-11-01 --end 2026-12-18 --equity 25000
+
+# Full US market scan (--start and --start-date are aliases), exporting CSV, SQLite, and JSON
+python3 n8n-1-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000 --risk-pct 2.0 --max-open-positions 1 --csv n8n-1-hour-trade/logs/backtest.csv --db /tmp/one_hour_backtest.db --json
+
+# Optional flags: --feed iex, --no-compound, --limit-offset 0.02, --resistance-action exit, --use-ai, --log-file /path.log, --no-log-file, -v, -q
+```
+
+Inside the Docker container:
+
+```bash
+docker exec one-hour-n8n python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000
+```
