@@ -376,11 +376,12 @@
           "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_actionable: true, ticker: $('Parse AI Selection').item.json.selectedTicker, executed: !$('Place Stop-Limit OTO Order').item.json.error && ($('Place Stop-Limit OTO Order').item.json.exitCode === undefined || $('Place Stop-Limit OTO Order').item.json.exitCode === 0) && String($('Place Stop-Limit OTO Order').item.json.stdout || '').includes('\"executed\": true'), order_id: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"order_id\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_detail: $('Place Stop-Limit OTO Order').item.json.stdout || '', error_detail: $('Place Stop-Limit OTO Order').item.json.stderr || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || '', telegram_node: 'Send Entry & OTO Summary (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_actionable: true, ticker: $('Parse AI Selection').item.json.selectedTicker, executed: !$('Place Stop-Limit OTO Order').item.json.error && ($('Place Stop-Limit OTO Order').item.json.exitCode === undefined || $('Place Stop-Limit OTO Order').item.json.exitCode === 0) && String($('Place Stop-Limit OTO Order').item.json.stdout || '').includes('\"executed\": true'), status: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"status\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_id: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"order_id\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_detail: $('Place Stop-Limit OTO Order').item.json.stdout || '', error_detail: $('Place Stop-Limit OTO Order').item.json.stderr || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || '', telegram_node: 'Send Entry & OTO Summary (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000021",
       "name": "Log Order & Telegram",
@@ -412,7 +413,8 @@
           "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -448,7 +450,8 @@
           "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -567,7 +570,8 @@
           "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {

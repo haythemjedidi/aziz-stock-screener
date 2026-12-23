@@ -202,13 +202,35 @@ class TestOneHourWorkflow(unittest.TestCase):
             nodes_by_name["Log ORB Scan"]["parameters"]["command"],
         )
 
-        # All Telegram nodes use env var chat ID
+        # All Telegram nodes use env var chat ID; upstream Telegram nodes continue on error
         telegram_nodes = [n for n in nodes if n["type"] == "n8n-nodes-base.telegram"]
         self.assertGreaterEqual(len(telegram_nodes), 4)
         for tn in telegram_nodes:
             self.assertEqual(
                 tn["parameters"].get("chatId"), "={{ $env.TELEGRAM_CHAT_ID }}"
             )
+
+        upstream_telegram_nodes = [
+            "Send Entry & OTO Summary (Telegram)",
+            "Send AI Discarded Alert (Telegram)",
+            "Send No Qualified Setups (Telegram)",
+            "Send Stop Update (Telegram)",
+        ]
+        for tg_name in upstream_telegram_nodes:
+            self.assertEqual(
+                nodes_by_name[tg_name].get("onError"),
+                "continueRegularOutput",
+                f"{tg_name} must set onError=continueRegularOutput so downstream log_run.py executes",
+            )
+
+        # Every Telegram node that feeds a downstream node must continue on error
+        for tn in telegram_nodes:
+            if tn["name"] in conns:
+                self.assertEqual(
+                    tn.get("onError"),
+                    "continueRegularOutput",
+                    f"{tn['name']} feeds downstream node(s) and must set onError=continueRegularOutput",
+                )
 
     def test_code_nodes_runtime_with_node(self):
         node_bin = "/usr/local/bin/node" if os.path.exists("/usr/local/bin/node") else shutil.which("node")
@@ -461,6 +483,126 @@ assert.strictEqual(badManage.hasUpdates, false);
             text=True,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
+    def test_log_order_payload_forwards_dry_run_status_and_handles_telegram_error(self):
+        node_bin = "/usr/local/bin/node" if os.path.exists("/usr/local/bin/node") else shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+
+        with WORKFLOW_PATH.open("r", encoding="utf-8") as fh:
+            wf = json.load(fh)
+        nodes_by_name = {n["name"]: n for n in wf["nodes"]}
+        cmd = nodes_by_name["Log Order & Telegram"]["parameters"]["command"]
+        match = re.search(r"\{\{([\s\S]+)\}\}", cmd)
+        self.assertIsNotNone(match, "Expected n8n expression in Log Order & Telegram command")
+        expr = match.group(1).strip()
+
+        driver = """
+const assert = require('assert');
+const expr = process.argv[1];
+const evalPayload = (orderJson, tgJson = {}) => {
+  const saved = String.prototype.base64Encode;
+  String.prototype.base64Encode = function() {
+    return Buffer.from(this.valueOf(), 'utf8').toString('base64');
+  };
+  try {
+    const fn = new Function('$execution', '$', '$input', `return (${expr});`);
+    const b64 = fn(
+      { id: 'exec-1' },
+      (name) => {
+        if (name === 'Parse AI Selection') {
+          return { item: { json: { selectedTicker: 'DGLY', telegramMessage: 'summary' } } };
+        }
+        if (name === 'Place Stop-Limit OTO Order') {
+          return { item: { json: orderJson } };
+        }
+        throw new Error('Unexpected node ref: ' + name);
+      },
+      { first: () => ({ json: tgJson }) }
+    );
+    return JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+  } finally {
+    if (saved === undefined) delete String.prototype.base64Encode;
+    else String.prototype.base64Encode = saved;
+  }
+};
+
+// 1. Dry-run JSON output preserves status: 'dry_run' and executed: false
+const dryRunPayload = evalPayload({
+  stdout: JSON.stringify({ order_id: null, symbol: 'DGLY', executed: false, status: 'dry_run' }, null, 2),
+  stderr: '',
+  exitCode: 0,
+});
+assert.strictEqual(dryRunPayload.executed, false);
+assert.strictEqual(dryRunPayload.status, 'dry_run');
+assert.strictEqual(dryRunPayload.order_id, '');
+assert.strictEqual(dryRunPayload.telegram_status, 'success');
+
+// 2. Submitted order with upstream Telegram failure logs submitted + telegram_status='error'
+const submittedPayload = evalPayload(
+  {
+    stdout: JSON.stringify({ order_id: 'ord-999', symbol: 'DGLY', executed: true, status: 'accepted' }, null, 2),
+    stderr: '',
+    exitCode: 0,
+  },
+  { error: { message: 'chat not found' } }
+);
+assert.strictEqual(submittedPayload.executed, true);
+assert.strictEqual(submittedPayload.status, 'accepted');
+assert.strictEqual(submittedPayload.order_id, 'ord-999');
+assert.strictEqual(submittedPayload.telegram_status, 'error');
+
+// 3. Error exit clears status/order_id and preserves stderr
+const errPayload = evalPayload({ stdout: '', stderr: 'Error: Already extended', exitCode: 1 });
+assert.strictEqual(errPayload.executed, false);
+assert.strictEqual(errPayload.status, '');
+assert.strictEqual(errPayload.order_id, '');
+assert.strictEqual(errPayload.error_detail, 'Error: Already extended');
+console.log(JSON.stringify(dryRunPayload));
+"""
+        proc = subprocess.run([node_bin, "-e", driver, expr], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        dry_run_payload = json.loads(proc.stdout.strip())
+        self.assertEqual(dry_run_payload["status"], "dry_run")
+
+        # Verify end-to-end compatibility with log_run.py
+        import importlib.util
+        import sqlite3
+        import tempfile
+
+        spec = importlib.util.spec_from_file_location(
+            "one_hour_log_run", Path("n8n-1-hour-trade/scripts/log_run.py")
+        )
+        log_run = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(log_run)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "test.db")
+            dry_run_payload["run_date"] = "2026-12-23"
+            log_run.handle_event(
+                db_path,
+                "log-scan",
+                {
+                    "run_date": "2026-12-23",
+                    "execution_id": dry_run_payload["execution_id"],
+                    "pass_type": "orb_entry",
+                    "has_candidates": True,
+                    "rows": [{"Ticker": "DGLY", "Status": "QUALIFIED", "OR Ready": True}],
+                },
+            )
+            log_run.handle_event(db_path, "log-order", dry_run_payload)
+            conn = sqlite3.connect(db_path)
+            try:
+                row = conn.execute(
+                    "SELECT order_action FROM stock_picks WHERE ticker = 'DGLY'"
+                ).fetchone()
+                node_row = conn.execute(
+                    "SELECT status FROM node_events WHERE node_name = 'Execute Paper OTO Order'"
+                ).fetchone()
+            finally:
+                conn.close()
+            self.assertEqual(row[0], "dry_run")
+            self.assertEqual(node_row[0], "success")
 
     def test_docker_compose_ports_and_no_emojis_across_project(self):
         compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
