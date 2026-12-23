@@ -453,20 +453,58 @@ class TestBacktestOrchestrator(unittest.TestCase):
             # Now test max_open_positions=2 on day1:
             # Slot 1 enters AAA at 09:45 (~$5.16 -> 625 sh = $3,225 notional) and BBB is entered at 09:47
             # with remaining buying_power = 10_000 - 3_225 = $6,775, and AAA is not re-entered at 09:47.
-            res2 = self.bt.run_backtest(
+            # Also verify consecutive-day 1m cache coalescing: Day 2 only fetches the new delta [day2_start, day2_end], not a second full 39-day fetch!
+            min_reqs_day2 = []
+            orig_get_bars = data_client.get_stock_bars.side_effect
+
+            def _track_bars(req):
+                if req.timeframe.unit == TimeFrameUnit.Minute:
+                    min_reqs_day2.append((list(req.symbol_or_symbols), req.start, req.end))
+                return orig_get_bars(req)
+
+            data_client.get_stock_bars.side_effect = _track_bars
+            min_reqs_day2.clear()
+            # Re-run 2-day backtest to verify AAA on Day 2 only fetches Day 2 delta (start >= 2026-12-22 15:59)
+            self.bt.run_backtest(
                 trading_client=trading_client,
                 data_client=data_client,
                 news_client=None,
                 start_date=day1,
-                end_date=day1,
+                end_date=day2,
                 feed=self.bt.DataFeed.SIP,
                 starting_equity=10_000.0,
                 risk_pct=2.0,
-                max_open_positions=2,
+                max_open_positions=1,
             )
+            aaa_reqs = [r for r in min_reqs_day2 if "AAA" in r[0]]
+            self.assertEqual(len(aaa_reqs), 2)
+            req2_start = pd.Timestamp(aaa_reqs[1][1])
+            req2_start_et = req2_start.tz_localize("UTC").tz_convert(ET_TZ) if req2_start.tzinfo is None else req2_start.tz_convert(ET_TZ)
+            self.assertGreaterEqual(req2_start_et, pd.Timestamp("2026-12-22 15:59:00", tz=ET_TZ))
+            data_client.get_stock_bars.side_effect = orig_get_bars
+
+            bp_calls = []
+            orig_build = self.bt._place_oto.build_oto_plan
+
+            def _spy_build(*args, **kwargs):
+                bp_calls.append((kwargs.get("symbol"), kwargs.get("buying_power")))
+                return orig_build(*args, **kwargs)
+
+            with patch.object(self.bt._place_oto, "build_oto_plan", side_effect=_spy_build):
+                res2 = self.bt.run_backtest(
+                    trading_client=trading_client,
+                    data_client=data_client,
+                    news_client=None,
+                    start_date=day1,
+                    end_date=day1,
+                    feed=self.bt.DataFeed.SIP,
+                    starting_equity=10_000.0,
+                    risk_pct=2.0,
+                    max_open_positions=2,
+                )
             self.assertEqual([t["ticker"] for t in res2["trades"]], ["AAA", "BBB"])
             self.assertEqual([t["checkpoint"] for t in res2["trades"]], ["09:45", "09:47"])
-            # Remaining BP check: qty * entry_price <= 10_000 - AAA_notional
+            self.assertEqual(bp_calls, [("AAA", 10_000.0), ("BBB", 6_775.0)])
             aaa_notional = res2["trades"][0]["qty"] * res2["trades"][0]["entry_price"]
             bbb_notional = res2["trades"][1]["qty"] * res2["trades"][1]["entry_price"]
             self.assertLessEqual(aaa_notional + bbb_notional, 10_000.0 + 1e-6)
@@ -498,6 +536,20 @@ class TestBacktestOrchestrator(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm2:
                 self.bt.main()
             self.assertNotEqual(cm2.exception.code, 0)
+
+        # Invalid equity <= 0 or limit-offset < 0 exits with parser error (code 2) before touching clients
+        for bad_flag in (["--equity", "0"], ["--equity", "nan"], ["--limit-offset", "-0.01"], ["--limit-offset", "inf"]):
+            with patch.object(self.bt._scan_runners, "get_clients") as mock_clients, \
+                 patch.object(
+                     sys,
+                     "argv",
+                     ["backtest.py", "--start-date", "2026-12-01", "--end", "2026-12-05"] + bad_flag,
+                 ), \
+                 redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as cm_bad:
+                    self.bt.main()
+                self.assertEqual(cm_bad.exception.code, 2)
+                mock_clients.assert_not_called()
 
         # Valid JSON CLI execution
         fake_result = {

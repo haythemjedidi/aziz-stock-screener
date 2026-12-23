@@ -804,15 +804,29 @@ def run_backtest(
         req_start = datetime.combine(trade_date - timedelta(days=int(max_rvol_days * 1.6) + 7), time(9, 30), tzinfo=ET_TZ)
         req_end = datetime.combine(trade_date, EOD_CLOSE_TIME, tzinfo=ET_TZ)
 
-        need_fetch = [
-            s
-            for s in shortlist_syms
-            if s not in cached_1m_ranges or cached_1m_ranges[s][0] > req_start or cached_1m_ranges[s][1] < req_end
-        ]
-        if need_fetch:
-            fetched_1m = fetch_bars_batched(data_client, need_fetch, TimeFrame.Minute, req_start, req_end, feed)
-            newly_grouped = _group_bars_by_symbol(fetched_1m, need_fetch)
-            for s in need_fetch:
+        fetch_groups: dict[tuple[datetime, datetime], list[str]] = {}
+        new_ranges: dict[str, tuple[datetime, datetime]] = {}
+        for s in shortlist_syms:
+            prev_rng = cached_1m_ranges.get(s)
+            if prev_rng is None:
+                fetch_groups.setdefault((req_start, req_end), []).append(s)
+                new_ranges[s] = (req_start, req_end)
+            else:
+                prev_start, prev_end = prev_rng
+                if prev_start <= req_start and prev_end >= req_end:
+                    continue
+                if prev_start <= req_start <= prev_end < req_end:
+                    delta_start = prev_end
+                    fetch_groups.setdefault((delta_start, req_end), []).append(s)
+                    new_ranges[s] = (prev_start, req_end)
+                else:
+                    fetch_groups.setdefault((req_start, req_end), []).append(s)
+                    new_ranges[s] = (req_start, req_end)
+
+        for (win_start, win_end), win_syms in fetch_groups.items():
+            fetched_1m = fetch_bars_batched(data_client, win_syms, TimeFrame.Minute, win_start, win_end, feed)
+            newly_grouped = _group_bars_by_symbol(fetched_1m, win_syms)
+            for s in win_syms:
                 if s in newly_grouped and not newly_grouped[s].empty:
                     existing = cached_1m_by_sym.get(s, pd.DataFrame())
                     combined = pd.concat([existing, newly_grouped[s]]) if not existing.empty else newly_grouped[s]
@@ -820,11 +834,7 @@ def run_backtest(
                     cached_1m_by_sym[s] = combined
                 else:
                     cached_1m_by_sym.setdefault(s, pd.DataFrame())
-                prev_rng = cached_1m_ranges.get(s)
-                if prev_rng is None:
-                    cached_1m_ranges[s] = (req_start, req_end)
-                else:
-                    cached_1m_ranges[s] = (min(prev_rng[0], req_start), max(prev_rng[1], req_end))
+                cached_1m_ranges[s] = new_ranges[s]
 
         day_1m_map = {s: cached_1m_by_sym.get(s, pd.DataFrame()) for s in shortlist_syms}
         hist_1m_map = {s: cached_1m_by_sym.get(s, pd.DataFrame()) for s in shortlist_syms}
@@ -1122,6 +1132,12 @@ def main() -> None:
 
     if args.max_open_positions < 1:
         parser.error("--max-open-positions must be >= 1.")
+
+    if not math.isfinite(args.equity) or args.equity <= 0:
+        parser.error("--equity must be a finite positive number.")
+
+    if not math.isfinite(args.limit_offset) or args.limit_offset < 0:
+        parser.error("--limit-offset must be a finite non-negative number.")
 
     deepseek_key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
     if args.use_ai and not deepseek_key:
