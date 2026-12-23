@@ -230,6 +230,86 @@ class TestPlaceOtoOrder(unittest.TestCase):
         bp = place_oto.get_effective_buying_power(_acct(), _asset(marginable=False), is_long=True)
         self.assertEqual(bp, 50_000.0)
 
+        bp_missing_asset = place_oto.get_effective_buying_power(_acct(), None, is_long=True)
+        self.assertEqual(bp_missing_asset, 50_000.0)
+
+    def test_limit_offset_accounts_for_worst_case_risk_and_rr(self):
+        # hod_15m=5.15 -> entry_stop=5.16; limit_offset=0.05 -> entry_limit=5.21; stop_loss=4.89
+        # risk_per_share = 5.21 - 4.89 = 0.32; max_dollar_risk=1000 -> floor(1000 / 0.32) = 3125
+        plan = place_oto.build_oto_plan(
+            symbol="DGLY",
+            hod_15m=5.15,
+            pullback_low=4.90,
+            live_price=5.08,
+            equity=50_000.0,
+            buying_power=100_000.0,
+            risk_pct=2.0,
+            limit_offset=0.05,
+            next_resistance=6.20,
+        )
+        self.assertEqual(plan["entry_stop"], 5.16)
+        self.assertEqual(plan["entry_limit"], 5.21)
+        self.assertEqual(plan["risk_per_share"], 0.32)
+        self.assertEqual(plan["qty"], math.floor(1000.0 / 0.32))
+        self.assertEqual(plan["risk_dollars"], round(3125 * 0.32, 2))
+        self.assertAlmostEqual(plan["rr_ratio"], round((6.20 - 5.21) / 0.32, 2))
+
+        # (6.10 - 5.21) / 0.32 = 2.78 < 3.0 even though (6.10 - 5.16) / 0.27 = 3.48 >= 3.0
+        with self.assertRaises(ValueError):
+            place_oto.build_oto_plan(
+                symbol="DGLY",
+                hod_15m=5.15,
+                pullback_low=4.90,
+                live_price=5.08,
+                equity=50_000.0,
+                buying_power=100_000.0,
+                risk_pct=2.0,
+                limit_offset=0.05,
+                next_resistance=6.10,
+            )
+
+    def test_main_asset_lookup_failure_falls_back_to_1x_buying_power(self):
+        trading_client = MagicMock()
+        trading_client.get_account.return_value = _acct(
+            equity="50000.00",
+            buying_power="200000.00",
+            non_marginable_buying_power="50000.00",
+        )
+        trading_client.get_asset.side_effect = RuntimeError("transient metadata error")
+        trading_client.get_all_positions.return_value = []
+        trading_client.get_orders.return_value = []
+
+        data_client = MagicMock()
+        data_client.get_stock_latest_trade.return_value = {"DGLY": SimpleNamespace(price=5.08)}
+
+        # Tight stop (risk_per_share=0.05 -> by_risk=20,000 sh) so buying power caps qty:
+        # 1x BP ($50,000) / $5.16 = 9,689 shares (NOT 4x BP $200,000 / $5.16 = 38,759 shares)
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        with (
+            patch.object(place_oto, "get_clients", return_value=(trading_client, data_client)),
+            patch.object(
+                sys,
+                "argv",
+                [
+                    "place_oto_order.py",
+                    "DGLY",
+                    "--hod-15m",
+                    "5.15",
+                    "--pullback-low",
+                    "5.12",
+                    "--json",
+                ],
+            ),
+            redirect_stdout(stdout_buf),
+            redirect_stderr(stderr_buf),
+        ):
+            place_oto.main()
+
+        payload = json.loads(stdout_buf.getvalue())
+        self.assertEqual(payload["qty"], math.floor(50_000.0 / 5.16))
+        self.assertIn("Warning: Could not fetch asset metadata", stderr_buf.getvalue())
+
     def test_execute_submits_paper_oto_stop_limit_and_dry_run_skips(self):
         trading_client = MagicMock()
         trading_client.get_account.return_value = _acct(

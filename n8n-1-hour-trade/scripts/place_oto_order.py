@@ -93,11 +93,11 @@ def get_effective_buying_power(acct, asset, is_long: bool = True) -> float:
     if raw_bp is None:
         raw_bp = equity * 4.0
 
-    if asset is None:
-        return max(0.0, raw_bp)
-
     non_marg_bp = _parse_optional_float(getattr(acct, "non_marginable_buying_power", None))
     base_1x = non_marg_bp if non_marg_bp is not None else max(0.0, equity)
+
+    if asset is None:
+        return max(0.0, min(raw_bp, base_1x))
 
     marginable = getattr(asset, "marginable", None)
     req_field = "margin_requirement_long" if is_long else "margin_requirement_short"
@@ -260,8 +260,8 @@ def build_oto_plan(
             f"Invalid levels: stop_loss (${stop_loss:.2f}) must be > $0.00 and below entry_stop (${entry_stop:.2f})."
         )
 
-    risk_per_share = round(entry_stop - stop_loss, 2)
-    if risk_per_share < MIN_STOP_DISTANCE:
+    risk_per_share = round(entry_limit - stop_loss, 2)
+    if round(entry_stop - stop_loss, 2) < MIN_STOP_DISTANCE or risk_per_share < MIN_STOP_DISTANCE:
         raise ValueError(
             f"Stop distance (${risk_per_share:.2f}) is below minimum ${MIN_STOP_DISTANCE:.2f}."
         )
@@ -275,7 +275,7 @@ def build_oto_plan(
     if next_resistance is not None:
         if not _is_finite_number(next_resistance) or next_resistance <= 0:
             raise ValueError("next_resistance must be a finite positive number.")
-        raw_rr = (float(next_resistance) - entry_stop) / risk_per_share
+        raw_rr = (float(next_resistance) - entry_limit) / risk_per_share
         rr_ratio = round(raw_rr, 2)
         if raw_rr < MIN_RR:
             raise ValueError(
