@@ -154,14 +154,31 @@ def init_trades_db(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def _load_active_db_trades(conn: sqlite3.Connection) -> dict[str, dict]:
+def _order_timestamp_et(order: object) -> datetime | None:
+    for attr in ("filled_at", "created_at", "submitted_at"):
+        val = getattr(order, attr, None)
+        if isinstance(val, datetime):
+            return _normalize_et(val)
+        if isinstance(val, str) and val.strip():
+            text = val.strip()
+            if text.endswith("Z"):
+                text = text[:-1] + "+00:00"
+            try:
+                return _normalize_et(datetime.fromisoformat(text))
+            except ValueError:
+                continue
+    return None
+
+
+def _load_active_db_trades(conn: sqlite3.Connection, run_date: str) -> dict[str, dict]:
     rows = conn.execute("SELECT * FROM trades ORDER BY id ASC").fetchall()
     active: dict[str, dict] = {}
     for row in rows:
         item = dict(row)
         sym = str(item.get("symbol") or "").strip().upper()
         state = str(item.get("state") or "").strip().upper()
-        if sym and state not in _INACTIVE_DB_STATES:
+        row_date = str(item.get("run_date") or "").strip()
+        if sym and row_date == run_date and state not in _INACTIVE_DB_STATES:
             item["symbol"] = sym
             active[sym] = item
     return active
@@ -227,11 +244,13 @@ def evaluate_stop_action(
     if price is None or price <= 0:
         raise ValueError(f"current_price must be a finite positive number, got {current_price!r}.")
 
+    opens: list[float] = []
     highs: list[float] = []
     lows: list[float] = []
     closes: list[float] = []
     if bars_1m is not None and not bars_1m.empty:
         ordered = bars_1m.sort_index()
+        opens = [float(x) for x in ordered["open"].tolist()]
         highs = [float(x) for x in ordered["high"].tolist()]
         lows = [float(x) for x in ordered["low"].tolist()]
         closes = [float(x) for x in ordered["close"].tolist()]
@@ -292,16 +311,15 @@ def evaluate_stop_action(
             for pb_idx in range(1, len(highs)):
                 push_high = max(highs[:pb_idx])
                 is_pullback = lows[pb_idx] > current_stop and (
-                    highs[pb_idx] < push_high
-                    or lows[pb_idx] < lows[pb_idx - 1]
+                    closes[pb_idx] < opens[pb_idx]
                     or closes[pb_idx] < closes[pb_idx - 1]
                 )
-                if is_pullback and price > highs[pb_idx]:
+                if is_pullback and price > push_high and price > highs[pb_idx]:
                     return _result(
                         "move_breakeven",
                         be_stop,
                         True,
-                        f"Post-entry pullback held above stop (${lows[pb_idx]:.2f}) and resumed (${price:.2f} > ${highs[pb_idx]:.2f}); moving stop to break-even ${be_stop:.2f}.",
+                        f"Post-entry pullback held above stop (${lows[pb_idx]:.2f}) and resumed above prior high (${price:.2f} > ${push_high:.2f}); moving stop to break-even ${be_stop:.2f}.",
                     )
 
     # Rule B: Incremental HOD trailing stop after break-even
@@ -383,11 +401,18 @@ def run_management_cycle(
 
     conn = init_trades_db(db_path)
     try:
-        db_trades = _load_active_db_trades(conn)
+        db_trades = _load_active_db_trades(conn, run_date)
         positions = trading_client.get_all_positions() or []
+        day_start_et = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_compact = now_local.strftime("%Y%m%d")
         raw_orders = (
             trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.ALL, limit=200, nested=True)
+                GetOrdersRequest(
+                    status=QueryOrderStatus.ALL,
+                    limit=200,
+                    after=day_start_et,
+                    nested=True,
+                )
             )
             or []
         )
@@ -400,8 +425,19 @@ def run_management_cycle(
                 positions_by_symbol[sym] = pos
 
         filled_1hr_entries: dict[str, object] = {}
+        filled_1hr_ts: dict[str, datetime | None] = {}
         open_1hr_entries: list = []
         open_sell_stops: dict[str, list] = {}
+
+        def _record_filled_entry(sym: str, order: object, order_ts: datetime | None) -> None:
+            if sym not in filled_1hr_entries:
+                filled_1hr_entries[sym] = order
+                filled_1hr_ts[sym] = order_ts
+                return
+            prev_ts = filled_1hr_ts.get(sym)
+            if order_ts is not None and (prev_ts is None or order_ts > prev_ts):
+                filled_1hr_entries[sym] = order
+                filled_1hr_ts[sym] = order_ts
 
         for order in all_orders:
             sym = str(getattr(order, "symbol", "") or "").strip().upper()
@@ -413,14 +449,21 @@ def run_management_cycle(
             status = _enum_str(getattr(order, "status", None))
             is_1hr = cid.startswith(CLIENT_ORDER_PREFIX)
             filled_qty = _parse_optional_float(getattr(order, "filled_qty", None)) or 0.0
+            order_ts = _order_timestamp_et(order)
+            is_today_order = (
+                order_ts is not None and order_ts.strftime("%Y-%m-%d") == run_date
+            ) or (order_ts is None and f"_{today_compact}_" in cid)
 
             if status not in _TERMINAL_ORDER_STATUSES:
-                if side == "buy" and is_1hr and filled_qty <= 0:
-                    open_1hr_entries.append(order)
+                if side == "buy" and is_1hr:
+                    if filled_qty > 0 and is_today_order:
+                        _record_filled_entry(sym, order, order_ts)
+                    elif filled_qty <= 0 and is_today_order:
+                        open_1hr_entries.append(order)
                 elif side == "sell" and order_type == "stop":
                     open_sell_stops.setdefault(sym, []).append(order)
-            elif status == "filled" and side == "buy" and is_1hr:
-                filled_1hr_entries[sym] = order
+            elif status == "filled" and side == "buy" and is_1hr and is_today_order:
+                _record_filled_entry(sym, order, order_ts)
 
         # 1. Handle unfilled 1hr_ parent entry orders (never call replace_order_by_id)
         for entry_order in open_1hr_entries:

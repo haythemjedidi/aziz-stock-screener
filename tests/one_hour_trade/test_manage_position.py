@@ -228,6 +228,51 @@ class TestEvaluateStopAction(unittest.TestCase):
         self.assertEqual(res_below["action"], "none")
         self.assertIsNone(res_below["new_stop"])
 
+    def test_no_breakeven_on_lower_high_bounce_or_expansion_bar(self):
+        trade = {
+            "symbol": "DGLY",
+            "entry_price": 5.16,
+            "current_stop": 4.89,
+            "be_moved": False,
+            "highest_hod": 5.16,
+        }
+        # Push to 5.30, pull back to H=5.28 L=5.18 C=5.20, then only bounce to 5.29 (< 5.30)
+        bounce_bars = _make_bars(
+            "DGLY",
+            [
+                ("2026-12-23 09:46:00", 5.16, 5.30, 5.15, 5.28),
+                ("2026-12-23 09:47:00", 5.28, 5.28, 5.18, 5.20),
+                ("2026-12-23 09:48:00", 5.20, 5.29, 5.19, 5.29),
+            ],
+        )
+        res_bounce = manage_position.evaluate_stop_action(
+            trade=trade,
+            bars_1m=bounce_bars,
+            current_price=5.29,
+            next_resistance=6.20,
+        )
+        self.assertEqual(res_bounce["action"], "none")
+        self.assertIsNone(res_bounce["new_stop"])
+        self.assertFalse(res_bounce["be_moved"])
+
+        # Expansion bar with slightly lower wick (5.15 < 5.16) but higher high and higher close
+        expansion_bars = _make_bars(
+            "DGLY",
+            [
+                ("2026-12-23 09:46:00", 5.16, 5.22, 5.16, 5.21),
+                ("2026-12-23 09:47:00", 5.20, 5.30, 5.15, 5.29),
+            ],
+        )
+        res_expansion = manage_position.evaluate_stop_action(
+            trade=trade,
+            bars_1m=expansion_bars,
+            current_price=5.32,
+            next_resistance=6.20,
+        )
+        self.assertEqual(res_expansion["action"], "none")
+        self.assertIsNone(res_expansion["new_stop"])
+        self.assertFalse(res_expansion["be_moved"])
+
     def test_trail_hod_after_breakeven_monotonic(self):
         trade = {
             "symbol": "DGLY",
@@ -749,6 +794,230 @@ class TestRunManagementCycle(unittest.TestCase):
                 ],
             )
             self.assertEqual(row, ("RUNR", "stop-100", 5.16, 1, "OPEN"))
+
+    def test_ignores_prior_day_orders_and_stale_db_rows_and_keeps_newest_fill(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "one_hour_logs.db")
+            # Seed a stale OPEN row from yesterday for STAL
+            conn = manage_position.init_trades_db(db_path)
+            conn.execute(
+                """
+                INSERT INTO trades (
+                    run_date, symbol, entry_order_id, stop_order_id, client_order_id,
+                    qty, entry_price, initial_stop, current_stop, be_moved,
+                    highest_hod, next_resistance, state, last_action, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "2026-12-22",
+                    "STAL",
+                    "old-entry-stal",
+                    "old-stop-stal",
+                    "1hr_STAL_20261222_094500",
+                    100,
+                    5.00,
+                    4.70,
+                    4.70,
+                    0,
+                    5.20,
+                    6.00,
+                    "OPEN",
+                    "entry_submitted",
+                    "2026-12-22T09:46:00-05:00",
+                    "2026-12-22T09:46:00-05:00",
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            # Yesterday's filled 1hr_ order for DGLY (another strategy now holds DGLY)
+            old_dgly_fill = _order(
+                order_id="old-dgly-entry",
+                symbol="DGLY",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                status=OrderStatus.FILLED,
+                client_order_id="1hr_DGLY_20261222_094500",
+                filled_qty="100",
+                filled_avg_price="5.00",
+                filled_at=datetime(2026, 12, 22, 9, 46, tzinfo=_ET),
+            )
+            dgly_other_stop = _order(
+                order_id="other-stop-dgly",
+                symbol="DGLY",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                status=OrderStatus.NEW,
+                stop_price=4.90,
+                qty="100",
+            )
+            stal_other_stop = _order(
+                order_id="other-stop-stal",
+                symbol="STAL",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                status=OrderStatus.NEW,
+                stop_price=4.90,
+                qty="100",
+            )
+
+            # DESC order list: newer filled order arrives before older filled order for NEWR
+            newer_stop = _order(
+                order_id="stop-newr-2",
+                symbol="NEWR",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                status=OrderStatus.NEW,
+                stop_price=5.10,
+                qty="100",
+            )
+            newer_fill = _order(
+                order_id="entry-newr-2",
+                symbol="NEWR",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                status=OrderStatus.FILLED,
+                client_order_id="1hr_NEWR_20261223_095000",
+                filled_qty="100",
+                filled_avg_price="5.30",
+                filled_at=datetime(2026, 12, 23, 9, 50, tzinfo=_ET),
+                legs=[newer_stop],
+            )
+            older_fill = _order(
+                order_id="entry-newr-1",
+                symbol="NEWR",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                status=OrderStatus.FILLED,
+                client_order_id="1hr_NEWR_20261223_094500",
+                filled_qty="100",
+                filled_avg_price="5.00",
+                filled_at=datetime(2026, 12, 23, 9, 45, tzinfo=_ET),
+            )
+
+            trading_client = MagicMock()
+            trading_client.get_all_positions.return_value = [
+                _position("DGLY", qty="100", avg_entry_price="5.16", current_price="5.40"),
+                _position("STAL", qty="100", avg_entry_price="5.16", current_price="5.40"),
+                _position("NEWR", qty="100", avg_entry_price="5.30", current_price="5.46"),
+            ]
+            trading_client.get_orders.return_value = [
+                old_dgly_fill,
+                dgly_other_stop,
+                stal_other_stop,
+                newer_fill,
+                older_fill,
+            ]
+            trading_client.replace_order_by_id.return_value = SimpleNamespace(id="stop-newr-3")
+            data_client = MagicMock()
+            data_client.get_stock_bars.return_value = _bar_set(
+                _make_bars(
+                    "NEWR",
+                    [
+                        ("2026-12-23 09:50:00", 5.30, 5.44, 5.29, 5.42),
+                        ("2026-12-23 09:51:00", 5.42, 5.42, 5.32, 5.34),
+                        ("2026-12-23 09:52:00", 5.34, 5.46, 5.33, 5.46),
+                    ],
+                )
+            )
+
+            now_et = datetime(2026, 12, 23, 9, 53, tzinfo=_ET)
+            res = manage_position.run_management_cycle(
+                trading_client=trading_client,
+                data_client=data_client,
+                db_path=db_path,
+                now_et=now_et,
+                feed=DataFeed.IEX,
+                execute=True,
+            )
+
+            # Verify GetOrdersRequest is scoped with start-of-day ET after=
+            orders_req = trading_client.get_orders.call_args.args[0]
+            self.assertEqual(
+                orders_req.after,
+                datetime(2026, 12, 23, 0, 0, 0, tzinfo=_ET),
+            )
+
+            # DGLY (yesterday's order) and STAL (yesterday's DB row) must NOT be touched
+            self.assertEqual(len(res["actions"]), 1)
+            self.assertEqual(res["actions"][0]["symbol"], "NEWR")
+            self.assertEqual(data_client.get_stock_bars.call_count, 1)
+            self.assertEqual(
+                data_client.get_stock_bars.call_args.args[0].symbol_or_symbols, "NEWR"
+            )
+            # Newer fill (entry-newr-2, 09:50) must be kept over older fill (entry-newr-1, 09:45)
+            conn = sqlite3.connect(db_path)
+            newr_row = conn.execute(
+                "SELECT entry_order_id, stop_order_id, current_stop FROM trades WHERE symbol = 'NEWR'"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(newr_row, ("entry-newr-2", "stop-newr-3", 5.30))
+
+    def test_discovers_partially_filled_1hr_entry_without_db_row(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "one_hour_logs.db")
+            child_stop = _order(
+                order_id="stop-part-1",
+                symbol="PART",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                status=OrderStatus.NEW,
+                stop_price=4.89,
+                qty="40",
+            )
+            partial_parent = _order(
+                order_id="entry-part-1",
+                symbol="PART",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                status=OrderStatus.PARTIALLY_FILLED,
+                client_order_id="1hr_PART_20261223_094500",
+                qty="100",
+                filled_qty="40",
+                filled_avg_price="5.16",
+                filled_at=datetime(2026, 12, 23, 9, 46, tzinfo=_ET),
+                legs=[child_stop],
+            )
+            trading_client = MagicMock()
+            trading_client.get_all_positions.return_value = [
+                _position("PART", qty="40", avg_entry_price="5.16", current_price="5.32")
+            ]
+            trading_client.get_orders.return_value = [partial_parent]
+            trading_client.replace_order_by_id.return_value = SimpleNamespace(id="stop-part-2")
+            data_client = MagicMock()
+            data_client.get_stock_bars.return_value = _bar_set(
+                _make_bars(
+                    "PART",
+                    [
+                        ("2026-12-23 09:46:00", 5.16, 5.30, 5.15, 5.28),
+                        ("2026-12-23 09:47:00", 5.28, 5.28, 5.18, 5.20),
+                        ("2026-12-23 09:48:00", 5.20, 5.32, 5.19, 5.32),
+                    ],
+                )
+            )
+
+            res = manage_position.run_management_cycle(
+                trading_client=trading_client,
+                data_client=data_client,
+                db_path=db_path,
+                now_et=datetime(2026, 12, 23, 10, 16, tzinfo=_ET),
+                feed=DataFeed.IEX,
+                cancel_stale_after="10:15",
+                execute=True,
+            )
+            # Must manage the filled shares, NOT cancel as stale unfilled parent
+            trading_client.cancel_order_by_id.assert_not_called()
+            trading_client.replace_order_by_id.assert_called_once()
+            self.assertEqual(len(res["actions"]), 1)
+            self.assertEqual(res["actions"][0]["symbol"], "PART")
+            self.assertEqual(res["actions"][0]["action"], "move_breakeven")
+
+            conn = sqlite3.connect(db_path)
+            row = conn.execute(
+                "SELECT symbol, qty, stop_order_id, current_stop, be_moved FROM trades WHERE symbol = 'PART'"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, ("PART", 40, "stop-part-2", 5.16, 1))
 
     def test_get_clients_enforces_paper_true(self):
         with patch.dict(
