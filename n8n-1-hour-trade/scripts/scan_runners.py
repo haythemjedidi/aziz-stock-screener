@@ -30,6 +30,7 @@ MIN_TODAY_VOL = 30_000
 PRIMARY_GAIN_PCT = 4.0
 PRIMARY_RVOL = 30.0
 SECONDARY_GAIN_PCT = 6.0
+SECONDARY_MIN_RVOL = 3.0
 ALLOWED_EXCHANGES = ("NYSE", "AMEX", "NASDAQ")
 DEFAULT_RVOL_DAYS = 20
 ET_TZ = ZoneInfo("America/New_York")
@@ -39,6 +40,7 @@ MAX_RISK_PCT = 3.0
 DEFAULT_RISK_PCT = 2.0
 MIN_RR = 3.0
 MIN_STOP_DISTANCE = 0.05
+MIN_STRUCTURAL_STOP_PCT = 0.02
 LARGE_GAP_UP_PCT = 25.0
 
 BATCH_SIZE = 500
@@ -253,8 +255,12 @@ def classify_scan_match(pct_change: float, tod_rvol: float | None) -> str | None
         and math.isfinite(tod_rvol)
         and tod_rvol >= PRIMARY_RVOL
     )
+    has_secondary_rvol = (
+        tod_rvol is None
+        or (math.isfinite(tod_rvol) and tod_rvol >= SECONDARY_MIN_RVOL)
+    )
     is_primary = pct_change >= PRIMARY_GAIN_PCT - 1e-9 and has_primary_rvol
-    is_secondary = pct_change >= SECONDARY_GAIN_PCT - 1e-9
+    is_secondary = pct_change >= SECONDARY_GAIN_PCT - 1e-9 and has_secondary_rvol
 
     if is_primary and is_secondary:
         return "PRIMARY+SECONDARY"
@@ -428,7 +434,14 @@ def extract_opening_range(bars_1m_today: pd.DataFrame, now_et: datetime) -> dict
     hod_raw = float(or_bars["high"].max())
     hod_ts = or_bars["high"].idxmax()
     post_peak = or_bars[or_bars.index > hod_ts]
-    pullback_raw = float(post_peak["low"].min()) if not post_peak.empty else float(or_bars["low"].min())
+    lod_raw = float(or_bars["low"].min())
+    min_structural_dist = max(MIN_STOP_DISTANCE, round((hod_raw + ENTRY_TICK_BUFFER) * MIN_STRUCTURAL_STOP_PCT, 2))
+    if not post_peak.empty:
+        post_low = float(post_peak["low"].min())
+        post_dist = (round(hod_raw, 2) + ENTRY_TICK_BUFFER) - max(0.01, round(post_low, 2) - STOP_TICK_BUFFER)
+        pullback_raw = post_low if post_dist >= min_structural_dist - 1e-9 else lod_raw
+    else:
+        pullback_raw = lod_raw
 
     if not (math.isfinite(hod_raw) and math.isfinite(pullback_raw) and hod_raw > 0 and pullback_raw > 0):
         return empty_result
@@ -601,10 +614,15 @@ def evaluate_flags_and_levels(
         candles.append(f"1D: {sig}")
 
     rejection_reasons: list[str] = []
+    min_structural_dist = max(MIN_STOP_DISTANCE, round(entry_ref * MIN_STRUCTURAL_STOP_PCT, 2))
     if entry_stop <= 0 or risk_per_share <= 0:
         rejection_reasons.append("Missing/invalid opening range levels")
     elif risk_per_share < MIN_STOP_DISTANCE - 1e-9:
         rejection_reasons.append(f"Risk/share ${risk_per_share:.2f} < ${MIN_STOP_DISTANCE:.2f} minimum")
+    elif risk_per_share < min_structural_dist - 1e-9:
+        rejection_reasons.append(
+            f"Structural stop distance ${risk_per_share:.2f} < ${min_structural_dist:.2f} ({MIN_STRUCTURAL_STOP_PCT * 100:.0f}% minimum)"
+        )
 
     if entry_stop > 0 and current_price >= entry_stop - 1e-9:
         rejection_reasons.append(

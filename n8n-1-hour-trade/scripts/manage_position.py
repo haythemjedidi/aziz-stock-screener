@@ -253,6 +253,7 @@ def evaluate_stop_action(
     highs: list[float] = []
     lows: list[float] = []
     closes: list[float] = []
+    ordered = pd.DataFrame()
     if bars_1m is not None and not bars_1m.empty:
         ordered = bars_1m.sort_index()
         opens = [float(x) for x in ordered["open"].tolist()]
@@ -327,26 +328,40 @@ def evaluate_stop_action(
                         f"Post-entry pullback held above stop (${lows[pb_idx]:.2f}) and resumed above prior high (${price:.2f} > ${push_high:.2f}); moving stop to break-even ${be_stop:.2f}.",
                     )
 
-    # Rule B: Incremental HOD trailing stop after break-even
-    if be_moved and new_highest_hod > round(prev_highest, 2) and len(lows) >= 2:
-        hod_idx = max(range(len(highs)), key=lambda idx: highs[idx])
+    # Rule B: Incremental HOD trailing stop after break-even (5-minute swing lows)
+    bars_5m = pd.DataFrame()
+    if not ordered.empty:
+        ordered_ts = ordered.copy()
+        if isinstance(ordered_ts.index, pd.MultiIndex):
+            ts_level = "timestamp" if "timestamp" in ordered_ts.index.names else -1
+            ordered_ts.index = pd.DatetimeIndex(ordered_ts.index.get_level_values(ts_level))
+        if isinstance(ordered_ts.index, pd.DatetimeIndex):
+            bars_5m = ordered_ts.resample("5min", label="left", closed="left").agg(
+                {"open": "first", "high": "max", "low": "min", "close": "last"}
+            ).dropna(subset=["open", "high", "low", "close"])
+
+    if be_moved and new_highest_hod > round(prev_highest, 2) and len(bars_5m) >= 2:
+        h5 = [float(x) for x in bars_5m["high"].tolist()]
+        l5 = [float(x) for x in bars_5m["low"].tolist()]
+        c5 = [float(x) for x in bars_5m["close"].tolist()]
+        hod_idx = max(range(len(h5)), key=lambda idx: h5[idx])
         for idx in range(hod_idx - 1, -1, -1):
-            if lows[idx] >= price or lows[idx] > lows[idx + 1]:
+            if l5[idx] >= price or l5[idx] > l5[idx + 1]:
                 continue
             is_swing_or_pullback = idx == 0 or (
-                lows[idx] <= lows[idx - 1]
-                or highs[idx] <= highs[idx - 1]
-                or closes[idx] < closes[idx - 1]
+                l5[idx] <= l5[idx - 1]
+                or h5[idx] <= h5[idx - 1]
+                or c5[idx] < c5[idx - 1]
             )
             if not is_swing_or_pullback:
                 continue
-            candidate = round(lows[idx] - STOP_TICK_BUFFER, 2)
+            candidate = round(l5[idx] - STOP_TICK_BUFFER, 2)
             if candidate > current_stop and candidate <= max_safe_stop and candidate > 0:
                 return _result(
                     "trail_hod",
                     candidate,
                     True,
-                    f"New HOD ${new_highest_hod:.2f} (prior ${prev_highest:.2f}); trailing stop below higher pullback low ${lows[idx]:.2f} to ${candidate:.2f}.",
+                    f"New HOD ${new_highest_hod:.2f} (prior ${prev_highest:.2f}); trailing stop below 5m pullback low ${l5[idx]:.2f} to ${candidate:.2f}.",
                 )
             break
 

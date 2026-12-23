@@ -142,6 +142,9 @@ class TestPhase1Scanner(unittest.TestCase):
         self.assertEqual(scan_runners.classify_scan_match(6.5, 30.0), "PRIMARY+SECONDARY")
         self.assertEqual(scan_runners.classify_scan_match(6.0, None), "SECONDARY (+6%)")
         self.assertEqual(scan_runners.classify_scan_match(6.0, 5.0), "SECONDARY (+6%)")
+        self.assertEqual(scan_runners.classify_scan_match(6.0, 3.0), "SECONDARY (+6%)")
+        self.assertIsNone(scan_runners.classify_scan_match(6.0, 2.9))
+        self.assertIsNone(scan_runners.classify_scan_match(6.0, 1.5))
         self.assertIsNone(scan_runners.classify_scan_match(4.5, 29.9))
         self.assertIsNone(scan_runners.classify_scan_match(4.5, None))
 
@@ -268,6 +271,33 @@ class TestPhase2QualificationAndCLI(unittest.TestCase):
         self.assertEqual(after["stop_loss"], 4.84)
         self.assertEqual(after["risk_per_share"], 0.32)
 
+    def test_extract_opening_range_uses_structural_lod_when_post_peak_too_tight(self):
+        rows = []
+        for minute in range(30, 45):
+            ts = pd.Timestamp(f"2026-12-23 09:{minute:02d}:00", tz=ET_TZ)
+            # 09:30 dips to $6.70 (15m LOD), 09:43 peaks at $7.20, 09:44 holds $7.15 ($0.07 risk < 2%)
+            if minute == 30:
+                high, low = 6.90, 6.70
+            elif minute == 43:
+                high, low = 7.20, 7.12
+            elif minute == 44:
+                high, low = 7.18, 7.15
+            else:
+                high, low = 7.05, 6.85
+            rows.append((ts, 6.95, high, low, 7.05, 5_000))
+
+        bars_df = pd.DataFrame(
+            [(o, h, l, c, v) for _, o, h, l, c, v in rows],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([ts for ts, *_ in rows], name="timestamp"),
+        )
+        res = scan_runners.extract_opening_range(bars_df, datetime(2026, 12, 23, 9, 45, tzinfo=ET_TZ))
+        self.assertTrue(res["or_ready"])
+        self.assertEqual(res["hod_15m"], 7.20)
+        self.assertEqual(res["pullback_low"], 6.70)
+        self.assertEqual(res["stop_loss"], 6.69)
+        self.assertEqual(res["risk_per_share"], 0.52)
+
     def test_evaluate_flags_hard_disqualifies_red_flags_and_already_extended(self):
         or_levels = {
             "or_ready": True,
@@ -344,13 +374,22 @@ class TestPhase2QualificationAndCLI(unittest.TestCase):
         self.assertEqual(res_ext["status"], "FILTERED OUT")
         self.assertTrue(any("Already Extended" in r for r in res_ext["rejection_reasons"]))
 
-        # 8. Risk per share below $0.05 minimum
+        # 8. Risk per share below $0.05 minimum or below 2% structural stop floor
         tight_or = dict(or_levels, pullback_low=5.13, stop_loss=5.12, risk_per_share=0.04)
         res_tight_stop = scan_runners.evaluate_flags_and_levels(
             weekly_df, daily_df, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=tight_or
         )
         self.assertEqual(res_tight_stop["status"], "FILTERED OUT")
         self.assertTrue(any("0.05" in r for r in res_tight_stop["rejection_reasons"]))
+
+        micro_or = dict(
+            or_levels, hod_15m=7.20, pullback_low=7.15, entry_stop=7.21, entry_limit=7.21, stop_loss=7.14, risk_per_share=0.07
+        )
+        res_micro_stop = scan_runners.evaluate_flags_and_levels(
+            weekly_df, daily_df, intraday_5m_df, current_price=7.18, gap_pct=5.0, or_levels=micro_or
+        )
+        self.assertEqual(res_micro_stop["status"], "FILTERED OUT")
+        self.assertTrue(any("stop distance" in r.lower() for r in res_micro_stop["rejection_reasons"]))
 
         # 9. Zero Green Flags (short history, no SMA breakout, no support below, no open sky)
         no_gf_rows = []

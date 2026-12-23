@@ -129,15 +129,15 @@ class TestBacktestCore(unittest.TestCase):
         # 09:45 fills at 5.16, pushes to 5.35.
         # 09:46 pulls back red (close 5.22 < open 5.32), low 5.20 > stop 4.84.
         # 09:47 resumes above 5.35 (close 5.40) -> triggers BE move to 5.16 (active from 09:48).
-        # 09:48 prints higher pullback low 5.34 (open 5.40, close 5.36).
-        # 09:49 breaks to new HOD 5.70 (close 5.66) -> trails stop to 5.33 (5.34 - 0.01), active from 09:50.
+        # 09:50 5m candle prints higher pullback low 5.34 (open 5.40, close 5.36).
+        # 09:55 5m candle breaks to new HOD 5.70 (close 5.66) -> trails stop to 5.33 (5.34 - 0.01), active from 10:00.
         # 10:35 drops through 5.33 (after 10:30 stop trailing ended, DAY stop 5.33 still active!).
         bars_trail = _bars_df([
             ("2026-12-23 09:45:00", 5.12, 5.35, 5.10, 5.32, 20_000),
             ("2026-12-23 09:46:00", 5.32, 5.33, 5.20, 5.22, 10_000),
             ("2026-12-23 09:47:00", 5.23, 5.42, 5.22, 5.40, 15_000),
-            ("2026-12-23 09:48:00", 5.40, 5.41, 5.34, 5.36, 9_000),
-            ("2026-12-23 09:49:00", 5.37, 5.70, 5.36, 5.66, 25_000),
+            ("2026-12-23 09:50:00", 5.40, 5.41, 5.34, 5.36, 9_000),
+            ("2026-12-23 09:55:00", 5.37, 5.70, 5.36, 5.66, 25_000),
             ("2026-12-23 10:35:00", 5.60, 5.62, 5.30, 5.31, 12_000),
             ("2026-12-23 15:59:00", 5.31, 5.35, 5.25, 5.28, 8_000),
         ])
@@ -326,7 +326,13 @@ class TestBacktestOrchestrator(unittest.TestCase):
             ),
         )
 
-        def _make_1m_day(day_str: str, base_prev: float, fill_at_0945: bool = True, break_at_0947: bool = False):
+        def _make_1m_day(
+            day_str: str,
+            base_prev: float,
+            fill_at_0945: bool = True,
+            break_at_0947: bool = False,
+            vol_per_min: int = 3_000,
+        ):
             rows = []
             if break_at_0947:
                 # 09:30..09:44: flat (+1%, below +4% threshold), HOD=base_prev+0.12, PB low=base_prev+0.02
@@ -357,7 +363,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
                 hi = base_prev + 0.40 if m == 36 else base_prev + 0.38
                 lo = base_prev + 0.10 if m == 41 else base_prev + 0.17
                 cl = base_prev + 0.36 if m == 44 else base_prev + 0.25
-                rows.append((f"{day_str} 09:{m:02d}:00", base_prev + 0.23, hi, lo, cl, 3_000))
+                rows.append((f"{day_str} 09:{m:02d}:00", base_prev + 0.23, hi, lo, cl, vol_per_min))
             if fill_at_0945:
                 rows.append((f"{day_str} 09:45:00", base_prev + 0.35, base_prev + 0.60, base_prev + 0.33, base_prev + 0.58, 15_000))
                 rows.append((f"{day_str} 09:46:00", base_prev + 0.58, base_prev + 0.59, base_prev + 0.45, base_prev + 0.48, 10_000))
@@ -367,7 +373,11 @@ class TestBacktestOrchestrator(unittest.TestCase):
 
         # Prior 1m bars for 30x TOD RVOL
         hist_1m = _bars_df([("2026-12-21 09:35:00", 4.70, 4.75, 4.65, 4.72, 1_000)])
-        min_aaa = pd.concat([hist_1m, _make_1m_day("2026-12-22", 4.75, True), _make_1m_day("2026-12-23", 5.60, True)])
+        min_aaa = pd.concat([
+            hist_1m,
+            _make_1m_day("2026-12-22", 4.75, True, vol_per_min=3_000),
+            _make_1m_day("2026-12-23", 5.60, True, vol_per_min=9_000),
+        ])
         min_bbb = pd.concat([hist_1m, _make_1m_day("2026-12-22", 4.75, False, break_at_0947=True)])
 
         def _multi(pairs):
@@ -384,9 +394,22 @@ class TestBacktestOrchestrator(unittest.TestCase):
         trading_client.get_all_assets.return_value = [
             SimpleNamespace(symbol="AAA", exchange="NASDAQ", tradable=True, status="active", asset_class="us_equity"),
             SimpleNamespace(symbol="BBB", exchange="NYSE", tradable=True, status="active", asset_class="us_equity"),
+            SimpleNamespace(symbol="FLAT", exchange="NYSE", tradable=True, status="active", asset_class="us_equity"),
         ]
+        full_d_flat = pd.concat([
+            d_aaa,
+            pd.DataFrame(
+                [(4.75, 4.80, 4.70, 4.76, 50_000), (4.76, 4.81, 4.71, 4.77, 50_000)],
+                columns=["open", "high", "low", "close", "volume"],
+                index=pd.DatetimeIndex(
+                    [pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ), pd.Timestamp("2026-12-23 00:00:00", tz=ET_TZ)],
+                    name="timestamp",
+                ),
+            ),
+        ])
 
         data_client = MagicMock()
+        weekly_requested_syms = []
 
         def _get_bars(req):
             syms = list(req.symbol_or_symbols)
@@ -394,9 +417,10 @@ class TestBacktestOrchestrator(unittest.TestCase):
             if tf.unit == TimeFrameUnit.Day:
                 if syms == ["SPY"]:
                     return SimpleNamespace(df=_multi([("SPY", spy_d)]))
-                mapping = {"AAA": full_d_aaa, "BBB": full_d_bbb}
+                mapping = {"AAA": full_d_aaa, "BBB": full_d_bbb, "FLAT": full_d_flat}
                 return SimpleNamespace(df=_multi([(s, mapping[s]) for s in syms if s in mapping]))
             if tf.unit == TimeFrameUnit.Week:
+                weekly_requested_syms.extend(syms)
                 mapping = {"AAA": w_aaa, "BBB": w_bbb}
                 return SimpleNamespace(df=_multi([(s, mapping[s]) for s in syms if s in mapping]))
             if tf.unit == TimeFrameUnit.Minute:
@@ -449,6 +473,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
             conn.close()
             self.assertGreater(run_cnt, 0)
             self.assertEqual(trade_cnt, 2)
+            self.assertEqual(set(weekly_requested_syms), {"AAA", "BBB"})
 
             # Now test max_open_positions=2 on day1:
             # Slot 1 enters AAA at 09:45 (~$5.16 -> 625 sh = $3,225 notional) and BBB is entered at 09:47

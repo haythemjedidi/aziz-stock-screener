@@ -761,23 +761,15 @@ def run_backtest(
     weekly_start = datetime.combine(start_date - timedelta(days=735), time(0, 0), tzinfo=ET_TZ)
 
     daily_raw = fetch_bars_batched(data_client, symbols, TimeFrame.Day, daily_start, daily_end, feed)
-    weekly_raw = fetch_bars_batched(data_client, symbols, TimeFrame.Week, weekly_start, daily_end, feed)
-
     daily_by_sym = _group_bars_by_symbol(daily_raw, symbols)
-    weekly_by_sym = _group_bars_by_symbol(weekly_raw, symbols)
 
-    # Cache fetched 1m bars per symbol to avoid redundant downloads across consecutive days
-    cached_1m_by_sym: dict[str, pd.DataFrame] = {}
-    cached_1m_ranges: dict[str, tuple[datetime, datetime]] = {}
+    day_shortlists: dict[date, list[str]] = {}
+    day_prev_close_maps: dict[date, dict[str, float]] = {}
+    all_shortlisted_set: set[str] = set()
 
-    equity = float(starting_equity)
-    trades: list[dict] = []
-
-    for day_idx, trade_date in enumerate(trading_days, start=1):
-        sim_equity = equity if compound else float(starting_equity)
+    for trade_date in trading_days:
         prev_close_map: dict[str, float] = {}
         shortlist_syms: list[str] = []
-
         for sym in symbols:
             sym_daily = daily_by_sym.get(sym, pd.DataFrame())
             if sym_daily.empty:
@@ -796,6 +788,30 @@ def run_backtest(
                 today_daily = sym_daily[sym_daily.index.date == trade_date]
                 if not today_daily.empty and daily_superset_filter(today_daily.iloc[0], prev_close):
                     shortlist_syms.append(sym)
+
+        day_shortlists[trade_date] = shortlist_syms
+        day_prev_close_maps[trade_date] = prev_close_map
+        all_shortlisted_set.update(shortlist_syms)
+
+    all_shortlisted_syms = sorted(all_shortlisted_set)
+    weekly_raw = (
+        fetch_bars_batched(data_client, all_shortlisted_syms, TimeFrame.Week, weekly_start, daily_end, feed)
+        if all_shortlisted_syms
+        else pd.DataFrame()
+    )
+    weekly_by_sym = _group_bars_by_symbol(weekly_raw, all_shortlisted_syms)
+
+    # Cache fetched 1m bars per symbol to avoid redundant downloads across consecutive days
+    cached_1m_by_sym: dict[str, pd.DataFrame] = {}
+    cached_1m_ranges: dict[str, tuple[datetime, datetime]] = {}
+
+    equity = float(starting_equity)
+    trades: list[dict] = []
+
+    for day_idx, trade_date in enumerate(trading_days, start=1):
+        sim_equity = equity if compound else float(starting_equity)
+        prev_close_map = day_prev_close_maps.get(trade_date, {})
+        shortlist_syms = day_shortlists.get(trade_date, [])
 
         if not shortlist_syms:
             logger.info("[%d/%d] %s | 0 candidate(s) after daily filter", day_idx, len(trading_days), trade_date.isoformat())

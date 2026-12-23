@@ -281,7 +281,8 @@ class TestEvaluateStopAction(unittest.TestCase):
             "be_moved": True,
             "highest_hod": 5.40,
         }
-        bars = _make_bars(
+        # Same 5-minute bucket (09:50..09:52): 1m wick must NOT trigger premature 5m HOD trailing
+        bars_same_5m = _make_bars(
             "DGLY",
             [
                 ("2026-12-23 09:50:00", 5.30, 5.40, 5.28, 5.39),
@@ -289,9 +290,28 @@ class TestEvaluateStopAction(unittest.TestCase):
                 ("2026-12-23 09:52:00", 5.37, 5.65, 5.37, 5.62),
             ],
         )
+        res_1m_ignored = manage_position.evaluate_stop_action(
+            trade=trade,
+            bars_1m=bars_same_5m,
+            current_price=5.62,
+            next_resistance=6.20,
+        )
+        self.assertEqual(res_1m_ignored["action"], "none")
+        self.assertIsNone(res_1m_ignored["new_stop"])
+        self.assertEqual(res_1m_ignored["new_highest_hod"], 5.65)
+
+        # Distinct 5-minute candles (09:50 push, 09:55 5m pullback to 5.36, 10:00 5m breakout to 5.65)
+        bars_5m = _make_bars(
+            "DGLY",
+            [
+                ("2026-12-23 09:50:00", 5.30, 5.40, 5.28, 5.39),
+                ("2026-12-23 09:55:00", 5.39, 5.39, 5.36, 5.37),
+                ("2026-12-23 10:00:00", 5.37, 5.65, 5.37, 5.62),
+            ],
+        )
         result = manage_position.evaluate_stop_action(
             trade=trade,
-            bars_1m=bars,
+            bars_1m=bars_5m,
             current_price=5.62,
             next_resistance=6.20,
         )
@@ -304,7 +324,7 @@ class TestEvaluateStopAction(unittest.TestCase):
         higher_stop_trade = dict(trade, current_stop=5.40)
         res_no_lower = manage_position.evaluate_stop_action(
             trade=higher_stop_trade,
-            bars_1m=bars,
+            bars_1m=bars_5m,
             current_price=5.62,
             next_resistance=6.20,
         )
