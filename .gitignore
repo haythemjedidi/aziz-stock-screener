@@ -5,10 +5,12 @@ graphify-out/
 .superpowers/
 .worktrees/
 n8n/logs/
+n8n-1-hour-trade/logs/
 
 # Environment files
 .env
 n8n/.env
+n8n-1-hour-trade/.env
 
 # Python
 __pycache__/

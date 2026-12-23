@@ -1,0 +1,78 @@
+services:
+  n8n:
+    build:
+      context: .
+      dockerfile: n8n.Dockerfile
+    container_name: one-hour-n8n
+    restart: unless-stopped
+    ports:
+      - "5679:5678"
+    environment:
+      - GENERIC_TIMEZONE=America/New_York
+      - TZ=America/New_York
+      - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - NODES_EXCLUDE=[]
+      - ALPACA_API_KEY=${ALPACA_API_KEY:-}
+      - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_CREDENTIAL_ID=${TELEGRAM_CREDENTIAL_ID:-}
+      - LOG_DB_PATH=/workspace/logs/one_hour_logs.db
+      - ONE_HOUR_DB_PATH=/workspace/logs/one_hour_logs.db
+      - N8N_SECURE_COOKIE=false
+    volumes:
+      - one_hour_n8n_data:/home/node/.n8n
+      - ${SCREENER_PATH:-..}:/workspace/aziz-stock-screener
+      - ./logs:/workspace/logs:rw
+    depends_on:
+      - searxng
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:5678"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+  one-hour-ui:
+    image: python:3.12-alpine
+    container_name: one-hour-trade-ui
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "5681:5681"
+    environment:
+      - TZ=America/New_York
+      - LOG_DB_PATH=/workspace/logs/one_hour_logs.db
+      - PORT=5681
+    volumes:
+      - ./ui:/app:ro
+      - ./logs:/workspace/logs:rw
+    command: ["python3", "/app/server.py"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5681/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  searxng:
+    build:
+      context: ./searxng
+      dockerfile: Dockerfile
+    container_name: one-hour-searxng
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      - SEARXNG_BASE_URL=http://localhost:8081/
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 40s
+
+volumes:
+  one_hour_n8n_data:
