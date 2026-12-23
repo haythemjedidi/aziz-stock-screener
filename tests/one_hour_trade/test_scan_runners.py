@@ -745,6 +745,51 @@ class TestPhase2QualificationAndCLI(unittest.TestCase):
         self.assertEqual(res["status"], "FILTERED OUT")
         self.assertTrue(any("selloff" in rf.lower() for rf in res["red_flags"]))
 
+    def test_scan_market_skips_5m_intraday_fetch_before_0930(self):
+        now_et = datetime(2026, 12, 23, 9, 0, 0, tzinfo=ET_TZ)
+        trading_client = MagicMock()
+        snapshots = {
+            "DGLY": SimpleNamespace(
+                latest_trade=SimpleNamespace(price=5.00),
+                previous_daily_bar=SimpleNamespace(close=4.50),
+                daily_bar=SimpleNamespace(volume=40_000, open=4.95, timestamp=now_et),
+                minute_bar=None,
+            )
+        }
+        aaa_w, aaa_d, _ = _clean_breakout_dfs(resistance_high=7.00)
+        weekly_multi = aaa_w.copy()
+        weekly_multi.index = pd.MultiIndex.from_product([["DGLY"], weekly_multi.index], names=["symbol", "timestamp"])
+        daily_multi = aaa_d.copy()
+        daily_multi.index = pd.MultiIndex.from_product([["DGLY"], daily_multi.index], names=["symbol", "timestamp"])
+
+        data_client = MagicMock()
+        data_client.get_stock_snapshot.return_value = snapshots
+        requested_timeframes = []
+
+        def _get_bars(req):
+            requested_timeframes.append(req.timeframe)
+            tf = req.timeframe
+            if tf.amount == 1 and tf.unit == scan_runners.TimeFrameUnit.Minute:
+                return SimpleNamespace(df=pd.DataFrame())
+            if tf.unit == scan_runners.TimeFrameUnit.Week:
+                return SimpleNamespace(df=weekly_multi)
+            if tf.unit == scan_runners.TimeFrameUnit.Day:
+                return SimpleNamespace(df=daily_multi)
+            raise AssertionError(f"Unexpected 5m request before 09:30 ET: {tf}")
+
+        data_client.get_stock_bars.side_effect = _get_bars
+
+        df = scan_runners.scan_market(
+            trading_client,
+            data_client,
+            equity=50_000.0,
+            buying_power=50_000.0,
+            custom_symbols=["DGLY"],
+            now_et=now_et,
+        )
+        self.assertEqual(df["Ticker"].tolist(), ["DGLY"])
+        self.assertFalse(any(tf.amount == 5 and tf.unit == scan_runners.TimeFrameUnit.Minute for tf in requested_timeframes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -102,7 +102,6 @@ def get_effective_buying_power(acct, asset, is_long: bool = True) -> float:
     marginable = getattr(asset, "marginable", None)
     req_field = "margin_requirement_long" if is_long else "margin_requirement_short"
     side_req = _parse_optional_float(getattr(asset, req_field, None))
-    maint_req = _parse_optional_float(getattr(asset, "maintenance_margin_requirement", None))
 
     if marginable is False:
         return max(0.0, min(raw_bp, base_1x))
@@ -111,8 +110,10 @@ def get_effective_buying_power(acct, asset, is_long: bool = True) -> float:
             return max(0.0, min(raw_bp, base_1x))
         if side_req > 25.0:
             return max(0.0, min(raw_bp, base_1x * (100.0 / side_req)))
-    elif maint_req is not None and maint_req >= 100.0:
-        return max(0.0, min(raw_bp, base_1x))
+    elif side_req is None:
+        maint_req = _parse_optional_float(getattr(asset, "maintenance_margin_requirement", None))
+        if maint_req is not None and maint_req >= 100.0:
+            return max(0.0, min(raw_bp, base_1x))
 
     return max(0.0, raw_bp)
 

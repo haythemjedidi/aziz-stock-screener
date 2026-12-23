@@ -810,16 +810,19 @@ def scan_market(
         ),
         "daily",
     )
-    intraday_5m_bars = _fetch_bars_safe(
-        data_client,
-        StockBarsRequest(
-            symbol_or_symbols=short_syms,
-            timeframe=TimeFrame(5, TimeFrameUnit.Minute),
-            start=today_open_et,
-            feed=feed,
-        ),
-        "5m intraday",
-    )
+    if ref_et >= today_open_et:
+        intraday_5m_bars = _fetch_bars_safe(
+            data_client,
+            StockBarsRequest(
+                symbol_or_symbols=short_syms,
+                timeframe=TimeFrame(5, TimeFrameUnit.Minute),
+                start=today_open_et,
+                feed=feed,
+            ),
+            "5m intraday",
+        )
+    else:
+        intraday_5m_bars = pd.DataFrame()
 
     max_dollar_risk = float(equity) * (validated_risk_pct / 100.0)
     rows: list[dict] = []

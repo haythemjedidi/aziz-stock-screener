@@ -233,6 +233,24 @@ class TestPlaceOtoOrder(unittest.TestCase):
         bp_missing_asset = place_oto.get_effective_buying_power(_acct(), None, is_long=True)
         self.assertEqual(bp_missing_asset, 50_000.0)
 
+    def test_get_effective_buying_power_avoids_deprecated_maint_req_when_side_req_present(self):
+        class _StrictAsset:
+            marginable = True
+            margin_requirement_long = "25.0"
+            margin_requirement_short = "30.0"
+
+            @property
+            def maintenance_margin_requirement(self):
+                raise AssertionError("Should not access deprecated maintenance_margin_requirement when side_req exists")
+
+        bp = place_oto.get_effective_buying_power(_acct(), _StrictAsset(), is_long=True)
+        self.assertEqual(bp, 200_000.0)
+
+        bp_fallback = place_oto.get_effective_buying_power(
+            _acct(), _asset(marginable=True, margin_requirement_long=None, maintenance_margin_requirement=100.0), is_long=True
+        )
+        self.assertEqual(bp_fallback, 50_000.0)
+
     def test_limit_offset_accounts_for_worst_case_risk_and_rr(self):
         # hod_15m=5.15 -> entry_stop=5.16; limit_offset=0.05 -> entry_limit=5.21; stop_loss=4.89
         # risk_per_share = 5.21 - 4.89 = 0.32; max_dollar_risk=1000 -> floor(1000 / 0.32) = 3125
