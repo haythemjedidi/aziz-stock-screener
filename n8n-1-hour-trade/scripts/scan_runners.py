@@ -578,7 +578,7 @@ def evaluate_flags_and_levels(
         recent = daily.iloc[-ABRUPT_SELLOFF_LOOKBACK:]
         highs = recent["high"].astype(float).tolist()
         lows = recent["low"].astype(float).tolist()
-        running_peak = highs[0]
+        running_peak = 0.0
         max_drop_pct = 0.0
         for h_val, l_val in zip(highs, lows):
             if math.isfinite(h_val) and h_val > running_peak:
@@ -823,11 +823,12 @@ def scan_market(
 
     max_dollar_risk = float(equity) * (validated_risk_pct / 100.0)
     rows: list[dict] = []
+    week_start = today_date - timedelta(days=today_date.weekday())
     for cand in shortlisted:
         sym = cand["symbol"]
         sym_weekly = _to_et_bars(_extract_symbol_df(weekly_bars, sym))
         if not sym_weekly.empty:
-            sym_weekly = sym_weekly[sym_weekly.index.date < today_date]
+            sym_weekly = sym_weekly[sym_weekly.index.date < week_start]
 
         sym_daily = _to_et_bars(_extract_symbol_df(daily_bars, sym))
         if not sym_daily.empty:

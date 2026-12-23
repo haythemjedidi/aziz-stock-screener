@@ -64,7 +64,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $('Parse Pre-ORB Preview').item.json.previewSummary }}",
+        "text": "={{ String($('Parse Pre-ORB Preview').item.json.previewSummary || '').slice(0, 4000) }}",
         "additionalFields": {}
       },
       "id": "10000001-0000-4000-8000-000000000005",
@@ -359,7 +359,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $('Parse AI Selection').item.json.telegramMessage + '\\n\\n' + (($('Place Stop-Limit OTO Order').item.json.stdout || '').trim() || ('Order skipped/error: ' + (($('Place Stop-Limit OTO Order').item.json.stderr || '').trim() || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || 'Unknown error'))) }}",
+        "text": "={{ String($('Parse AI Selection').item.json.telegramMessage + '\\n\\n' + (($('Place Stop-Limit OTO Order').item.json.stdout || '').trim() || ('Order skipped/error: ' + (($('Place Stop-Limit OTO Order').item.json.stderr || '').trim() || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || 'Unknown error')))).slice(0, 4000) }}",
         "additionalFields": {}
       },
       "id": "10000001-0000-4000-8000-000000000020",
@@ -396,7 +396,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $('Parse AI Selection').item.json.telegramMessage }}",
+        "text": "={{ String($('Parse AI Selection').item.json.telegramMessage || '').slice(0, 4000) }}",
         "additionalFields": {}
       },
       "id": "10000001-0000-4000-8000-000000000022",
@@ -433,7 +433,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $('Parse Runner Candidates').item.json.deterministicSummary }}",
+        "text": "={{ String($('Parse Runner Candidates').item.json.deterministicSummary || '').slice(0, 4000) }}",
         "additionalFields": {}
       },
       "id": "10000001-0000-4000-8000-000000000024",
@@ -553,7 +553,7 @@
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
-        "text": "={{ $('Parse Management Actions').item.json.telegramMessage }}",
+        "text": "={{ String($('Parse Management Actions').item.json.telegramMessage || '').slice(0, 4000) }}",
         "additionalFields": {}
       },
       "id": "10000001-0000-4000-8000-000000000030",

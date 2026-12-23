@@ -639,3 +639,93 @@ console.log(JSON.stringify(dryRunPayload));
         # Only verify this test file itself has no literal emojis outside regex escapes
         self.assertIsNone(EMOJI_RE.search(test_content))
         self.assertEqual(offenders, [], f"Emoji codepoints found: {offenders}")
+
+    def test_telegram_messages_truncated_and_all_expressions_parse(self):
+        node_bin = "/usr/local/bin/node" if os.path.exists("/usr/local/bin/node") else shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+
+        with WORKFLOW_PATH.open("r", encoding="utf-8") as fh:
+            wf = json.load(fh)
+
+        expected_tg_names = {
+            "Send Pre-ORB Preview (Telegram)",
+            "Send Entry & OTO Summary (Telegram)",
+            "Send AI Discarded Alert (Telegram)",
+            "Send No Qualified Setups (Telegram)",
+            "Send Stop Update (Telegram)",
+        }
+        tg_nodes = {n["name"]: n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.telegram"}
+        self.assertEqual(set(tg_nodes.keys()), expected_tg_names)
+
+        tg_exprs = {}
+        for name, node in tg_nodes.items():
+            text_val = node["parameters"]["text"]
+            self.assertTrue(text_val.startswith("={{"), f"{name} text must start with ={{")
+            self.assertTrue(text_val.endswith("}}"), f"{name} text must end with }}")
+            self.assertIn(".slice(0, 4000)", text_val, f"{name} text must slice to <= 4000 chars")
+            tg_exprs[name] = text_val[3:-2].strip()
+
+        all_exprs = []
+
+        def collect_exprs(obj, path):
+            if isinstance(obj, str) and obj.startswith("="):
+                for m in re.finditer(r"\{\{([\s\S]*?)\}\}", obj):
+                    all_exprs.append({"path": path, "expr": m.group(1).strip()})
+            elif isinstance(obj, dict):
+                for k, v in obj.items():
+                    collect_exprs(v, f"{path}.{k}")
+            elif isinstance(obj, list):
+                for i, v in enumerate(obj):
+                    collect_exprs(v, f"{path}[{i}]")
+
+        for node in wf["nodes"]:
+            collect_exprs(node.get("parameters", {}), node["name"])
+        self.assertGreaterEqual(len(all_exprs), 23)
+
+        driver = """
+const assert = require('assert');
+const { tgExprs, allExprs } = JSON.parse(process.argv[1]);
+
+// 1. Every {{ ... }} expression across all workflow nodes compiles as valid JS
+for (const item of allExprs) {
+  try {
+    new Function('$input', '$', '$json', '$env', '$execution', `return (${item.expr});`);
+  } catch (err) {
+    throw new Error(`Invalid JS expression at ${item.path}: ${err.message}`);
+  }
+}
+
+// 2. Oversized (>5000-char) payloads evaluate to <= 4000 chars on all 5 Telegram nodes
+const big = 'X'.repeat(5500);
+const nodeData = {
+  'Parse Pre-ORB Preview': { previewSummary: big },
+  'Parse AI Selection': { telegramMessage: big },
+  'Place Stop-Limit OTO Order': { stdout: 'Y'.repeat(5500), stderr: '' },
+  'Parse Runner Candidates': { deterministicSummary: big },
+  'Parse Management Actions': { telegramMessage: big },
+};
+const mockDollar = (name) => ({ item: { json: nodeData[name] || {} } });
+
+for (const [name, expr] of Object.entries(tgExprs)) {
+  const fn = new Function('$', `return (${expr});`);
+  const result = fn(mockDollar);
+  assert.strictEqual(typeof result, 'string', `${name} must return a string`);
+  assert.strictEqual(result.length, 4000, `${name} must truncate >5000-char payload to 4000 chars`);
+}
+
+// 3. Null/empty fields do not throw
+const emptyDollar = () => ({ item: { json: {} } });
+for (const [name, expr] of Object.entries(tgExprs)) {
+  const fn = new Function('$', `return (${expr});`);
+  const result = fn(emptyDollar);
+  assert.strictEqual(typeof result, 'string', `${name} must return a string on empty input`);
+  assert.ok(result.length <= 4000, `${name} exceeded 4000 chars on empty input`);
+}
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", driver, json.dumps({"tgExprs": tg_exprs, "allExprs": all_exprs})],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)

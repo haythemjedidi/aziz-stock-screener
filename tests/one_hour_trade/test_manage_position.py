@@ -6,7 +6,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from alpaca.data.enums import DataFeed
 from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
-from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest
+from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _MANAGE_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "manage_position.py")
@@ -577,6 +577,135 @@ class TestRunManagementCycle(unittest.TestCase):
             ).fetchone()
             conn.close()
             self.assertEqual(row, ("CLOSED", "exit_resistance"))
+
+    def test_resistance_exit_restores_stop_and_logs_error_when_market_sell_fails(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Case 1: market sell raises, stop restoration succeeds
+            db_path = os.path.join(tmpdir, "one_hour_logs_restore.db")
+            _seed_trade(
+                db_path,
+                symbol="DGLY",
+                entry_price=5.16,
+                initial_stop=4.89,
+                current_stop=5.35,
+                be_moved=1,
+                highest_hod=5.65,
+                next_resistance=6.00,
+            )
+            child_stop = _order(
+                order_id="stop-1",
+                symbol="DGLY",
+                side=OrderSide.SELL,
+                order_type=OrderType.STOP,
+                status=OrderStatus.NEW,
+                stop_price=5.35,
+                qty="100",
+            )
+            filled_parent = _order(
+                order_id="entry-1",
+                symbol="DGLY",
+                side=OrderSide.BUY,
+                order_type=OrderType.STOP_LIMIT,
+                status=OrderStatus.FILLED,
+                client_order_id="1hr_DGLY_20261223_094500",
+                filled_qty="100",
+                filled_avg_price="5.16",
+                filled_at=datetime(2026, 12, 23, 9, 46, tzinfo=_ET),
+                legs=[child_stop],
+            )
+            trading_client = MagicMock()
+            trading_client.get_all_positions.return_value = [
+                _position("DGLY", qty="100", avg_entry_price="5.16", current_price="5.98")
+            ]
+            trading_client.get_orders.return_value = [filled_parent]
+            trading_client.submit_order.side_effect = [
+                RuntimeError("market order rejected"),
+                SimpleNamespace(id="stop-restored-1"),
+            ]
+            data_client = MagicMock()
+            data_client.get_stock_bars.return_value = _bar_set(
+                _make_bars("DGLY", [("2026-12-23 09:56:00", 5.85, 5.98, 5.84, 5.98)])
+            )
+
+            stderr_buf = io.StringIO()
+            with redirect_stderr(stderr_buf):
+                res = manage_position.run_management_cycle(
+                    trading_client=trading_client,
+                    data_client=data_client,
+                    db_path=db_path,
+                    now_et=datetime(2026, 12, 23, 9, 57, tzinfo=_ET),
+                    feed=DataFeed.IEX,
+                    resistance_action="exit",
+                    execute=True,
+                )
+
+            trading_client.cancel_order_by_id.assert_called_once_with("stop-1")
+            self.assertEqual(trading_client.submit_order.call_count, 2)
+            restore_req = trading_client.submit_order.call_args_list[1].kwargs["order_data"]
+            self.assertIsInstance(restore_req, StopOrderRequest)
+            self.assertEqual(restore_req.symbol, "DGLY")
+            self.assertEqual(restore_req.qty, 100)
+            self.assertEqual(restore_req.side, OrderSide.SELL)
+            self.assertEqual(restore_req.stop_price, 5.35)
+            self.assertEqual(restore_req.time_in_force, TimeInForce.DAY)
+            self.assertIn("UNPROTECTED POSITION", stderr_buf.getvalue())
+            self.assertEqual(res["actions"], [])
+            self.assertEqual(len(res["errors"]), 1)
+            self.assertEqual(res["errors"][0]["order_id"], "stop-restored-1")
+            self.assertIn("market order rejected", res["errors"][0]["error"])
+
+            conn = sqlite3.connect(db_path)
+            row = conn.execute(
+                "SELECT stop_order_id, state, last_action FROM trades WHERE symbol = 'DGLY'"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row, ("stop-restored-1", "OPEN", "exit_resistance_failed_stop_restored"))
+
+            # Case 2: market sell raises AND stop restoration also raises
+            db_path_2 = os.path.join(tmpdir, "one_hour_logs_unprotected.db")
+            _seed_trade(
+                db_path_2,
+                symbol="DGLY",
+                entry_price=5.16,
+                initial_stop=4.89,
+                current_stop=5.35,
+                be_moved=1,
+                highest_hod=5.65,
+                next_resistance=6.00,
+            )
+            trading_client_2 = MagicMock()
+            trading_client_2.get_all_positions.return_value = [
+                _position("DGLY", qty="100", avg_entry_price="5.16", current_price="5.98")
+            ]
+            trading_client_2.get_orders.return_value = [filled_parent]
+            trading_client_2.submit_order.side_effect = [
+                RuntimeError("market order rejected"),
+                RuntimeError("stop restore rejected"),
+            ]
+
+            stderr_buf_2 = io.StringIO()
+            with redirect_stderr(stderr_buf_2):
+                res_2 = manage_position.run_management_cycle(
+                    trading_client=trading_client_2,
+                    data_client=data_client,
+                    db_path=db_path_2,
+                    now_et=datetime(2026, 12, 23, 9, 57, tzinfo=_ET),
+                    feed=DataFeed.IEX,
+                    resistance_action="exit",
+                    execute=True,
+                )
+
+            self.assertIn("UNPROTECTED POSITION", stderr_buf_2.getvalue())
+            self.assertEqual(res_2["actions"], [])
+            self.assertEqual(len(res_2["errors"]), 1)
+            self.assertIn("stop restore rejected", res_2["errors"][0]["error"])
+
+            conn = sqlite3.connect(db_path_2)
+            row_2 = conn.execute(
+                "SELECT stop_order_id, state, last_action FROM trades WHERE symbol = 'DGLY'"
+            ).fetchone()
+            conn.close()
+            self.assertEqual(row_2, (None, "UNPROTECTED", "exit_resistance_failed_unprotected"))
 
     def test_leaves_day_stop_open_after_1030_and_ignores_non_1hr_positions(self):
         with tempfile.TemporaryDirectory() as tmpdir:

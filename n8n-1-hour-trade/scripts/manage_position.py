@@ -26,7 +26,12 @@ from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
-from alpaca.trading.requests import GetOrdersRequest, MarketOrderRequest, ReplaceOrderRequest
+from alpaca.trading.requests import (
+    GetOrdersRequest,
+    MarketOrderRequest,
+    ReplaceOrderRequest,
+    StopOrderRequest,
+)
 
 CLIENT_ORDER_PREFIX = "1hr_"
 DEFAULT_DB_PATH = "/workspace/logs/one_hour_logs.db"
@@ -690,7 +695,60 @@ def run_management_cycle(
                             side=OrderSide.SELL,
                             time_in_force=TimeInForce.DAY,
                         )
-                        submitted = trading_client.submit_order(order_data=mkt_req)
+                        try:
+                            submitted = trading_client.submit_order(order_data=mkt_req)
+                        except Exception as submit_exc:
+                            restored_stop_id = None
+                            restore_error = None
+                            try:
+                                restore_req = StopOrderRequest(
+                                    symbol=sym,
+                                    qty=qty,
+                                    side=OrderSide.SELL,
+                                    stop_price=round(current_stop, 2),
+                                    time_in_force=TimeInForce.DAY,
+                                )
+                                restored = trading_client.submit_order(order_data=restore_req)
+                                restored_stop_id = str(getattr(restored, "id", "") or "")
+                            except Exception as r_exc:
+                                restore_error = str(r_exc)
+
+                            if restored_stop_id:
+                                msg = (
+                                    f"UNPROTECTED POSITION ALERT (recovered): {sym} market exit failed "
+                                    f"({submit_exc}) after canceling stop {stop_order_id}; "
+                                    f"restored stop {restored_stop_id} at {round(current_stop, 2)}."
+                                )
+                                print(msg, file=sys.stderr)
+                                base_fields["stop_order_id"] = restored_stop_id
+                                base_fields["state"] = "OPEN"
+                                base_fields["last_action"] = "exit_resistance_failed_stop_restored"
+                            else:
+                                msg = (
+                                    f"UNPROTECTED POSITION: {sym} market exit failed ({submit_exc}) "
+                                    f"after canceling stop {stop_order_id}; "
+                                    f"stop restoration also failed ({restore_error or 'empty order id'})."
+                                )
+                                print(msg, file=sys.stderr)
+                                base_fields["stop_order_id"] = None
+                                base_fields["state"] = "UNPROTECTED"
+                                base_fields["last_action"] = "exit_resistance_failed_unprotected"
+
+                            _upsert_trade_row(
+                                conn,
+                                db_row["id"] if db_row else None,
+                                base_fields,
+                                now_iso,
+                            )
+                            errors.append(
+                                {
+                                    "symbol": sym,
+                                    "order_id": restored_stop_id or stop_order_id,
+                                    "error": msg,
+                                }
+                            )
+                            continue
+
                         exit_order_id = str(getattr(submitted, "id", "") or "")
                         base_fields["state"] = "CLOSED"
                         base_fields["last_action"] = action_name

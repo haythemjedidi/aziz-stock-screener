@@ -648,6 +648,103 @@ class TestPhase2QualificationAndCLI(unittest.TestCase):
         self.assertEqual(df.loc[0, "Scan Match"], "MANUAL")
         self.assertEqual(df.loc[0, "Status"], "FILTERED OUT")
 
+    def test_scan_market_excludes_in_progress_weekly_bar_midweek(self):
+        # Wednesday 2026-12-23: Monday 2026-12-21 weekly bar is still in progress
+        now_et = datetime(2026, 12, 23, 9, 46, tzinfo=ET_TZ)
+        trading_client = MagicMock()
+        trading_client.get_all_assets.return_value = [
+            SimpleNamespace(symbol="AAA", exchange="NASDAQ", tradable=True, status="active", asset_class="us_equity")
+        ]
+        snapshots = {
+            "AAA": SimpleNamespace(
+                latest_trade=SimpleNamespace(price=5.08),
+                previous_daily_bar=SimpleNamespace(close=4.75),
+                daily_bar=SimpleNamespace(volume=35_000, open=4.99, timestamp=now_et),
+                minute_bar=None,
+            )
+        }
+
+        def _multi_df(sym: str, sdf: pd.DataFrame) -> pd.DataFrame:
+            tmp = sdf.copy()
+            tmp.index = pd.MultiIndex.from_product([[sym], tmp.index], names=["symbol", "timestamp"])
+            return tmp
+
+        min_rows = []
+        for day in ("2026-12-18", "2026-12-21", "2026-12-22"):
+            min_rows.append((pd.Timestamp(f"{day} 09:35:00", tz=ET_TZ), 4.80, 4.85, 4.75, 4.80, 1_000))
+        for minute in range(30, 46):
+            ts = pd.Timestamp(f"2026-12-23 09:{minute:02d}:00", tz=ET_TZ)
+            high = 5.15 if minute == 36 else 5.05
+            low = 4.85 if minute == 41 else 4.92
+            min_rows.append((ts, 4.98, high, low, 5.00, 2_000))
+        minute_multi = _multi_df(
+            "AAA",
+            pd.DataFrame(
+                [(o, h, l, c, v) for _, o, h, l, c, v in min_rows],
+                columns=["open", "high", "low", "close", "volume"],
+                index=pd.DatetimeIndex([ts for ts, *_ in min_rows], name="timestamp"),
+            ),
+        )
+
+        # Prior completed weekly/daily highs are all <= 5.05 (open sky above entry_stop=5.16).
+        aaa_w, aaa_d, aaa_5m = _clean_breakout_dfs(resistance_high=5.00)
+        # In-progress weekly bar timestamped Monday 2026-12-21 carries today's live spike high=99.00.
+        in_progress_week_bar = pd.DataFrame(
+            [(5.00, 99.00, 4.90, 5.08, 1_000_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-21 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        weekly_multi = _multi_df("AAA", pd.concat([aaa_w, in_progress_week_bar]))
+        daily_multi = _multi_df("AAA", aaa_d)
+        intraday_5m_multi = _multi_df("AAA", aaa_5m)
+
+        data_client = MagicMock()
+        data_client.get_stock_snapshot.return_value = snapshots
+
+        def _get_bars(req):
+            tf = req.timeframe
+            if tf.amount == 1 and tf.unit == scan_runners.TimeFrameUnit.Minute:
+                return SimpleNamespace(df=minute_multi)
+            if tf.amount == 5 and tf.unit == scan_runners.TimeFrameUnit.Minute:
+                return SimpleNamespace(df=intraday_5m_multi)
+            if tf.unit == scan_runners.TimeFrameUnit.Week:
+                return SimpleNamespace(df=weekly_multi)
+            if tf.unit == scan_runners.TimeFrameUnit.Day:
+                return SimpleNamespace(df=daily_multi)
+            raise AssertionError(f"Unexpected timeframe: {tf}")
+
+        data_client.get_stock_bars.side_effect = _get_bars
+
+        df = scan_runners.scan_market(
+            trading_client, data_client, equity=50_000.0, buying_power=50_000.0, risk_pct=2.0, now_et=now_et
+        )
+        self.assertEqual(df["Ticker"].tolist(), ["AAA"])
+        self.assertTrue(pd.isna(df.loc[0, "Next Resistance"]))
+        self.assertEqual(df.loc[0, "R:R"], 99.0)
+        self.assertIn("New long-term high", df.loc[0, "Green Flags"])
+
+    def test_abrupt_selloff_detects_drop_after_leading_nan_high(self):
+        or_levels = {
+            "or_ready": True,
+            "hod_15m": 5.15,
+            "pullback_low": 4.85,
+            "entry_stop": 5.16,
+            "entry_limit": 5.16,
+            "stop_loss": 4.84,
+            "risk_per_share": 0.32,
+        }
+        weekly_df, daily_df, intraday_5m_df = _clean_breakout_dfs(resistance_high=6.50)
+        daily_df = daily_df.copy()
+        daily_df.iloc[-scan_runners.ABRUPT_SELLOFF_LOOKBACK, daily_df.columns.get_loc("high")] = float("nan")
+        daily_df.iloc[50, daily_df.columns.get_loc("high")] = 7.50
+        daily_df.iloc[55, daily_df.columns.get_loc("low")] = 4.80
+
+        res = scan_runners.evaluate_flags_and_levels(
+            weekly_df, daily_df, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=or_levels
+        )
+        self.assertEqual(res["status"], "FILTERED OUT")
+        self.assertTrue(any("selloff" in rf.lower() for rf in res["red_flags"]))
+
 
 if __name__ == "__main__":
     unittest.main()
