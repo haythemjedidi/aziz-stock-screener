@@ -1,11 +1,20 @@
+import csv
 import importlib.util
+import io
+import json
 import os
+import sqlite3
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, time, timedelta
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
+from alpaca.data.timeframe import TimeFrameUnit
 
 ET_TZ = ZoneInfo("America/New_York")
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -245,6 +254,281 @@ class TestBacktestCore(unittest.TestCase):
         self.assertEqual(m["avg_r"], 0.83)
         self.assertEqual(m["profit_factor"], 3.5)
         self.assertEqual(m["max_drawdown_pct"], 1.89)
+
+
+class TestBacktestOrchestrator(unittest.TestCase):
+    def setUp(self):
+        self.bt = _load_mod("backtest.py", "one_hour_backtest")
+
+    def test_daily_superset_filter_captures_sub_dollar_gap_up_and_drops_flat_days(self):
+        self.assertTrue(
+            self.bt.daily_superset_filter(
+                pd.Series({"open": 1.10, "high": 2.20, "low": 1.05, "close": 1.90, "volume": 50_000}),
+                prev_close=0.80,
+            )
+        )
+        self.assertFalse(
+            self.bt.daily_superset_filter(
+                pd.Series({"open": 5.00, "high": 5.15, "low": 4.90, "close": 5.10, "volume": 50_000}),
+                prev_close=5.00,
+            )
+        )
+        self.assertFalse(
+            self.bt.daily_superset_filter(
+                pd.Series({"open": 11.00, "high": 14.00, "low": 10.50, "close": 13.00, "volume": 100_000}),
+                prev_close=12.00,
+            )
+        )
+        self.assertFalse(
+            self.bt.daily_superset_filter(
+                pd.Series({"open": 4.00, "high": 5.00, "low": 3.90, "close": 4.80, "volume": 25_000}),
+                prev_close=4.00,
+            )
+        )
+
+    def test_run_backtest_single_trade_default_and_interleaved_two_slots_and_exports(self):
+        day1 = date(2026, 12, 22)
+        day2 = date(2026, 12, 23)
+        w_aaa, d_aaa = _clean_daily_and_weekly(day1, resistance_high=7.00)
+        w_bbb, d_bbb = _clean_daily_and_weekly(day1, resistance_high=7.50)
+
+        # Day 1 and Day 2 daily bars (include day1 & day2 rows)
+        day1_d_row_a = pd.DataFrame(
+            [(4.95, 5.80, 4.85, 5.60, 200_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        day2_d_row_a = pd.DataFrame(
+            [(5.70, 6.20, 5.60, 6.00, 220_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-23 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        day1_d_row_b = pd.DataFrame(
+            [(4.90, 5.90, 4.85, 5.50, 180_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        day2_d_row_b = pd.DataFrame(
+            [(4.90, 5.00, 4.85, 4.92, 10_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-23 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        full_d_aaa = pd.concat([d_aaa, day1_d_row_a, day2_d_row_a])
+        full_d_bbb = pd.concat([d_bbb, day1_d_row_b, day2_d_row_b])
+
+        # SPY calendar bars
+        spy_d = pd.DataFrame(
+            [(500.0, 502.0, 499.0, 501.0, 1_000_000), (501.0, 503.0, 500.0, 502.0, 1_000_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex(
+                [pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ), pd.Timestamp("2026-12-23 00:00:00", tz=ET_TZ)],
+                name="timestamp",
+            ),
+        )
+
+        def _make_1m_day(day_str: str, base_prev: float, fill_at_0945: bool = True, break_at_0947: bool = False):
+            rows = []
+            if break_at_0947:
+                # 09:30..09:44: flat (+1%, below +4% threshold), HOD=base_prev+0.12, PB low=base_prev+0.02
+                for m in range(30, 45):
+                    hi = base_prev + 0.12 if m == 36 else base_prev + 0.08
+                    lo = base_prev + 0.02 if m == 41 else base_prev + 0.04
+                    cl = base_prev + 0.05
+                    rows.append((f"{day_str} 09:{m:02d}:00", base_prev + 0.05, hi, lo, cl, 2_000))
+                # 09:45..09:46: surges to +6% (base_prev+0.30 at 09:46) while still < entry_stop? Wait: 15m HOD is base_prev+0.12!
+                # Wait: if 09:46 closes above 15m HOD=base_prev+0.12, evaluate_checkpoint marks Already Extended!
+                # To qualify at 09:47, 15m HOD must remain > 09:46 close while 09:46 gain >= +6%:
+                # e.g., 09:36 spike to base_prev+0.40 (HOD), 09:41 pullback to base_prev+0.10, 09:44 close base_prev+0.12 (+2.5%),
+                # then 09:46 rises to base_prev+0.35 (+7.4%, still < entry_stop base_prev+0.41)!
+                rows = []
+                for m in range(30, 45):
+                    hi = base_prev + 0.40 if m == 36 else base_prev + 0.18
+                    lo = base_prev + 0.10 if m == 41 else base_prev + 0.11
+                    cl = base_prev + 0.12 if m == 44 else base_prev + 0.14
+                    rows.append((f"{day_str} 09:{m:02d}:00", base_prev + 0.13, hi, lo, cl, 2_000))
+                rows.append((f"{day_str} 09:45:00", base_prev + 0.12, base_prev + 0.25, base_prev + 0.11, base_prev + 0.22, 5_000))
+                rows.append((f"{day_str} 09:46:00", base_prev + 0.22, base_prev + 0.36, base_prev + 0.20, base_prev + 0.35, 10_000))
+                rows.append((f"{day_str} 09:47:00", base_prev + 0.35, base_prev + 0.55, base_prev + 0.33, base_prev + 0.52, 12_000))
+                rows.append((f"{day_str} 15:59:00", base_prev + 0.50, base_prev + 0.60, base_prev + 0.48, base_prev + 0.55, 8_000))
+                return _bars_df(rows)
+
+            # 09:30..09:44: HOD base_prev+0.40, PB low base_prev+0.10, close >= +6% at 09:44
+            for m in range(30, 45):
+                hi = base_prev + 0.40 if m == 36 else base_prev + 0.38
+                lo = base_prev + 0.10 if m == 41 else base_prev + 0.17
+                cl = base_prev + 0.36 if m == 44 else base_prev + 0.25
+                rows.append((f"{day_str} 09:{m:02d}:00", base_prev + 0.23, hi, lo, cl, 3_000))
+            if fill_at_0945:
+                rows.append((f"{day_str} 09:45:00", base_prev + 0.35, base_prev + 0.60, base_prev + 0.33, base_prev + 0.58, 15_000))
+                rows.append((f"{day_str} 09:46:00", base_prev + 0.58, base_prev + 0.59, base_prev + 0.45, base_prev + 0.48, 10_000))
+                rows.append((f"{day_str} 09:47:00", base_prev + 0.49, base_prev + 0.70, base_prev + 0.48, base_prev + 0.68, 15_000))
+                rows.append((f"{day_str} 15:59:00", base_prev + 0.65, base_prev + 0.75, base_prev + 0.62, base_prev + 0.73, 10_000))
+            return _bars_df(rows)
+
+        # Prior 1m bars for 30x TOD RVOL
+        hist_1m = _bars_df([("2026-12-21 09:35:00", 4.70, 4.75, 4.65, 4.72, 1_000)])
+        min_aaa = pd.concat([hist_1m, _make_1m_day("2026-12-22", 4.75, True), _make_1m_day("2026-12-23", 5.60, True)])
+        min_bbb = pd.concat([hist_1m, _make_1m_day("2026-12-22", 4.75, False, break_at_0947=True)])
+
+        def _multi(pairs):
+            parts = []
+            for sym, df in pairs:
+                if df.empty:
+                    continue
+                t = df.copy()
+                t.index = pd.MultiIndex.from_product([[sym], t.index], names=["symbol", "timestamp"])
+                parts.append(t)
+            return pd.concat(parts) if parts else pd.DataFrame()
+
+        trading_client = MagicMock()
+        trading_client.get_all_assets.return_value = [
+            SimpleNamespace(symbol="AAA", exchange="NASDAQ", tradable=True, status="active", asset_class="us_equity"),
+            SimpleNamespace(symbol="BBB", exchange="NYSE", tradable=True, status="active", asset_class="us_equity"),
+        ]
+
+        data_client = MagicMock()
+
+        def _get_bars(req):
+            syms = list(req.symbol_or_symbols)
+            tf = req.timeframe
+            if tf.unit == TimeFrameUnit.Day:
+                if syms == ["SPY"]:
+                    return SimpleNamespace(df=_multi([("SPY", spy_d)]))
+                mapping = {"AAA": full_d_aaa, "BBB": full_d_bbb}
+                return SimpleNamespace(df=_multi([(s, mapping[s]) for s in syms if s in mapping]))
+            if tf.unit == TimeFrameUnit.Week:
+                mapping = {"AAA": w_aaa, "BBB": w_bbb}
+                return SimpleNamespace(df=_multi([(s, mapping[s]) for s in syms if s in mapping]))
+            if tf.unit == TimeFrameUnit.Minute:
+                mapping = {"AAA": min_aaa, "BBB": min_bbb}
+                selected = []
+                start_ts = pd.Timestamp(req.start)
+                end_ts = pd.Timestamp(req.end)
+                start_ts = start_ts.tz_localize("UTC").tz_convert(ET_TZ) if start_ts.tzinfo is None else start_ts.tz_convert(ET_TZ)
+                end_ts = end_ts.tz_localize("UTC").tz_convert(ET_TZ) if end_ts.tzinfo is None else end_ts.tz_convert(ET_TZ)
+                for s in syms:
+                    if s in mapping:
+                        sub = mapping[s]
+                        sub = sub[(sub.index >= start_ts) & (sub.index <= end_ts)]
+                        selected.append((s, sub))
+                return SimpleNamespace(df=_multi(selected))
+            raise AssertionError(f"Unexpected timeframe {tf}")
+
+        data_client.get_stock_bars.side_effect = _get_bars
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = os.path.join(td, "bt.csv")
+            db_path = os.path.join(td, "bt.db")
+            log_path = os.path.join(td, "bt.log")
+            self.bt.configure_logging(log_file=log_path, quiet=True)
+            res = self.bt.run_backtest(
+                trading_client=trading_client,
+                data_client=data_client,
+                news_client=None,
+                start_date=day1,
+                end_date=day2,
+                feed=self.bt.DataFeed.SIP,
+                starting_equity=10_000.0,
+                risk_pct=2.0,
+                max_open_positions=1,
+                compound=True,
+                csv_path=csv_path,
+                db_path=db_path,
+            )
+            # Only 1 trade per day -> Day 1 (1 trade) + Day 2 (1 trade) = 2 trades
+            self.assertEqual(len(res["trades"]), 2)
+            self.assertGreater(res["summary"]["ending_equity"], 10_000.0)
+            self.assertTrue(os.path.exists(csv_path))
+            with open(csv_path, "r", encoding="utf-8") as fh:
+                csv_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(csv_rows), 2)
+            self.assertTrue(os.path.exists(log_path))
+            conn = sqlite3.connect(db_path)
+            run_cnt = conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+            trade_cnt = conn.execute("SELECT COUNT(*) FROM trades").fetchone()[0]
+            conn.close()
+            self.assertGreater(run_cnt, 0)
+            self.assertEqual(trade_cnt, 2)
+
+            # Now test max_open_positions=2 on day1:
+            # Slot 1 enters AAA at 09:45 (~$5.16 -> 625 sh = $3,225 notional) and BBB is entered at 09:47
+            # with remaining buying_power = 10_000 - 3_225 = $6,775, and AAA is not re-entered at 09:47.
+            res2 = self.bt.run_backtest(
+                trading_client=trading_client,
+                data_client=data_client,
+                news_client=None,
+                start_date=day1,
+                end_date=day1,
+                feed=self.bt.DataFeed.SIP,
+                starting_equity=10_000.0,
+                risk_pct=2.0,
+                max_open_positions=2,
+            )
+            self.assertEqual([t["ticker"] for t in res2["trades"]], ["AAA", "BBB"])
+            self.assertEqual([t["checkpoint"] for t in res2["trades"]], ["09:45", "09:47"])
+            # Remaining BP check: qty * entry_price <= 10_000 - AAA_notional
+            aaa_notional = res2["trades"][0]["qty"] * res2["trades"][0]["entry_price"]
+            bbb_notional = res2["trades"][1]["qty"] * res2["trades"][1]["entry_price"]
+            self.assertLessEqual(aaa_notional + bbb_notional, 10_000.0 + 1e-6)
+
+    def test_cli_aliases_start_date_end_date_defaults_and_bounds(self):
+        parser = self.bt.build_arg_parser()
+        args = parser.parse_args(
+            ["--start-date", "2026-12-01", "--end", "2026-12-18", "--equity", "50000", "--json", "--no-log-file"]
+        )
+        self.assertEqual(args.start, "2026-12-01")
+        self.assertEqual(args.end, "2026-12-18")
+        self.assertEqual(args.equity, 50_000.0)
+        self.assertEqual(args.feed, "sip")
+        self.assertEqual(args.max_open_positions, 1)
+        self.assertTrue(args.json_output)
+        self.assertTrue(args.no_log_file)
+
+        # Invalid start > end exits non-zero
+        with patch.object(sys, "argv", ["backtest.py", "--start", "2026-12-10", "--end", "2026-12-01"]), \
+             redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm1:
+                self.bt.main()
+            self.assertNotEqual(cm1.exception.code, 0)
+
+        # Invalid risk_pct > 3.0 exits non-zero
+        with patch.object(
+            sys, "argv", ["backtest.py", "--start-date", "2026-12-01", "--end", "2026-12-05", "--risk-pct", "4.0"]
+        ), redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm2:
+                self.bt.main()
+            self.assertNotEqual(cm2.exception.code, 0)
+
+        # Valid JSON CLI execution
+        fake_result = {
+            "summary": {
+                "starting_equity": 50_000.0,
+                "ending_equity": 50_000.0,
+                "total_return_pct": 0.0,
+                "signals": 0,
+                "trades": 0,
+                "no_fills": 0,
+                "invalid": 0,
+                "win_rate_pct": 0.0,
+                "avg_r": 0.0,
+                "profit_factor": 0.0,
+                "max_drawdown_pct": 0.0,
+            },
+            "trades": [],
+        }
+        buf = io.StringIO()
+        with patch.object(self.bt._scan_runners, "get_clients", return_value=(MagicMock(), MagicMock())), \
+             patch.object(self.bt, "run_backtest", return_value=fake_result) as mock_rb, \
+             patch.object(
+                 sys,
+                 "argv",
+                 ["backtest.py", "--start-date", "2026-12-01", "--end", "2026-12-18", "--equity", "50000", "--json", "--no-log-file"],
+             ), \
+             redirect_stdout(buf):
+            self.bt.main()
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["summary"]["starting_equity"], 50_000.0)
+        self.assertEqual(mock_rb.call_args.kwargs["max_open_positions"], 1)
 
 
 if __name__ == "__main__":
