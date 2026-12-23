@@ -436,6 +436,218 @@ class TestPhase2QualificationAndCLI(unittest.TestCase):
         self.assertEqual(parsed[0]["Ticker"], "DGLY")
         self.assertEqual(parsed[0]["Status"], "QUALIFIED")
 
+    def test_open_sky_requires_long_term_history_not_short_or_failed_fetch(self):
+        or_levels = {
+            "or_ready": True,
+            "hod_15m": 5.15,
+            "pullback_low": 4.85,
+            "entry_stop": 5.16,
+            "entry_limit": 5.16,
+            "stop_loss": 4.84,
+            "risk_per_share": 0.32,
+        }
+        empty_weekly = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        _, full_daily, intraday_5m_df = _clean_breakout_dfs(resistance_high=5.00)
+        short_daily = full_daily.iloc[-20:].copy()
+
+        # Failed weekly fetch + short 20-day daily history -> must NOT grant 99.0 open-sky R:R
+        res_short = scan_runners.evaluate_flags_and_levels(
+            empty_weekly, short_daily, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=or_levels
+        )
+        self.assertIsNone(res_short["rr_ratio"])
+        self.assertEqual(res_short["status"], "FILTERED OUT")
+        self.assertTrue(any("Insufficient history" in r for r in res_short["rejection_reasons"]))
+
+        # Failed weekly fetch + 60-day daily history only (no 2y/1y span) -> must NOT grant 99.0 open-sky R:R
+        res_no_weekly = scan_runners.evaluate_flags_and_levels(
+            empty_weekly, full_daily, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=or_levels
+        )
+        self.assertIsNone(res_no_weekly["rr_ratio"])
+        self.assertEqual(res_no_weekly["status"], "FILTERED OUT")
+        self.assertTrue(any("Insufficient history" in r for r in res_no_weekly["rejection_reasons"]))
+
+        # Recent IPO with only 20 weekly bars -> must NOT grant 99.0 open-sky R:R
+        short_weekly = _make_ohlc_df(
+            [(4.75, 5.05, 4.55, 4.80, 500_000) for _ in range(20)], freq="1W", start="2026-08-01"
+        )
+        res_ipo = scan_runners.evaluate_flags_and_levels(
+            short_weekly, full_daily, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=or_levels
+        )
+        self.assertIsNone(res_ipo["rr_ratio"])
+        self.assertEqual(res_ipo["status"], "FILTERED OUT")
+
+    def test_resistance_clustering_preserves_immediate_overhead_swing_high(self):
+        or_levels = {
+            "or_ready": True,
+            "hod_15m": 5.15,
+            "pullback_low": 4.85,
+            "entry_stop": 5.16,
+            "entry_limit": 5.16,
+            "stop_loss": 4.84,
+            "risk_per_share": 0.32,
+        }
+        weekly_df, daily_df, intraday_5m_df = _clean_breakout_dfs(resistance_high=7.00, peak_idx=15)
+        # Add swing high just below entry_stop ($5.09) and one just above ($5.24, 0.25R away).
+        # If clustered before filtering > entry_ref, average is $5.165 or $5.16 and $5.24 could be dropped.
+        daily_df.iloc[30, daily_df.columns.get_loc("high")] = 5.09
+        daily_df.iloc[42, daily_df.columns.get_loc("high")] = 5.24
+
+        res = scan_runners.evaluate_flags_and_levels(
+            weekly_df, daily_df, intraday_5m_df, current_price=5.08, gap_pct=5.0, or_levels=or_levels
+        )
+        self.assertAlmostEqual(res["next_resistance"], 5.24, places=2)
+        self.assertAlmostEqual(res["rr_ratio"], 0.25, places=2)
+        self.assertEqual(res["status"], "FILTERED OUT")
+        self.assertTrue(any("5.24" in rf for rf in res["red_flags"]))
+
+    def test_scan_market_sizing_ranking_and_today_filter(self):
+        now_et = datetime(2026, 12, 23, 9, 46, tzinfo=ET_TZ)
+
+        def _asset(sym):
+            return SimpleNamespace(symbol=sym, exchange="NASDAQ", tradable=True, status="active", asset_class="us_equity")
+
+        def _snap(price, prev_close, vol, open_price):
+            return SimpleNamespace(
+                latest_trade=SimpleNamespace(price=price),
+                previous_daily_bar=SimpleNamespace(close=prev_close),
+                daily_bar=SimpleNamespace(volume=vol, open=open_price, timestamp=now_et),
+                minute_bar=None,
+            )
+
+        trading_client = MagicMock()
+        trading_client.get_all_assets.return_value = [_asset("AAA"), _asset("BBB"), _asset("CCC"), _asset("DROPME")]
+        trading_client.get_account.return_value = SimpleNamespace(
+            equity="50000", non_marginable_buying_power="10000", buying_power="50000"
+        )
+        eq, bp = scan_runners.get_account_equity_and_bp(trading_client, override_equity=None)
+        self.assertEqual(eq, 50_000.0)
+        self.assertEqual(bp, 10_000.0)
+
+        snapshots = {
+            # PRIMARY+SECONDARY (+7%, 35x RVOL), open-sky
+            "AAA": _snap(5.08, 4.75, 35_000, 4.99),
+            # SECONDARY (+6%) (+7%, 10x RVOL), resistance $6.50
+            "BBB": _snap(5.08, 4.75, 40_000, 4.99),
+            # PRIMARY (30x RVOL) (+4.5%, 35x RVOL), large gap up >= 25% -> FILTERED OUT
+            "CCC": _snap(5.08, 4.86, 35_000, 6.20),
+            # +4.5%, 5x RVOL -> dropped before Phase 2
+            "DROPME": _snap(5.08, 4.86, 30_000, 4.95),
+        }
+
+        def _multi_df(per_sym: dict[str, pd.DataFrame]) -> pd.DataFrame:
+            parts = []
+            for sym, sdf in per_sym.items():
+                tmp = sdf.copy()
+                tmp.index = pd.MultiIndex.from_product([[sym], tmp.index], names=["symbol", "timestamp"])
+                parts.append(tmp)
+            return pd.concat(parts)
+
+        # Build 1m bars: 3 prior days + today's 09:30..09:45 OR
+        min_by_sym = {}
+        prior_vol_map = {"AAA": 1_000, "BBB": 4_000, "CCC": 1_000, "DROPME": 6_000}
+        for sym, prior_day_vol in prior_vol_map.items():
+            rows = []
+            for day in ("2026-12-18", "2026-12-21", "2026-12-22"):
+                rows.append((pd.Timestamp(f"{day} 09:35:00", tz=ET_TZ), 4.80, 4.85, 4.75, 4.80, prior_day_vol))
+            for minute in range(30, 46):
+                ts = pd.Timestamp(f"2026-12-23 09:{minute:02d}:00", tz=ET_TZ)
+                high = 5.15 if minute == 36 else 5.05
+                low = 4.85 if minute == 41 else 4.92
+                rows.append((ts, 4.98, high, low, 5.00, 2_000))
+            min_by_sym[sym] = pd.DataFrame(
+                [(o, h, l, c, v) for _, o, h, l, c, v in rows],
+                columns=["open", "high", "low", "close", "volume"],
+                index=pd.DatetimeIndex([ts for ts, *_ in rows], name="timestamp"),
+            )
+
+        aaa_w, aaa_d, aaa_5m = _clean_breakout_dfs(resistance_high=5.00)
+        bbb_w, bbb_d, bbb_5m = _clean_breakout_dfs(resistance_high=6.50)
+        ccc_w, ccc_d, ccc_5m = _clean_breakout_dfs(resistance_high=6.50)
+
+        # Append a fake TODAY (2026-12-23) bar with high=99.0 to daily and weekly frames.
+        # scan_market must filter to < today_date so these bars do not affect resistance/R:R.
+        today_bar = pd.DataFrame(
+            [(5.00, 99.00, 4.90, 5.08, 1_000_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-23 09:30:00", tz=ET_TZ)], name="timestamp"),
+        )
+        weekly_multi = _multi_df(
+            {
+                "AAA": pd.concat([aaa_w, today_bar]),
+                "BBB": pd.concat([bbb_w, today_bar]),
+                "CCC": pd.concat([ccc_w, today_bar]),
+            }
+        )
+        daily_multi = _multi_df(
+            {
+                "AAA": pd.concat([aaa_d, today_bar]),
+                "BBB": pd.concat([bbb_d, today_bar]),
+                "CCC": pd.concat([ccc_d, today_bar]),
+            }
+        )
+        intraday_5m_multi = _multi_df({"AAA": aaa_5m, "BBB": bbb_5m, "CCC": ccc_5m})
+        minute_multi = _multi_df(min_by_sym)
+
+        data_client = MagicMock()
+        data_client.get_stock_snapshot.return_value = snapshots
+
+        def _get_bars(req):
+            tf = req.timeframe
+            if tf.amount == 1 and tf.unit == scan_runners.TimeFrameUnit.Minute:
+                return SimpleNamespace(df=minute_multi)
+            if tf.amount == 5 and tf.unit == scan_runners.TimeFrameUnit.Minute:
+                return SimpleNamespace(df=intraday_5m_multi)
+            if tf.unit == scan_runners.TimeFrameUnit.Week:
+                return SimpleNamespace(df=weekly_multi)
+            if tf.unit == scan_runners.TimeFrameUnit.Day:
+                return SimpleNamespace(df=daily_multi)
+            raise AssertionError(f"Unexpected timeframe: {tf}")
+
+        data_client.get_stock_bars.side_effect = _get_bars
+
+        # Risk-capped: equity=50k, risk=2% ($1,000), risk/sh=0.32 -> 3,125 sh (< 50k/5.16 = 9,689)
+        df_risk_cap = scan_runners.scan_market(
+            trading_client, data_client, equity=50_000.0, buying_power=50_000.0, risk_pct=2.0, now_et=now_et
+        )
+        self.assertEqual(df_risk_cap["Ticker"].tolist(), ["AAA", "BBB", "CCC"])
+        self.assertEqual(df_risk_cap["Status"].tolist(), ["QUALIFIED", "QUALIFIED", "FILTERED OUT"])
+        self.assertEqual(df_risk_cap.loc[0, "Size"], "3,125 sh")
+        self.assertTrue(pd.isna(df_risk_cap.loc[0, "Next Resistance"]))
+        self.assertEqual(df_risk_cap.loc[0, "R:R"], 99.0)
+        self.assertEqual(df_risk_cap.loc[1, "Next Resistance"], 6.50)
+        self.assertEqual(df_risk_cap.loc[1, "Scan Match"], "SECONDARY (+6%)")
+        self.assertEqual(df_risk_cap.loc[2, "Scan Match"], "PRIMARY (30x RVOL)")
+
+        # Buying-power-capped: non_marginable_buying_power=10k -> floor(10,000 / 5.16) = 1,937 sh
+        df_bp_cap = scan_runners.scan_market(
+            trading_client, data_client, equity=50_000.0, buying_power=10_000.0, risk_pct=2.0, now_et=now_et
+        )
+        self.assertEqual(df_bp_cap.loc[0, "Size"], "1,937 sh")
+
+    def test_scan_market_custom_symbols_manual_fallback(self):
+        now_et = datetime(2026, 12, 23, 9, 46, tzinfo=ET_TZ)
+        trading_client = MagicMock()
+        data_client = MagicMock()
+        # +1.0% gain and low volume -> would be dropped by full-market prefilter
+        data_client.get_stock_snapshot.return_value = {
+            "ZZZ": SimpleNamespace(
+                latest_trade=SimpleNamespace(price=5.05),
+                previous_daily_bar=SimpleNamespace(close=5.00),
+                daily_bar=SimpleNamespace(volume=10_000, open=5.02, timestamp=now_et),
+                minute_bar=None,
+            )
+        }
+        empty_df = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        data_client.get_stock_bars.return_value = SimpleNamespace(df=empty_df)
+
+        df = scan_runners.scan_market(
+            trading_client, data_client, equity=25_000.0, custom_symbols=["zzz"], now_et=now_et
+        )
+        trading_client.get_all_assets.assert_not_called()
+        self.assertEqual(df["Ticker"].tolist(), ["ZZZ"])
+        self.assertEqual(df.loc[0, "Scan Match"], "MANUAL")
+        self.assertEqual(df.loc[0, "Status"], "FILTERED OUT")
+
 
 if __name__ == "__main__":
     unittest.main()

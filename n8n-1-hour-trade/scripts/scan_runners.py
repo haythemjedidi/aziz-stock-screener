@@ -54,6 +54,8 @@ CONSOLIDATION_RANGE_RATIO = 0.35
 CONSOLIDATION_VOL_MULT = 1.1
 ABRUPT_SELLOFF_LOOKBACK = 20
 ABRUPT_SELLOFF_PCT = 25.0
+MIN_OPEN_SKY_WEEKLY_BARS = 52
+MIN_OPEN_SKY_DAILY_BARS = 252
 OPEN_SKY_RR = 99.0
 
 OUTPUT_COLUMNS = [
@@ -477,19 +479,29 @@ def evaluate_flags_and_levels(
 
     daily_highs, daily_lows = _find_swing_levels(daily, window=SWING_WINDOW)
     weekly_highs, weekly_lows = _find_swing_levels(weekly, window=SWING_WINDOW)
-    clustered_highs = _cluster_levels(daily_highs + weekly_highs)
-    clustered_lows = _cluster_levels(daily_lows + weekly_lows)
 
-    supports = sorted([lvl for lvl in clustered_lows if lvl <= current_price], reverse=True)
-    resistances = sorted([lvl for lvl in clustered_highs if lvl > entry_ref])
+    raw_support_pivots = [
+        lvl for lvl in (daily_lows + weekly_lows) if _is_finite_number(lvl) and float(lvl) <= current_price
+    ]
+    raw_resistance_pivots = [
+        lvl for lvl in (daily_highs + weekly_highs) if _is_finite_number(lvl) and float(lvl) > entry_ref
+    ]
+    supports = sorted(_cluster_levels(raw_support_pivots), reverse=True)
+    resistances = sorted(_cluster_levels(raw_resistance_pivots))
 
-    has_history = (not daily.empty and "high" in daily.columns) or (not weekly.empty and "high" in weekly.columns)
+    daily_has_high = not daily.empty and "high" in daily.columns
+    weekly_has_high = not weekly.empty and "high" in weekly.columns
+    has_history = daily_has_high or weekly_has_high
+    has_open_sky_history = (
+        (weekly_has_high and len(weekly) >= MIN_OPEN_SKY_WEEKLY_BARS)
+        or (daily_has_high and len(daily) >= MIN_OPEN_SKY_DAILY_BARS)
+    )
     hist_max_candidates: list[float] = []
-    if not daily.empty and "high" in daily.columns:
+    if daily_has_high:
         d_max = float(daily["high"].astype(float).max())
         if math.isfinite(d_max):
             hist_max_candidates.append(d_max)
-    if not weekly.empty and "high" in weekly.columns:
+    if weekly_has_high:
         w_max = float(weekly["high"].astype(float).max())
         if math.isfinite(w_max):
             hist_max_candidates.append(w_max)
@@ -502,10 +514,10 @@ def evaluate_flags_and_levels(
 
     rr_ratio: float | None = None
     if risk_per_share > 0 and has_history:
-        if next_resistance is None:
-            rr_ratio = OPEN_SKY_RR
-        else:
+        if next_resistance is not None:
             rr_ratio = round((next_resistance - entry_ref) / risk_per_share, 2)
+        elif has_open_sky_history:
+            rr_ratio = OPEN_SKY_RR
 
     green_flags: list[str] = []
     red_flags: list[str] = []
