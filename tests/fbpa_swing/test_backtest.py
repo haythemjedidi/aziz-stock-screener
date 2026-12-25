@@ -722,3 +722,57 @@ class TestPortfolioAndCli(unittest.TestCase):
                 lines = [ln.strip() for ln in fh if ln.strip()]
             self.assertEqual(len(lines), 1)
             self.assertIn("entry_date,exit_date,symbol", lines[0])
+
+    def test_main_preserves_spy_bars_when_spy_is_in_universe(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+        fake_bars = {
+            "SPY": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 100.0, 101.0, 99.0, 100.0, 1e6)
+                for d in all_days
+            ],
+            "AAA": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 50.0, 51.0, 49.0, 50.0, 1e6)
+                for d in all_days
+            ],
+        }
+        fake_dc = MagicMock()
+        fake_dc.get_stock_bars.return_value = SimpleNamespace(data=fake_bars)
+        fake_tc = MagicMock()
+        fake_tc.get_all_assets.return_value = [
+            SimpleNamespace(symbol="SPY", tradable=True, status="active", asset_class="us_equity", exchange="ARCA"),
+            SimpleNamespace(symbol="AAA", tradable=True, status="active", asset_class="us_equity", exchange="NASDAQ"),
+        ]
+        empty_report = {
+            "portfolio": {"total_trades": 0},
+            "episodes": {},
+            "benchmarks": {},
+            "trades": [],
+            "equity_curve": [],
+        }
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=False),
+            patch("scripts.backtest.TradingClient", return_value=fake_tc),
+            patch("scripts.backtest.StockHistoricalDataClient", return_value=fake_dc),
+            patch("scripts.backtest.NewsClient", return_value=_make_news_client({})),
+            patch("scripts.backtest.run_backtest", return_value=empty_report) as mock_run,
+            patch("builtins.print"),
+        ):
+            rc_with_spy = main(
+                ["SPY", "--start", eval_days[0].isoformat(), "--end", eval_days[-1].isoformat(), "--mode", "rules-only", "--json", "--no-log-file"]
+            )
+            with_spy_kwargs = mock_run.call_args.kwargs
+            rc_without_spy = main(
+                ["AAA", "--start", eval_days[0].isoformat(), "--end", eval_days[-1].isoformat(), "--mode", "rules-only", "--json", "--no-log-file"]
+            )
+            without_spy_kwargs = mock_run.call_args.kwargs
+
+        self.assertEqual(rc_with_spy, 0)
+        self.assertIn("SPY", with_spy_kwargs["bars_by_symbol"])
+        self.assertFalse(with_spy_kwargs["bars_by_symbol"]["SPY"].empty)
+        self.assertFalse(with_spy_kwargs["spy_bars"].empty)
+
+        self.assertEqual(rc_without_spy, 0)
+        self.assertNotIn("SPY", without_spy_kwargs["bars_by_symbol"])
+        self.assertFalse(without_spy_kwargs["spy_bars"].empty)

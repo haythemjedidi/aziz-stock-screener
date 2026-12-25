@@ -1359,7 +1359,11 @@ def main(argv: list[str] | None = None) -> int:
     trading_days = get_trading_days(data_client, start_date, end_date, feed)
     bars_start = start_date - timedelta(days=DEFAULT_WARMUP_DAYS)
     all_bars = fetch_daily_bars_batched(data_client, universe + ["SPY"], bars_start, end_date, feed)
-    spy_bars = all_bars.pop("SPY", pd.DataFrame(columns=_BAR_COLUMNS))
+    spy_bars = (
+        all_bars.get("SPY", pd.DataFrame(columns=_BAR_COLUMNS))
+        if "SPY" in universe
+        else all_bars.pop("SPY", pd.DataFrame(columns=_BAR_COLUMNS))
+    )
 
     config = PolicyConfig(
         horizon=args.horizon,
