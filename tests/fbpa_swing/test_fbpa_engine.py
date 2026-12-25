@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "n8n", "f
 
 from scripts.fbpa_engine import (
     DEEPSEEK_API_URL,
+    DEFAULT_FINBERT_MODEL,
     DecisionCard,
     PolicyConfig,
     build_causal_snapshot,
@@ -20,6 +21,8 @@ from scripts.fbpa_engine import (
     decide_action,
     estimate_corroboration,
     evaluate_snapshot,
+    load_finbert_scorer,
+    resolve_finbert_device,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -411,3 +414,268 @@ class TestFbpaEngine(unittest.TestCase):
         sent = json.loads(req.data.decode("utf-8"))
         self.assertEqual(sent["model"], "deepseek-chat")
         self.assertEqual(sent["temperature"], 0.3)
+
+    def test_evaluate_snapshot_finbert_positive_catalyst_triggers_buy(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 500.0)
+        as_of = stock_bars["date"].iloc[-1]
+        news = [
+            {
+                "headline": "Corp beats Q3 EPS by $0.25",
+                "summary": "Quarterly results exceeded estimates.",
+                "created_at": datetime(as_of.year, as_of.month, as_of.day, 15, 0, tzinfo=ET_TZ),
+                "source": "reuters",
+            }
+        ]
+        snap = build_causal_snapshot("CORP", as_of, stock_bars, spy_bars, news)
+        snap.ar_t = 0.01
+        snap.r_exc_5d = 0.01
+        seen_texts = []
+
+        def fake_scorer(texts):
+            seen_texts.extend(texts)
+            return [{"positive": 0.92, "negative": 0.03, "neutral": 0.05} for _ in texts]
+
+        act, w, card, fallback = evaluate_snapshot(
+            snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            0,
+            finbert_scorer=fake_scorer,
+        )
+        self.assertFalse(fallback)
+        self.assertEqual(act, "Buy")
+        self.assertAlmostEqual(w, 0.20, places=4)
+        self.assertGreater(card.q_t, 0.8)
+        self.assertAlmostEqual(card.q_t, 0.945, places=4)
+        self.assertAlmostEqual(card.p_mkt_t, 0.523, places=4)
+        self.assertAlmostEqual(card.delta_misprice, 0.422, places=4)
+        self.assertEqual(len(seen_texts), 1)
+        self.assertIn("Corp beats Q3 EPS by $0.25", seen_texts[0])
+
+    def test_evaluate_snapshot_finbert_negative_news_exits_held_position(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 500.0)
+        as_of = stock_bars["date"].iloc[-1]
+        news = [
+            {
+                "headline": "Corp cuts full-year guidance after miss",
+                "summary": "Revenue declined unexpectedly.",
+                "created_at": datetime(as_of.year, as_of.month, as_of.day, 14, 30, tzinfo=ET_TZ),
+                "source": "reuters",
+            }
+        ]
+        snap = build_causal_snapshot(
+            "CORP", as_of, stock_bars, spy_bars, news, current_weight=0.16, days_held=1
+        )
+        snap.ar_t = 0.0
+        snap.r_exc_5d = 0.0
+
+        def fake_scorer(texts):
+            return [{"positive": 0.05, "negative": 0.90, "neutral": 0.05} for _ in texts]
+
+        act, w, card, fallback = evaluate_snapshot(
+            snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            1,
+            finbert_scorer=fake_scorer,
+        )
+        self.assertFalse(fallback)
+        self.assertEqual(act, "Sell")
+        self.assertEqual(w, 0.0)
+        self.assertAlmostEqual(card.q_t, 0.075, places=4)
+
+    def test_evaluate_snapshot_finbert_empty_news_uses_neutral_qt_and_holds(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 500.0)
+        as_of = stock_bars["date"].iloc[-1]
+        snap = build_causal_snapshot("CORP", as_of, stock_bars, spy_bars, [])
+        snap.ar_t = 0.01
+        snap.r_exc_5d = 0.02
+        scorer_mock = MagicMock()
+
+        act, w, card, fallback = evaluate_snapshot(
+            snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            0,
+            finbert_scorer=scorer_mock,
+        )
+        scorer_mock.assert_not_called()
+        self.assertFalse(fallback)
+        self.assertEqual(act, "Wait")
+        self.assertEqual(w, 0.0)
+        self.assertAlmostEqual(card.q_t, 0.45, places=6)
+
+    def test_evaluate_snapshot_finbert_repeats_and_error_fallback(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 500.0)
+        as_of = stock_bars["date"].iloc[-1]
+        news = [
+            {
+                "headline": "Corp surges on new order",
+                "summary": "Repeated across outlets.",
+                "created_at": datetime(as_of.year, as_of.month, as_of.day, 14, 0, tzinfo=ET_TZ),
+                "source": "benzinga",
+            }
+        ]
+        snap = build_causal_snapshot("CORP", as_of, stock_bars, spy_bars, news)
+        snap.attention_repeats = 3
+
+        def strong_scorer(texts):
+            return [{"positive": 0.95, "negative": 0.02, "neutral": 0.03} for _ in texts]
+
+        _, _, card, fallback = evaluate_snapshot(
+            snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            0,
+            finbert_scorer=strong_scorer,
+        )
+        self.assertFalse(fallback)
+        self.assertLessEqual(card.q_t, 0.65)
+        self.assertAlmostEqual(card.q_t, 0.65, places=6)
+
+        def broken_scorer(texts):
+            raise RuntimeError("boom")
+
+        act_flat, w_flat, _, fb_flat = evaluate_snapshot(
+            snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            0,
+            finbert_scorer=broken_scorer,
+        )
+        self.assertTrue(fb_flat)
+        self.assertEqual((act_flat, w_flat), ("Wait", 0.0))
+
+        held_snap = build_causal_snapshot(
+            "CORP", as_of, stock_bars, spy_bars, news, current_weight=0.16, days_held=2
+        )
+        act_held, w_held, _, fb_held = evaluate_snapshot(
+            held_snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            1,
+            finbert_scorer=broken_scorer,
+        )
+        self.assertTrue(fb_held)
+        self.assertEqual(act_held, "Hold")
+        self.assertAlmostEqual(w_held, 0.16, places=4)
+
+        for bad_output in (
+            [{"positive": float("nan"), "negative": 0.1, "neutral": 0.1}],
+            [{"positive": 0.5, "negative": float("inf"), "neutral": 0.0}],
+            [],
+            [{"positive": 1.5, "negative": 0.0, "neutral": 0.0}],
+        ):
+            act_bad, w_bad, _, fb_bad = evaluate_snapshot(
+                held_snap,
+                "",
+                DEFAULT_FINBERT_MODEL,
+                "finbert",
+                PolicyConfig(),
+                1,
+                finbert_scorer=lambda texts, out=bad_output: out,
+            )
+            self.assertTrue(fb_bad)
+            self.assertEqual(act_bad, "Hold")
+            self.assertAlmostEqual(w_bad, 0.16, places=4)
+
+    def test_load_finbert_scorer_normalizes_labels_detects_device_and_errors_when_missing(self):
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaises(RuntimeError) as ctx:
+                load_finbert_scorer(DEFAULT_FINBERT_MODEL, device="auto")
+            self.assertIn("pip install transformers torch", str(ctx.exception))
+
+        class _FakeTensor:
+            def __init__(self, data):
+                self._data = data
+                self.moved_to = None
+
+            def to(self, device):
+                self.moved_to = device
+                return self
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def tolist(self):
+                return self._data
+
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        def _make_fake_torch(cuda_available: bool, mps_available: bool = False):
+            fake_torch = MagicMock()
+            fake_torch.cuda.is_available.return_value = cuda_available
+            fake_torch.backends.mps.is_available.return_value = mps_available
+            fake_torch.no_grad.side_effect = _NoGrad
+            fake_torch.softmax.side_effect = lambda logits, dim=-1: _FakeTensor(logits._data)
+            return fake_torch
+
+        fake_tokenizer = MagicMock()
+        input_ids = _FakeTensor([[1, 2]])
+        attention_mask = _FakeTensor([[1, 1]])
+        fake_tokenizer.return_value = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+
+        fake_model = MagicMock()
+        fake_model.config.id2label = {0: "NEGATIVE", 1: "Neutral", 2: "POSITIVE"}
+        fake_model.return_value = MagicMock(logits=_FakeTensor([[0.10, 0.20, 0.70]]))
+
+        fake_transformers = MagicMock()
+        fake_transformers.AutoTokenizer.from_pretrained.return_value = fake_tokenizer
+        fake_transformers.AutoModelForSequenceClassification.from_pretrained.return_value = fake_model
+
+        fake_torch_cuda = _make_fake_torch(cuda_available=True)
+        with patch.dict(sys.modules, {"torch": fake_torch_cuda, "transformers": fake_transformers}):
+            self.assertEqual(resolve_finbert_device("auto"), "cuda")
+            scorer = load_finbert_scorer("ProsusAI/finbert", device="auto")
+            result = scorer(["Strong earnings"])
+
+        fake_model.to.assert_called_with("cuda")
+        fake_model.eval.assert_called_once()
+        fake_tokenizer.assert_called_with(
+            ["Strong earnings"],
+            truncation=True,
+            padding=True,
+            max_length=512,
+            return_tensors="pt",
+        )
+        self.assertEqual(input_ids.moved_to, "cuda")
+        self.assertEqual(attention_mask.moved_to, "cuda")
+        self.assertEqual(len(result), 1)
+        self.assertAlmostEqual(result[0]["negative"], 0.10, places=6)
+        self.assertAlmostEqual(result[0]["neutral"], 0.20, places=6)
+        self.assertAlmostEqual(result[0]["positive"], 0.70, places=6)
+
+        fake_torch_cpu = _make_fake_torch(cuda_available=False, mps_available=False)
+        with patch.dict(sys.modules, {"torch": fake_torch_cpu, "transformers": fake_transformers}):
+            self.assertEqual(resolve_finbert_device("auto"), "cpu")
+            with self.assertRaises(RuntimeError):
+                resolve_finbert_device("cuda")
+            with self.assertRaises(ValueError):
+                resolve_finbert_device("tpu")

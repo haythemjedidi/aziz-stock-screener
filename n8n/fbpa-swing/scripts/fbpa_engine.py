@@ -1,4 +1,4 @@
-"""Causal snapshots, FBPA multi-layer DeepSeek engine, and strict hysteretic policy."""
+"""Causal snapshots, FBPA multi-layer engine (DeepSeek or local FinBERT), and hysteretic policy."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEFAULT_FINBERT_MODEL = "ProsusAI/finbert"
 ET_TZ = ZoneInfo("America/New_York")
 
 _TRAILING_BARS = 20
@@ -25,9 +26,13 @@ _CONFLICT_Q_MIN = 0.65
 _CONFLICT_DELTA_MAX = -0.15
 _WEIGHT_EPS = 1e-6
 _ENTITY_PLACEHOLDER = "[ENTITY_0]"
-_VALID_MODES = frozenset({"fbpa", "no-news"})
+_VALID_MODES = frozenset({"fbpa", "no-news", "finbert"})
+_VALID_FINBERT_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+_FINBERT_LABELS = frozenset({"positive", "negative", "neutral"})
+_FINBERT_PROB_EPS = 1e-6
 
 LLMCaller = Callable[[str, str, str, float, str], str]
+FinbertScorer = Callable[[list[str]], list[dict[str, float]]]
 
 _NEWS_ANALYST_SYSTEM = (
     "You are the News Analyst in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
@@ -151,6 +156,125 @@ def _require_finite(value: Any, name: str) -> float:
     if not math.isfinite(num):
         raise ValueError(f"Field '{name}' must be a finite number.")
     return num
+
+
+def _validate_finbert_prob(value: Any, name: str) -> float:
+    num = _require_finite(value, name)
+    if num < -_FINBERT_PROB_EPS or num > 1.0 + _FINBERT_PROB_EPS:
+        raise ValueError(f"Field '{name}' must be in [0, 1], got {num}.")
+    return _clip01(num)
+
+
+def _mps_available(torch_mod: Any) -> bool:
+    backends = getattr(torch_mod, "backends", None)
+    mps = getattr(backends, "mps", None) if backends is not None else None
+    is_available = getattr(mps, "is_available", None) if mps is not None else None
+    return bool(is_available()) if callable(is_available) else False
+
+
+def resolve_finbert_device(requested_device: str = "auto") -> str:
+    """Resolve 'auto', 'cpu', 'cuda', or 'mps' to an available torch device."""
+    requested = requested_device.strip().lower() if isinstance(requested_device, str) else ""
+    if requested not in _VALID_FINBERT_DEVICES:
+        raise ValueError(
+            f"Unsupported FinBERT device '{requested_device}'. "
+            "Expected one of 'auto', 'cpu', 'cuda', or 'mps'."
+        )
+    if requested == "cpu":
+        return "cpu"
+
+    try:
+        import torch
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local FinBERT mode requires 'transformers' and 'torch'. "
+            "Install them with: pip install transformers torch"
+        ) from exc
+
+    cuda_ok = bool(torch.cuda.is_available())
+    mps_ok = _mps_available(torch)
+    if requested == "auto":
+        if cuda_ok:
+            return "cuda"
+        if mps_ok:
+            return "mps"
+        return "cpu"
+    if requested == "cuda" and not cuda_ok:
+        raise RuntimeError("Requested FinBERT device 'cuda' is not available.")
+    if requested == "mps" and not mps_ok:
+        raise RuntimeError("Requested FinBERT device 'mps' is not available.")
+    return requested
+
+
+def load_finbert_scorer(
+    model_name: str = DEFAULT_FINBERT_MODEL,
+    device: str = "auto",
+) -> FinbertScorer:
+    """Lazily load a HuggingFace FinBERT model and return a batched probability scorer."""
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("FinBERT model_name must be a non-empty string.")
+    clean_name = model_name.strip()
+
+    try:
+        import torch
+        from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local FinBERT mode requires 'transformers' and 'torch'. "
+            "Install them with: pip install transformers torch"
+        ) from exc
+
+    resolved_device = resolve_finbert_device(device)
+    tokenizer = AutoTokenizer.from_pretrained(clean_name)
+    model = AutoModelForSequenceClassification.from_pretrained(clean_name)
+    model.to(resolved_device)
+    model.eval()
+
+    raw_id2label = getattr(getattr(model, "config", None), "id2label", None)
+    if not isinstance(raw_id2label, dict) or not raw_id2label:
+        raise RuntimeError(f"FinBERT model '{clean_name}' does not define config.id2label.")
+
+    label_to_idx: dict[str, int] = {}
+    for raw_idx, raw_label in raw_id2label.items():
+        label_key = str(raw_label).strip().lower()
+        if label_key in _FINBERT_LABELS:
+            label_to_idx[label_key] = int(raw_idx)
+
+    missing = _FINBERT_LABELS - set(label_to_idx)
+    if missing:
+        raise RuntimeError(
+            f"FinBERT model '{clean_name}' is missing required labels: {sorted(missing)}."
+        )
+
+    pos_idx = label_to_idx["positive"]
+    neg_idx = label_to_idx["negative"]
+    neu_idx = label_to_idx["neutral"]
+
+    def _score(texts: list[str]) -> list[dict[str, float]]:
+        if not texts:
+            return []
+        encoded = tokenizer(
+            texts,
+            truncation=True,
+            padding=True,
+            max_length=512,
+            return_tensors="pt",
+        )
+        inputs = {key: value.to(resolved_device) for key, value in encoded.items()}
+        with torch.no_grad():
+            outputs = model(**inputs)
+            probs = torch.softmax(outputs.logits, dim=-1)
+            rows = probs.detach().cpu().tolist()
+        return [
+            {
+                "positive": float(row[pos_idx]),
+                "negative": float(row[neg_idx]),
+                "neutral": float(row[neu_idx]),
+            }
+            for row in rows
+        ]
+
+    return _score
 
 
 def _to_date(value: Any) -> date:
@@ -594,6 +718,105 @@ def evaluate_action_layer(
     return u_hat, e_hat, e_min, rationale
 
 
+def evaluate_fact_layer_finbert(
+    snapshot: CausalSnapshot,
+    finbert_scorer: FinbertScorer,
+) -> NewsAssessment:
+    """Score bounded 72h headlines locally with FinBERT and calibrate q_t."""
+    if not snapshot.news_items:
+        return NewsAssessment(
+            q_t=0.45,
+            source_role="no_news",
+            specificity="none",
+            claims=[],
+            rationale="FinBERT: no 72h headlines",
+        )
+
+    texts: list[str] = []
+    headlines: list[str] = []
+    for item in snapshot.news_items:
+        headline = str(item.get("headline") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        combined = f"{headline} {summary}".strip()
+        if combined:
+            texts.append(combined)
+        if headline:
+            headlines.append(headline)
+
+    if not texts:
+        return NewsAssessment(
+            q_t=0.45,
+            source_role="no_news",
+            specificity="none",
+            claims=[],
+            rationale="FinBERT: no 72h headlines",
+        )
+
+    scores = finbert_scorer(texts)
+    if not isinstance(scores, list) or len(scores) != len(texts):
+        got = len(scores) if isinstance(scores, list) else type(scores).__name__
+        raise ValueError(f"FinBERT scorer returned {got}; expected list of length {len(texts)}.")
+
+    polarities: list[float] = []
+    for idx, row in enumerate(scores):
+        if not isinstance(row, dict):
+            raise ValueError(f"FinBERT score entry {idx} must be a dict.")
+        pos = _validate_finbert_prob(row["positive"], "positive")
+        neg = _validate_finbert_prob(row["negative"], "negative")
+        if "neutral" in row:
+            _validate_finbert_prob(row["neutral"], "neutral")
+        polarities.append(pos - neg)
+
+    mean_polarity = float(statistics.fmean(polarities))
+    raw_q = _clip01(0.5 + 0.5 * mean_polarity)
+    specificity = (
+        "hard_numbers_or_filing"
+        if any(re.search(r"[\d%$]", headline) for headline in headlines)
+        else "named_parties"
+    )
+    source_role = "syndicated_repeat" if snapshot.attention_repeats >= 3 else "original_reporting"
+    q_t = estimate_corroboration(raw_q, source_role, specificity)
+    return NewsAssessment(
+        q_t=q_t,
+        source_role=source_role,
+        specificity=specificity,
+        claims=headlines,
+        rationale=f"FinBERT: n={len(texts)}, mean_polarity={mean_polarity:+.3f}, raw_q={raw_q:.3f}",
+    )
+
+
+def evaluate_price_layer_deterministic(snapshot: CausalSnapshot) -> tuple[float, str]:
+    """Estimate market-implied upside pricing strictly from price-derived return metrics."""
+    p_mkt_t = _clip01(0.50 + 1.5 * snapshot.ar_t + 0.8 * snapshot.r_exc_5d)
+    rationale = (
+        f"Deterministic price: ar_t={snapshot.ar_t:+.4f}, "
+        f"r_exc_5d={snapshot.r_exc_5d:+.4f}, p_mkt={p_mkt_t:.3f}"
+    )
+    return p_mkt_t, rationale
+
+
+def evaluate_action_layer_deterministic(
+    snapshot: CausalSnapshot,
+    news_assessment: NewsAssessment | None,
+    p_mkt_t: float,
+    delta_misprice: float | None,
+    config: PolicyConfig,
+) -> tuple[float, float, float, str]:
+    """Compute deterministic (u_hat, e_hat, e_min, rationale) for local FinBERT mode."""
+    q_val = news_assessment.q_t if news_assessment is not None else 0.45
+    delta = delta_misprice if delta_misprice is not None else (q_val - p_mkt_t)
+    fee_roundtrip_pct = 2.0 * (float(config.fee_bps) / 10_000.0) * 100.0
+    u_hat = _clip01(0.50 + 0.35 * (q_val - 0.5) + 0.25 * delta)
+    e_hat = 1.5 * (q_val - 0.5) + 1.0 * delta - fee_roundtrip_pct
+    spread = 0.08 + 0.10 * (1.0 - q_val)
+    e_min = e_hat - spread
+    rationale = (
+        f"Deterministic action: q={q_val:.3f}, p_mkt={p_mkt_t:.3f}, "
+        f"delta={delta:+.3f}, fee_rt={fee_roundtrip_pct:.2f}%"
+    )
+    return u_hat, e_hat, e_min, rationale
+
+
 def decide_action(
     u_hat: float,
     e_hat: float,
@@ -645,13 +868,24 @@ def evaluate_snapshot(
     config: PolicyConfig,
     open_positions: int,
     llm_caller: LLMCaller | None = None,
+    finbert_scorer: FinbertScorer | None = None,
 ) -> tuple[str, float, DecisionCard, bool]:
-    """Run the FBPA (or no-news) decision pipeline with safe LLM error fallback."""
+    """Run the FBPA, no-news, or local FinBERT pipeline with safe inference fallback."""
     mode_key = mode.strip().lower()
     if mode_key not in _VALID_MODES:
-        raise ValueError(f"Unsupported mode '{mode}'. Expected 'fbpa' or 'no-news'.")
+        raise ValueError(
+            f"Unsupported mode '{mode}'. Expected one of 'fbpa', 'no-news', or 'finbert'."
+        )
     if config.max_positions <= 0:
         raise ValueError("max_positions must be >= 1.")
+
+    scorer: FinbertScorer | None = None
+    if mode_key == "finbert":
+        scorer = (
+            finbert_scorer
+            if finbert_scorer is not None
+            else load_finbert_scorer(model or DEFAULT_FINBERT_MODEL)
+        )
 
     entry_date = (
         snapshot.prior_card.entry_date
@@ -660,25 +894,39 @@ def evaluate_snapshot(
     )
 
     try:
-        if mode_key == "no-news":
-            news_assessment: NewsAssessment | None = None
+        if mode_key == "finbert":
+            assert scorer is not None
+            news_assessment: NewsAssessment | None = evaluate_fact_layer_finbert(snapshot, scorer)
+            p_mkt_t, _ = evaluate_price_layer_deterministic(snapshot)
+            q_t: float | None = news_assessment.q_t
+            delta_misprice: float | None = q_t - p_mkt_t
+            u_hat, e_hat, e_min, rationale = evaluate_action_layer_deterministic(
+                snapshot=snapshot,
+                news_assessment=news_assessment,
+                p_mkt_t=p_mkt_t,
+                delta_misprice=delta_misprice,
+                config=config,
+            )
         else:
-            news_assessment = evaluate_fact_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+            if mode_key == "no-news":
+                news_assessment = None
+            else:
+                news_assessment = evaluate_fact_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
 
-        p_mkt_t, _ = evaluate_price_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
-        q_t = news_assessment.q_t if news_assessment is not None else None
-        delta_misprice = (q_t - p_mkt_t) if q_t is not None else None
+            p_mkt_t, _ = evaluate_price_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+            q_t = news_assessment.q_t if news_assessment is not None else None
+            delta_misprice = (q_t - p_mkt_t) if q_t is not None else None
 
-        u_hat, e_hat, e_min, rationale = evaluate_action_layer(
-            snapshot=snapshot,
-            news_assessment=news_assessment,
-            p_mkt_t=p_mkt_t,
-            delta_misprice=delta_misprice,
-            api_key=api_key,
-            model=model,
-            config=config,
-            llm_caller=llm_caller,
-        )
+            u_hat, e_hat, e_min, rationale = evaluate_action_layer(
+                snapshot=snapshot,
+                news_assessment=news_assessment,
+                p_mkt_t=p_mkt_t,
+                delta_misprice=delta_misprice,
+                api_key=api_key,
+                model=model,
+                config=config,
+                llm_caller=llm_caller,
+            )
     except Exception as exc:
         if snapshot.current_weight > 0.0:
             action = "Hold"
@@ -686,6 +934,7 @@ def evaluate_snapshot(
         else:
             action = "Wait"
             target_weight = 0.0
+        fallback_prefix = "FinBERT fallback" if mode_key == "finbert" else "LLM fallback"
         fallback_card = DecisionCard(
             symbol=snapshot.symbol,
             as_of_date=snapshot.as_of_date,
@@ -698,7 +947,7 @@ def evaluate_snapshot(
             e_hat=None,
             target_weight=target_weight,
             action=action,
-            rationale=f"LLM fallback: {exc}",
+            rationale=f"{fallback_prefix}: {exc}",
         )
         return action, target_weight, fallback_card, True
 
