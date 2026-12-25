@@ -5,14 +5,16 @@ Standalone Python backtester for evaluating an adapted Fact-Belief-Price-Action 
 ## Architecture
 
 - `scripts/universe.py` - Resolves `--check spus`, `--check sp500`, `--universe-file`, or explicit `[TICKERS ...]` with 24-hour CSV caching and optional Alpaca tradability filtering.
-- `scripts/fbpa_engine.py` - Builds causal snapshots strictly bounded to `<= D 16:00 ET` (with headline deduplication and optional ticker de-identification), runs decoupled DeepSeek Fact / Price / Action layers (`K=3`, `temperature=0.3`, at most one targeted audit), and applies strict entry and hysteretic exit rules.
-- `scripts/backtest.py` - Batches historical Alpaca daily bars and bounded news, ranks daily event candidates, executes a next-open portfolio state machine (sells before buys, gap-up cash clamping, anchored `days_held` and `entry_date` across top-ups, settlement at `--end` close), computes `SPY Buy-and-Hold` and `SPY 1/20-Day MA` baselines, and exports summary tables, CSV trades, strict JSON (`allow_nan=False`), and execution logs.
+- `scripts/fbpa_engine.py` - Builds causal snapshots strictly bounded to `<= D 16:00 ET` (with headline deduplication and optional ticker de-identification), runs either decoupled DeepSeek Fact / Price / Action layers (`K=3`, `temperature=0.3`, at most one targeted audit) or a local HuggingFace FinBERT Fact layer (`ProsusAI/finbert`) with deterministic Price / Action layers (`--mode finbert`), and applies strict entry and hysteretic exit rules.
+- `scripts/backtest.py` - Batches historical Alpaca daily bars and bounded news, ranks daily event candidates, executes a next-open portfolio state machine (sells before buys, gap-up cash clamping, anchored `days_held` and `entry_date` across top-ups, settlement at `--end` close), supports `fbpa`, `no-news`, `finbert`, and `rules-only` modes, computes `SPY Buy-and-Hold` and `SPY 1/20-Day MA` baselines, and exports summary tables, CSV trades, strict JSON (`allow_nan=False`), and execution logs.
+- `scripts/build_colab_notebook.py` & `fbpa_swing_backtest_colab.ipynb` - Bundles `universe.py`, `fbpa_engine.py`, and `backtest.py` into a standalone 5-cell Google Colab backtest notebook with `--check` freshness verification.
 
 ## Requirements
 
 - Python 3.12+
 - `alpaca-py` and `pandas` (already listed in root `requirements.txt`)
 - Optional `tabulate` (falls back cleanly to plain-text tables if not installed)
+- Optional `transformers` and `torch` (only required for `--mode finbert`; `fbpa`, `no-news`, and `rules-only` modes do not import them)
 
 Export credentials before running:
 
@@ -43,6 +45,17 @@ python3 n8n/fbpa-swing/scripts/backtest.py \
   --start 2026-06-01 --end 2026-12-01 \
   --mode fbpa --deidentify --feed iex \
   --csv n8n/fbpa-swing/logs/sp500_fbpa.csv
+```
+
+Local HuggingFace FinBERT run on the SPUS universe (`DEEPSEEK_API_KEY` not required; requires `transformers` and `torch`):
+
+```bash
+python3 n8n/fbpa-swing/scripts/backtest.py \
+  --check spus \
+  --start 2026-06-01 --end 2026-12-01 \
+  --mode finbert --finbert-model ProsusAI/finbert --finbert-device auto \
+  --fee-bps 10 --feed sip \
+  --csv n8n/fbpa-swing/logs/spus_finbert.csv
 ```
 
 No-news ablation (same daily news-filtered candidates, headlines stripped, News Analyst call skipped):
@@ -79,7 +92,7 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | --- | --- | --- |
 | `--check {spus,sp500}` | none | Constituent universe preset (or pass `--universe-file` or positional `TICKERS`) |
 | `--start` / `--end` | required | Backtest evaluation window (`YYYY-MM-DD`); bars load with a 45-day warmup |
-| `--mode {fbpa,no-news,rules-only}` | `fbpa` | Decision pipeline mode |
+| `--mode {fbpa,no-news,finbert,rules-only}` | `fbpa` | Decision pipeline mode (`finbert` and `rules-only` do not require `DEEPSEEK_API_KEY`) |
 | `--horizon` | `5` | Maximum holding period in trading days |
 | `--equity` | `100000.0` | Starting account equity |
 | `--no-compound` | off | Size positions from starting equity instead of MTM equity |
@@ -95,6 +108,8 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | `--deidentify` | off | Replace ticker symbol mentions in news text with `[ENTITY_0]` |
 | `--feed {sip,iex}` | `sip` | Alpaca historical bar feed |
 | `--deepseek-model` | `deepseek-chat` | DeepSeek chat completion model |
+| `--finbert-model` | `ProsusAI/finbert` | HuggingFace FinBERT model identifier for `--mode finbert` |
+| `--finbert-device {auto,cpu,cuda,mps}` | `auto` | Inference device for `--mode finbert` |
 | `--csv` | none | Export closed trades CSV (includes header row even with zero trades) |
 | `--json` | off | Emit strict JSON report to stdout (`allow_nan=False`) |
 | `--log-file` / `--no-log-file` | auto `.log` | Override or disable DEBUG file log in `n8n/fbpa-swing/logs/` |
@@ -107,7 +122,24 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 - Orders decided after close on `D` execute at `D+1` bar open: all `Sell` orders execute first, then `Buy` and `TopUp` orders execute in rank order with share counts clamped to available cash including fees.
 - `TopUp` orders keep `entry_date` and `days_held` anchored to the initial entry date so positions cannot bypass `--horizon`.
 - Positions still open at `--end` close settle at `--end` close with exit fees applied.
-- On `--mode fbpa` and `--mode no-news`, malformed LLM JSON or API errors fall back safely to `Hold` (if holding) or `Wait` (if flat).
+- On `--mode fbpa`, `--mode no-news`, and `--mode finbert`, malformed model outputs, missing local dependencies, or inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat).
+
+## Google Colab Notebook
+
+Upload `n8n/fbpa-swing/fbpa_swing_backtest_colab.ipynb` to Google Colab to run the backtester standalone without cloning the repository:
+
+1. For `finbert` mode (the notebook default), optionally select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`) for faster headline scoring.
+2. Run **Cell 1** to install any missing dependencies (`alpaca-py`, `pandas`, `tabulate`, `matplotlib`, `transformers`, `torch`) and unpack the bundled `universe.py`, `fbpa_engine.py`, and `backtest.py` modules.
+3. Add `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (plus optional `DEEPSEEK_API_KEY` if switching `mode` to `fbpa` or `no-news`) in Colab Secrets or paste them into **Cell 2**.
+4. Configure universe (`spus`, `sp500`, or `custom_tickers`), date range, `mode`, `feed` (`sip`/`iex`), equity, horizon, max positions, fees, and `finbert_model` / `finbert_device` / `deepseek_model` in **Cell 3**.
+5. Run **Cell 4** to execute the backtest and print the summary/trades, then **Cell 5** for the equity curve, drawdown, closed-trade net P&L charts, and `fbpa_trades.csv` download.
+
+After modifying `n8n/fbpa-swing/scripts/universe.py`, `fbpa_engine.py`, or `backtest.py`, rebuild and verify the notebook:
+
+```bash
+python3 n8n/fbpa-swing/scripts/build_colab_notebook.py
+python3 n8n/fbpa-swing/scripts/build_colab_notebook.py --check
+```
 
 ## Tests
 

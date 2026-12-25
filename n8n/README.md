@@ -12,7 +12,7 @@ n8n/
 ├── searxng/                 # Shared SearXNG JSON search sidecar config
 ├── aziz/                    # Andrew Aziz Stocks-in-Play screener, workflow, UI, logs
 ├── one-hour-trade/          # The 1-Hour Trade High Volume Runner workflow, UI, logs, Colab notebook
-└── fbpa-swing/              # FBPA Daily/Multi-Day Swing causal backtester
+└── fbpa-swing/              # FBPA Daily/Multi-Day Swing causal backtester & Colab notebook (fbpa_swing_backtest_colab.ipynb)
 ```
 
 ## Quick Start
