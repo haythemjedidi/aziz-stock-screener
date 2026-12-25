@@ -7,67 +7,54 @@ This folder provides a standalone self-hosted n8n workflow, Docker Compose stack
 ## Contents
 
 ```text
-n8n-1-hour-trade/
-├── One_Hour_Trade.json       # Importable n8n workflow (Pre-ORB + 15m ORB + Manage loop)
-├── docker-compose.yml        # Standalone stack: n8n (5679), UI (5681), SearXNG (8081)
-├── n8n.Dockerfile            # n8n image with python3, alpaca-py, pandas, tabulate
-├── .env.example              # Environment variable template
+n8n/one-hour-trade/
+├── One_Hour_Trade.json               # Importable n8n workflow (Pre-ORB + 15m ORB + Manage loop)
 ├── README.md
-├── searxng/
-│   ├── Dockerfile            # SearXNG image with custom settings.yml
-│   └── settings.yml          # JSON output enabled (formats: [html, json]), limiter: false
+├── one_hour_trade_backtest_colab.ipynb
 ├── scripts/
-│   ├── scan_runners.py       # Phase 1-2 runner scanner & multi-timeframe gate evaluator
-│   ├── place_oto_order.py    # Phase 3 Stop-Limit OTO order placer (paper=True)
-│   ├── manage_position.py    # Phase 4 monotonic stop-advance & stale entry manager
-│   ├── log_run.py            # SQLite WAL run/node/pick/trade logger
-│   └── backtest.py           # Point-in-time historical strategy backtester
+│   ├── scan_runners.py               # Phase 1-2 runner scanner & multi-timeframe gate evaluator
+│   ├── place_oto_order.py            # Phase 3 Stop-Limit OTO order placer (paper=True)
+│   ├── manage_position.py            # Phase 4 monotonic stop-advance & stale entry manager
+│   ├── log_run.py                    # SQLite WAL run/node/pick/trade logger
+│   ├── backtest.py                   # Point-in-time historical strategy backtester
+│   └── build_colab_notebook.py       # Colab bundle generator
 └── ui/
-    └── server.py             # Lightweight HTML dashboard on port 5681
+    └── server.py                     # Lightweight HTML dashboard on port 5681
 ```
 
-## 1. Standalone Docker Compose Stack (Non-Conflicting Ports)
+Shared infrastructure (`docker-compose.yml`, `n8n.Dockerfile`, `.env`, and `searxng/`) lives at `n8n/`.
 
-Default ports avoid collisions with the existing `n8n/` stack (`5678`, `5680`, `8080`):
-- **n8n UI:** `http://localhost:5679` (container port `5678`)
-- **1-Hour Trade Dashboard:** `http://localhost:5681` (SQLite at `/workspace/logs/one_hour_logs.db`)
-- **SearXNG JSON API:** `http://127.0.0.1:8081` (container port `8080`)
+## 1. Shared Docker Compose Stack (`n8n/`)
+
+Start the shared stack from `n8n/` (`docker compose up -d --build`):
+- **n8n UI:** `http://localhost:5678` (shared container `n8n`)
+- **1-Hour Trade Dashboard:** `http://localhost:5681` (SQLite at `/workspace/logs/one-hour-trade/one_hour_logs.db`)
+- **SearXNG JSON API:** `http://127.0.0.1:8080` (`http://searxng:8080/` inside Docker)
 
 Setup steps:
-1. Copy `.env.example` to `.env` and fill in your Alpaca Paper API keys and Telegram chat ID:
-   ```bash
-   cd n8n-1-hour-trade
-   cp .env.example .env
-   ```
-2. Generate a random secret key and update `server.secret_key` in `n8n-1-hour-trade/searxng/settings.yml`:
+1. Copy `n8n/.env.example` to `n8n/.env` and fill in your Alpaca Paper API keys, DeepSeek key, and Telegram chat ID.
+2. Generate a random secret key and update `server.secret_key` in `n8n/searxng/settings.yml`:
    ```bash
    openssl rand -hex 32
    ```
 3. Build and start the stack:
    ```bash
+   cd n8n
    docker compose up -d --build
    ```
-   `docker-compose.yml` mounts `${SCREENER_PATH:-..}:/workspace/aziz-stock-screener` so all workflow `Execute Command` paths resolve automatically.
+   `n8n/docker-compose.yml` mounts `${SCREENER_PATH:-..}:/workspace/aziz-stock-screener` and `./one-hour-trade/logs:/workspace/logs/one-hour-trade:rw` so all workflow `Execute Command` paths resolve automatically without colliding with `screener_logs.db`.
 4. Verify SearXNG JSON search and dashboard health:
    ```bash
-   curl "http://127.0.0.1:8081/search?q=stock+catalyst&format=json"
+   curl "http://127.0.0.1:8080/search?q=stock+catalyst&format=json"
    curl "http://127.0.0.1:5681/health"
    ```
 
-## 2. Optional: Running Inside the Shared `n8n/` Container
+## 2. Import and Configure the Workflow
 
-If you prefer reusing the existing `n8n/` stack instead of running a second n8n instance:
-1. Confirm `n8n/docker-compose.yml` mounts the repository root at `/workspace/aziz-stock-screener` so `/workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/...` exists inside the `n8n` container.
-2. Import `n8n-1-hour-trade/One_Hour_Trade.json` into the existing n8n instance on port `5678`.
-3. Reuse your existing Telegram, DeepSeek, and SearXNG (`http://searxng:8080/`) credentials inside n8n.
-4. Keep `LOG_DB_PATH` / `ONE_HOUR_DB_PATH` pointing to `/workspace/logs/one_hour_logs.db` (or pass `--db` to the scripts) so logs stay isolated from `screener_logs.db`.
-
-## 3. Import and Configure the Workflow
-
-1. Open n8n (`http://localhost:5679`), create a new workflow, and choose **Import from File** -> `n8n-1-hour-trade/One_Hour_Trade.json`.
+1. Open n8n (`http://localhost:5678`), create a new workflow, and choose **Import from File** -> `n8n/one-hour-trade/One_Hour_Trade.json`.
 2. Attach credentials on the placeholder nodes:
    - **Telegram** (`Send Pre-ORB Preview (Telegram)`, `Send No Qualified Setups (Telegram)`, `Send AI Discarded Alert (Telegram)`, `Send Entry & OTO Summary (Telegram)`, `Send Stop Update (Telegram)`): attach your Telegram Bot credential. Chat ID is read from `={{ $env.TELEGRAM_CHAT_ID }}`.
-   - **SearXNG Web Search**: point to `http://searxng:8080/` (Docker service network) or `http://127.0.0.1:8081/` (host).
+   - **SearXNG Web Search**: point to `http://searxng:8080/` (Docker service network) or `http://127.0.0.1:8080/` (host).
    - **DeepSeek Chat Model**: attach your DeepSeek API credential (or swap for another LangChain chat model sub-node).
 3. Verify **Settings -> Timezone** is `America/New_York` and **Error Workflow** references this workflow's ID so `Error Trigger` calls `Log Workflow Error`.
 4. Leave the workflow inactive until credentials and dry-run behavior are confirmed, then activate it.
@@ -97,16 +84,16 @@ When enabled, `AI Flag & Catalyst Sanity Check (Optional)` uses `onError: contin
 
 ## 7. Historical Backtesting
 
-Run point-in-time historical simulations using `n8n-1-hour-trade/scripts/backtest.py` (defaults: `--feed sip`, `--equity 100000`, `--risk-pct 2.0`, `--max-open-positions 1` trade per day, `--resistance-action tighten`, `--no-use-ai`):
+Run point-in-time historical simulations using `n8n/one-hour-trade/scripts/backtest.py` (defaults: `--feed sip`, `--equity 100000`, `--risk-pct 2.0`, `--max-open-positions 1` trade per day, `--resistance-action tighten`, `--no-use-ai`):
 
 ```bash
 set -a && source .env && set +a
 
 # Backtest specific tickers over a date range
-python3 n8n-1-hour-trade/scripts/backtest.py DGLY GIGA --start-date 2026-11-01 --end 2026-12-18 --equity 25000
+python3 n8n/one-hour-trade/scripts/backtest.py DGLY GIGA --start-date 2026-11-01 --end 2026-12-18 --equity 25000
 
 # Full US market scan (--start and --start-date are aliases), exporting CSV, SQLite, and JSON
-python3 n8n-1-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000 --risk-pct 2.0 --max-open-positions 1 --csv n8n-1-hour-trade/logs/backtest.csv --db /tmp/one_hour_backtest.db --json
+python3 n8n/one-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000 --risk-pct 2.0 --max-open-positions 1 --csv n8n/one-hour-trade/logs/backtest.csv --db /tmp/one_hour_backtest.db --json
 
 # Optional flags: --feed iex, --no-compound, --limit-offset 0.02, --resistance-action exit, --use-ai, --log-file /path.log, --no-log-file, -v, -q
 ```
@@ -114,5 +101,20 @@ python3 n8n-1-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-
 Inside the Docker container:
 
 ```bash
-docker exec one-hour-n8n python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000
+docker exec n8n python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/backtest.py --start-date 2026-12-01 --end 2026-12-18 --equity 100000
+```
+
+### Google Colab Notebook
+
+Upload `n8n/one-hour-trade/one_hour_trade_backtest_colab.ipynb` to Google Colab to run the backtester standalone without cloning the repository:
+
+1. Add `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (and optional `DEEPSEEK_API_KEY` if enabling `use_ai`) in Colab Secrets (or paste them into Cell 2).
+2. Run Cell 1 to install dependencies and unpack the bundled `n8n/one-hour-trade/scripts/` modules.
+3. Configure tickers, dates, feed (`sip`/`iex`), equity, risk %, and strategy flags in Cell 3, then run Cell 4 and Cell 5 for the summary, charts, and CSV download.
+
+After modifying any strategy script in `n8n/one-hour-trade/scripts/`, rebuild and verify the notebook:
+
+```bash
+python3 n8n/one-hour-trade/scripts/build_colab_notebook.py
+python3 n8n/one-hour-trade/scripts/build_colab_notebook.py --check
 ```

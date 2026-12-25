@@ -23,7 +23,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/scan_runners.py --all --json > /tmp/one_hour_pre_or_rows.json && cat /tmp/one_hour_pre_or_rows.json"
+        "command": "python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/scan_runners.py --all --json > /tmp/one_hour_pre_or_rows.json && cat /tmp/one_hour_pre_or_rows.json"
       },
       "id": "10000001-0000-4000-8000-000000000002",
       "name": "Run Pre-ORB Runner Scan",
@@ -49,7 +49,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-scan --rows-file /tmp/one_hour_pre_or_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'pre_or_scan', has_candidates: $('Parse Pre-ORB Preview').item.json.hasRunners, parse_error: $('Parse Pre-ORB Preview').item.json.parseError, stderr: $('Parse Pre-ORB Preview').item.json.stderr, summary: $('Parse Pre-ORB Preview').item.json.previewSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-scan --rows-file /tmp/one_hour_pre_or_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'pre_or_scan', has_candidates: $('Parse Pre-ORB Preview').item.json.hasRunners, parse_error: $('Parse Pre-ORB Preview').item.json.parseError, stderr: $('Parse Pre-ORB Preview').item.json.stderr, summary: $('Parse Pre-ORB Preview').item.json.previewSummary }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000004",
       "name": "Log Pre-ORB Scan",
@@ -105,7 +105,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/scan_runners.py --all --json > /tmp/one_hour_orb_rows.json && cat /tmp/one_hour_orb_rows.json"
+        "command": "python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/scan_runners.py --all --json > /tmp/one_hour_orb_rows.json && cat /tmp/one_hour_orb_rows.json"
       },
       "id": "10000001-0000-4000-8000-000000000007",
       "name": "Run 1-Hour Runner Scan",
@@ -131,7 +131,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-scan --rows-file /tmp/one_hour_orb_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: $('Parse Runner Candidates').item.json.hasQualified, parse_error: $('Parse Runner Candidates').item.json.parseError, stderr: $('Parse Runner Candidates').item.json.stderr, summary: $('Parse Runner Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-scan --rows-file /tmp/one_hour_orb_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: $('Parse Runner Candidates').item.json.hasQualified, parse_error: $('Parse Runner Candidates').item.json.parseError, stderr: $('Parse Runner Candidates').item.json.stderr, summary: $('Parse Runner Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000009",
       "name": "Log ORB Scan",
@@ -283,7 +283,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: $('Parse Runner Candidates').item.json.hasQualified, evaluated_tickers: $('Parse AI Selection').item.json.evaluatedTickers, ai_output: $('AI Flag & Catalyst Sanity Check (Optional)').isExecuted ? $('Parse AI Selection').item.json.aiOutput : '' }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: $('Parse Runner Candidates').item.json.hasQualified, evaluated_tickers: $('Parse AI Selection').item.json.evaluatedTickers, ai_output: $('AI Flag & Catalyst Sanity Check (Optional)').isExecuted ? $('Parse AI Selection').item.json.aiOutput : '' }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000016",
       "name": "Log AI Evaluation",
@@ -297,7 +297,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/place_oto_order.py {{ $('Parse AI Selection').item.json.selectedTicker }} --hod-15m {{ $('Parse AI Selection').item.json.hod15m }} --pullback-low {{ $('Parse AI Selection').item.json.pullbackLow }} {{ $('Parse AI Selection').item.json.hasNextResistance ? ('--next-resistance ' + $('Parse AI Selection').item.json.nextResistance) : '' }} --execute --json"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/place_oto_order.py {{ $('Parse AI Selection').item.json.selectedTicker }} --hod-15m {{ $('Parse AI Selection').item.json.hod15m }} --pullback-low {{ $('Parse AI Selection').item.json.pullbackLow }} {{ $('Parse AI Selection').item.json.hasNextResistance ? ('--next-resistance ' + $('Parse AI Selection').item.json.nextResistance) : '' }} --execute --json"
       },
       "id": "10000001-0000-4000-8000-000000000017",
       "name": "Place Stop-Limit OTO Order",
@@ -344,7 +344,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py register-trade --payload-b64 {{ JSON.stringify(Object.assign({ execution_id: $execution.id, pass_type: 'orb_entry', hod_15m: $('Parse AI Selection').item.json.hod15m }, JSON.parse(($('Place Stop-Limit OTO Order').item.json.stdout || '{}').trim()))).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py register-trade --payload-b64 {{ JSON.stringify(Object.assign({ execution_id: $execution.id, pass_type: 'orb_entry', hod_15m: $('Parse AI Selection').item.json.hod15m }, JSON.parse(($('Place Stop-Limit OTO Order').item.json.stdout || '{}').trim()))).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000019",
       "name": "Register Trade in SQLite",
@@ -381,7 +381,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_actionable: true, ticker: $('Parse AI Selection').item.json.selectedTicker, executed: !$('Place Stop-Limit OTO Order').item.json.error && ($('Place Stop-Limit OTO Order').item.json.exitCode === undefined || $('Place Stop-Limit OTO Order').item.json.exitCode === 0) && String($('Place Stop-Limit OTO Order').item.json.stdout || '').includes('\"executed\": true'), status: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"status\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_id: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"order_id\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_detail: $('Place Stop-Limit OTO Order').item.json.stdout || '', error_detail: $('Place Stop-Limit OTO Order').item.json.stderr || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || '', telegram_node: 'Send Entry & OTO Summary (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_actionable: true, ticker: $('Parse AI Selection').item.json.selectedTicker, executed: !$('Place Stop-Limit OTO Order').item.json.error && ($('Place Stop-Limit OTO Order').item.json.exitCode === undefined || $('Place Stop-Limit OTO Order').item.json.exitCode === 0) && String($('Place Stop-Limit OTO Order').item.json.stdout || '').includes('\"executed\": true'), status: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"status\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_id: (String($('Place Stop-Limit OTO Order').item.json.stdout || '').match(/\"order_id\":\\s*\"([^\"]+)\"/) || [])[1] || '', order_detail: $('Place Stop-Limit OTO Order').item.json.stdout || '', error_detail: $('Place Stop-Limit OTO Order').item.json.stderr || ($('Place Stop-Limit OTO Order').item.json.error && $('Place Stop-Limit OTO Order').item.json.error.message) || '', telegram_node: 'Send Entry & OTO Summary (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000021",
       "name": "Log Order & Telegram",
@@ -418,7 +418,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: true, evaluated_tickers: $('Parse AI Selection').item.json.evaluatedTickers, ai_output: $('AI Flag & Catalyst Sanity Check (Optional)').isExecuted ? $('Parse AI Selection').item.json.aiOutput : '', telegram_node: 'Send AI Discarded Alert (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: true, evaluated_tickers: $('Parse AI Selection').item.json.evaluatedTickers, ai_output: $('AI Flag & Catalyst Sanity Check (Optional)').isExecuted ? $('Parse AI Selection').item.json.aiOutput : '', telegram_node: 'Send AI Discarded Alert (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse AI Selection').item.json.telegramMessage }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000023",
       "name": "Log AI Discard Telegram",
@@ -455,7 +455,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: false, telegram_node: 'Send No Qualified Setups (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Runner Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'orb_entry', has_candidates: false, telegram_node: 'Send No Qualified Setups (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Runner Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000025",
       "name": "Log No Setup Alert",
@@ -493,7 +493,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/manage_position.py --execute --json"
+        "command": "python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/manage_position.py --execute --json"
       },
       "id": "10000001-0000-4000-8000-000000000027",
       "name": "Manage Positions",
@@ -575,7 +575,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-manage --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'manage_loop', execute: $('Parse Management Actions').item.json.execute, actions: $('Parse Management Actions').item.json.actions, unchanged: $('Parse Management Actions').item.json.unchanged, skipped: $('Parse Management Actions').item.json.skipped, errors: $('Parse Management Actions').item.json.errors, parse_error: $('Parse Management Actions').item.json.parseError, stderr: $('Parse Management Actions').item.json.stderr, summary: $('Parse Management Actions').item.json.summary, telegram_node: $('Parse Management Actions').item.json.hasUpdates ? 'Send Stop Update (Telegram)' : '', telegram_status: $('Parse Management Actions').item.json.hasUpdates ? ($input.first().json.error ? 'error' : 'success') : '', telegram_message: $('Parse Management Actions').item.json.hasUpdates ? $('Parse Management Actions').item.json.telegramMessage : '' }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-manage --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, pass_type: 'manage_loop', execute: $('Parse Management Actions').item.json.execute, actions: $('Parse Management Actions').item.json.actions, unchanged: $('Parse Management Actions').item.json.unchanged, skipped: $('Parse Management Actions').item.json.skipped, errors: $('Parse Management Actions').item.json.errors, parse_error: $('Parse Management Actions').item.json.parseError, stderr: $('Parse Management Actions').item.json.stderr, summary: $('Parse Management Actions').item.json.summary, telegram_node: $('Parse Management Actions').item.json.hasUpdates ? 'Send Stop Update (Telegram)' : '', telegram_status: $('Parse Management Actions').item.json.hasUpdates ? ($input.first().json.error ? 'error' : 'success') : '', telegram_message: $('Parse Management Actions').item.json.hasUpdates ? $('Parse Management Actions').item.json.telegramMessage : '' }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000031",
       "name": "Log Manage Tick",
@@ -600,7 +600,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py log-error --payload-b64 {{ JSON.stringify({ execution_id: ($json.execution && $json.execution.id) || $execution.id, node_name: ($json.execution && $json.execution.lastNodeExecuted) || 'Unknown Node', error_message: ($json.execution && $json.execution.error && $json.execution.error.message) || 'Unknown workflow error' }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py log-error --payload-b64 {{ JSON.stringify({ execution_id: ($json.execution && $json.execution.id) || $execution.id, node_name: ($json.execution && $json.execution.lastNodeExecuted) || 'Unknown Node', error_message: ($json.execution && $json.execution.error && $json.execution.error.message) || 'Unknown workflow error' }).base64Encode() }}"
       },
       "id": "10000001-0000-4000-8000-000000000033",
       "name": "Log Workflow Error",

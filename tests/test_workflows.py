@@ -6,8 +6,8 @@ import unittest
 
 class TestWorkflows(unittest.TestCase):
     WORKFLOW_FILES = [
-        ("n8n/Aziz_Stock_Screener.json", False),
-        ("n8n/aziz-screener-workflow.json", True),
+        ("n8n/aziz/Aziz_Stock_Screener.json", False),
+        ("n8n/aziz/aziz-screener-workflow.json", True),
     ]
 
     def test_workflows_have_logging_all_flag_error_trigger_and_clean_chat_id(self):
@@ -177,7 +177,7 @@ class TestWorkflows(unittest.TestCase):
         if not node_bin:
             self.skipTest("node binary not available")
 
-        with open("n8n/Aziz_Stock_Screener.json", "r", encoding="utf-8") as fh:
+        with open("n8n/aziz/Aziz_Stock_Screener.json", "r", encoding="utf-8") as fh:
             wf = json.load(fh)
         nodes_by_name = {n["name"]: n for n in wf["nodes"]}
         pm_js = nodes_by_name["Parse Pre-Market Candidates"]["parameters"]["jsCode"]
@@ -254,7 +254,7 @@ assert.strictEqual(capRes.watchlistTickers, 'NVDA ON AI BRK.B');
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
     def test_n8n_readme_bypass_does_not_instruct_deleting_ai_node(self):
-        with open("n8n/README.md", "r", encoding="utf-8") as fh:
+        with open("n8n/aziz/README.md", "r", encoding="utf-8") as fh:
             readme = fh.read()
         self.assertNotIn("Delete (or disconnect) `AI Catalyst Evaluator (Optional)`", readme)
         self.assertIn("`Parse AI Watchlist`", readme)

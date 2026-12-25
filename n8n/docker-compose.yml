@@ -8,20 +8,25 @@ services:
     ports:
       - "5678:5678"
     environment:
-      - GENERIC_TIMEZONE=Africa/Tunis
-      - TZ=Africa/Tunis
+      - GENERIC_TIMEZONE=America/New_York
+      - TZ=America/New_York
       - N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true
       - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
       - NODES_EXCLUDE=[]
       - ALPACA_API_KEY=${ALPACA_API_KEY:-}
       - ALPACA_SECRET_KEY=${ALPACA_SECRET_KEY:-}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
       - TELEGRAM_CREDENTIAL_ID=${TELEGRAM_CREDENTIAL_ID:-}
+      - AZIZ_DB_PATH=/workspace/logs/aziz/screener_logs.db
+      - ONE_HOUR_DB_PATH=/workspace/logs/one-hour-trade/one_hour_logs.db
       - N8N_SECURE_COOKIE=false
     volumes:
       - n8n_data:/home/node/.n8n
-      - ${SCREENER_PATH:-.}:/workspace/aziz-stock-screener
-      - ./logs:/workspace/logs:rw
+      - ${SCREENER_PATH:-..}:/workspace/aziz-stock-screener
+      - ./aziz/logs:/workspace/logs/aziz:rw
+      - ./one-hour-trade/logs:/workspace/logs/one-hour-trade:rw
+      - ./fbpa-swing/logs:/workspace/logs/fbpa-swing:rw
     depends_on:
       - searxng
     healthcheck:
@@ -40,14 +45,36 @@ services:
       - "5680:5680"
     environment:
       - TZ=America/New_York
-      - LOG_DB_PATH=/workspace/logs/screener_logs.db
+      - LOG_DB_PATH=/workspace/logs/aziz/screener_logs.db
       - PORT=5680
     volumes:
-      - ./ui:/app:ro
-      - ./logs:/workspace/logs:rw
+      - ./aziz/ui:/app:ro
+      - ./aziz/logs:/workspace/logs/aziz:rw
     command: ["python3", "/app/server.py"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5680/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  one-hour-ui:
+    image: python:3.12-alpine
+    container_name: one-hour-trade-ui
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "5681:5681"
+    environment:
+      - TZ=America/New_York
+      - LOG_DB_PATH=/workspace/logs/one-hour-trade/one_hour_logs.db
+      - PORT=5681
+    volumes:
+      - ./one-hour-trade/ui:/app:ro
+      - ./one-hour-trade/logs:/workspace/logs/one-hour-trade:rw
+    command: ["python3", "/app/server.py"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5681/health"]
       interval: 30s
       timeout: 10s
       retries: 5

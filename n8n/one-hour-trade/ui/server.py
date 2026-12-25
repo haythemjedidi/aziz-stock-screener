@@ -4,7 +4,7 @@ Lightweight SQLite Log & Active Trades Dashboard for The 1-Hour Trade Pipeline.
 
 Serves a filterable HTML dashboard (form + checkboxes by pass, node status,
 qualification status, scan match, outcome, trade state, and ticker) directly
-from `/workspace/logs/one_hour_logs.db` using Python 3 stdlib only.
+from `/workspace/logs/one-hour-trade/one_hour_logs.db` using Python 3 stdlib only.
 """
 
 import html
@@ -14,7 +14,7 @@ import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-DEFAULT_DB_PATH = "/workspace/logs/one_hour_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/one-hour-trade/one_hour_logs.db"
 DEFAULT_PORT = 5681
 
 PASS_TYPES = ["pre_or_scan", "orb_entry", "manage_loop", "error"]
@@ -757,7 +757,7 @@ def create_server(db_path: str, port: int) -> ThreadingHTTPServer:
 
 
 def main() -> None:
-    db_path = os.environ.get("LOG_DB_PATH", DEFAULT_DB_PATH)
+    db_path = os.environ.get("ONE_HOUR_DB_PATH") or os.environ.get("LOG_DB_PATH") or DEFAULT_DB_PATH
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     server = create_server(db_path, port)
     print(f"1-Hour Trade UI listening on http://0.0.0.0:{port} (db={db_path})", flush=True)

@@ -5,8 +5,8 @@ import unittest
 import unittest.mock
 from urllib.request import urlopen
 
-from scripts.log_run import handle_event, init_db
-from n8n.ui.server import create_app_handler, parse_filters, query_dashboard, render_page
+from n8n.aziz.scripts.log_run import handle_event, init_db
+from n8n.aziz.ui.server import create_app_handler, parse_filters, query_dashboard, render_page
 from http.server import ThreadingHTTPServer
 
 
@@ -169,7 +169,7 @@ class TestLogUI(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            with unittest.mock.patch("n8n.ui.server.open_db", side_effect=AssertionError("open_db called on GET")):
+            with unittest.mock.patch("n8n.aziz.ui.server.open_db", side_effect=AssertionError("open_db called on GET")):
                 with urlopen(f"http://127.0.0.1:{srv.server_address[1]}/") as resp:
                     self.assertEqual(resp.status, 200)
                     body = resp.read().decode("utf-8")

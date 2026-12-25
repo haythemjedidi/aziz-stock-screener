@@ -18,7 +18,7 @@ from alpaca.trading.enums import OrderSide, OrderStatus, OrderType, TimeInForce
 from alpaca.trading.requests import MarketOrderRequest, ReplaceOrderRequest, StopOrderRequest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_MANAGE_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "manage_position.py")
+_MANAGE_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "manage_position.py")
 _ET = ZoneInfo("America/New_York")
 
 

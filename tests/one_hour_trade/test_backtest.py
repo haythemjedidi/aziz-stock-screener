@@ -18,7 +18,7 @@ from alpaca.data.timeframe import TimeFrameUnit
 
 ET_TZ = ZoneInfo("America/New_York")
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-ONE_HOUR_SCRIPTS = os.path.join(REPO_ROOT, "n8n-1-hour-trade", "scripts")
+ONE_HOUR_SCRIPTS = os.path.join(REPO_ROOT, "n8n", "one-hour-trade", "scripts")
 
 
 def _load_mod(filename: str, alias: str):
@@ -608,9 +608,134 @@ class TestBacktestOrchestrator(unittest.TestCase):
         self.assertEqual(mock_rb.call_args.kwargs["max_open_positions"], 1)
 
 
+class TestBacktestAI(unittest.TestCase):
+    def setUp(self):
+        self.bt = _load_mod("backtest.py", "one_hour_backtest")
+
+    def test_evaluate_with_deepseek_uses_strict_veto_prompt_and_supports_discard_all(self):
+        captured = {}
+
+        class _FakeResp:
+            def __init__(self, payload: dict):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=120):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "NONE\n\nDiscarded:\n- XRPNW: warrant ticker\n- FTFT: low RVOL + excessive stop"
+                            }
+                        }
+                    ]
+                }
+            )
+
+        candidates = [
+            {"Ticker": "XRPNW", "Scan Match": "SECONDARY (+6%)", "TOD RVOL": 3.78},
+            {"Ticker": "FTFT", "Scan Match": "SECONDARY (+6%)", "TOD RVOL": 3.27},
+        ]
+        with patch.object(self.bt.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            decisions, ai_text = self.bt.evaluate_with_deepseek(candidates, api_key="test-key")
+
+        sys_prompt = captured["body"]["messages"][0]["content"]
+        self.assertIn("dilution", sys_prompt.lower())
+        self.assertIn("warrant", sys_prompt.lower())
+        self.assertIn("risk/share", sys_prompt.lower())
+        self.assertIn("NONE", sys_prompt)
+        self.assertIn("Discarded:", sys_prompt)
+        self.assertEqual(decisions["XRPNW"][0], "discarded")
+        self.assertEqual(decisions["FTFT"][0], "discarded")
+        self.assertIn("Discarded:", ai_text)
+
+    def test_run_backtest_use_ai_skips_trade_when_all_candidates_discarded(self):
+        day1 = date(2026, 12, 22)
+        w_aaa, d_aaa = _clean_daily_and_weekly(day1, resistance_high=7.00)
+        full_d_aaa = pd.concat([
+            d_aaa,
+            pd.DataFrame(
+                [(4.95, 5.80, 4.85, 5.60, 200_000)],
+                columns=["open", "high", "low", "close", "volume"],
+                index=pd.DatetimeIndex([pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ)], name="timestamp"),
+            ),
+        ])
+        spy_d = pd.DataFrame(
+            [(500.0, 502.0, 499.0, 501.0, 1_000_000)],
+            columns=["open", "high", "low", "close", "volume"],
+            index=pd.DatetimeIndex([pd.Timestamp("2026-12-22 00:00:00", tz=ET_TZ)], name="timestamp"),
+        )
+        rows = [("2026-12-21 09:35:00", 4.70, 4.75, 4.65, 4.72, 1_000)]
+        for m in range(30, 45):
+            hi = 5.15 if m == 36 else 5.13
+            lo = 4.85 if m == 41 else 4.92
+            cl = 5.11 if m == 44 else 5.00
+            rows.append((f"2026-12-22 09:{m:02d}:00", 4.98, hi, lo, cl, 3_000))
+        rows.append(("2026-12-22 09:45:00", 5.10, 5.35, 5.08, 5.33, 15_000))
+        min_aaa = _bars_df(rows)
+
+        def _multi(sym, df):
+            t = df.copy()
+            t.index = pd.MultiIndex.from_product([[sym], t.index], names=["symbol", "timestamp"])
+            return t
+
+        trading_client = MagicMock()
+        trading_client.get_all_assets.return_value = [
+            SimpleNamespace(symbol="AAA", exchange="NASDAQ", tradable=True, status="active", asset_class="us_equity"),
+        ]
+        data_client = MagicMock()
+
+        def _get_bars(req):
+            syms = list(req.symbol_or_symbols)
+            if req.timeframe.unit == TimeFrameUnit.Day:
+                return SimpleNamespace(df=_multi("SPY", spy_d) if syms == ["SPY"] else _multi("AAA", full_d_aaa))
+            if req.timeframe.unit == TimeFrameUnit.Week:
+                return SimpleNamespace(df=_multi("AAA", w_aaa))
+            if req.timeframe.unit == TimeFrameUnit.Minute:
+                start_ts = pd.Timestamp(req.start)
+                end_ts = pd.Timestamp(req.end)
+                start_ts = start_ts.tz_localize("UTC").tz_convert(ET_TZ) if start_ts.tzinfo is None else start_ts.tz_convert(ET_TZ)
+                end_ts = end_ts.tz_localize("UTC").tz_convert(ET_TZ) if end_ts.tzinfo is None else end_ts.tz_convert(ET_TZ)
+                sub = min_aaa[(min_aaa.index >= start_ts) & (min_aaa.index <= end_ts)]
+                return SimpleNamespace(df=_multi("AAA", sub))
+            raise AssertionError(f"Unexpected timeframe {req.timeframe}")
+
+        data_client.get_stock_bars.side_effect = _get_bars
+
+        with patch.object(
+            self.bt,
+            "evaluate_with_deepseek",
+            return_value=({"AAA": ("discarded", "weak catalyst")}, "NONE\n\nDiscarded:\n- AAA: weak catalyst"),
+        ):
+            res = self.bt.run_backtest(
+                trading_client=trading_client,
+                data_client=data_client,
+                news_client=None,
+                start_date=day1,
+                end_date=day1,
+                feed=self.bt.DataFeed.SIP,
+                starting_equity=10_000.0,
+                use_ai=True,
+                deepseek_api_key="test-key",
+            )
+        self.assertEqual(res["trades"], [])
+        self.assertEqual(res["summary"]["signals"], 0)
+        self.assertEqual(res["summary"]["ending_equity"], 10_000.0)
+
+
 class TestBacktestDocs(unittest.TestCase):
     def test_readme_documents_backtest_cli_and_no_emojis(self):
-        readme_path = os.path.join(REPO_ROOT, "n8n-1-hour-trade", "README.md")
+        readme_path = os.path.join(REPO_ROOT, "n8n", "one-hour-trade", "README.md")
         with open(readme_path, "r", encoding="utf-8") as fh:
             readme_text = fh.read()
 
@@ -619,8 +744,8 @@ class TestBacktestDocs(unittest.TestCase):
             self.assertIn(token, readme_text)
 
         for rel in (
-            os.path.join("n8n-1-hour-trade", "scripts", "backtest.py"),
-            os.path.join("n8n-1-hour-trade", "README.md"),
+            os.path.join("n8n", "one-hour-trade", "scripts", "backtest.py"),
+            os.path.join("n8n", "one-hour-trade", "README.md"),
             os.path.join("tests", "one_hour_trade", "test_backtest.py"),
         ):
             with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as fh:

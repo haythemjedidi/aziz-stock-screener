@@ -11,7 +11,7 @@ from urllib.error import URLError
 
 def _load_scan_gappers():
     if importlib.util.find_spec("alpaca") is not None and importlib.util.find_spec("pandas") is not None:
-        import scripts.scan_gappers as sg
+        import n8n.aziz.scripts.scan_gappers as sg
 
         return sg
 
@@ -64,7 +64,7 @@ def _load_scan_gappers():
         fake_modules["alpaca.data.enums"].DataFeed.IEX.value = "iex"
 
     with patch.dict(sys.modules, fake_modules):
-        import scripts.scan_gappers as sg
+        import n8n.aziz.scripts.scan_gappers as sg
 
         return sg
 

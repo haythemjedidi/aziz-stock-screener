@@ -6,18 +6,18 @@ An `agentskills.io`-compatible agent skill and toolkit for screening US equities
 
 ```text
 aziz-stock-screener/
-├── SKILL.md                  # Agent skill instructions and workflow
-├── requirements.txt          # Python dependencies (alpaca-py, pandas, tabulate)
+├── SKILL.md                      # Agent skill instructions and workflow
+├── requirements.txt              # Python dependencies (alpaca-py, pandas, tabulate)
 ├── .claude-plugin/
-│   └── plugin.json           # Claude Code / Antigravity plugin manifest
-├── n8n/
-│   ├── Aziz_Stock_Screener.json  # Self-hosted n8n workflow (Telegram + optional AI/SearXNG)
-│   ├── docker-compose.yml           # SearXNG container setup
-│   ├── README.md                    # n8n & SearXNG setup instructions
-│   └── searxng/                     # SearXNG Dockerfile + settings.yml
-└── scripts/
-    ├── scan_gappers.py       # Quantitative + 72h Benzinga news screener
-    └── place_order.py        # Paper-trading bracket order helper (dry-run default)
+│   └── plugin.json               # Claude Code / Antigravity plugin manifest
+└── n8n/
+    ├── docker-compose.yml        # Unified stack: n8n (5678), SearXNG (8080), screener-ui (5680), one-hour-ui (5681)
+    ├── n8n.Dockerfile            # Shared n8n image with python3, alpaca-py, pandas, tabulate
+    ├── searxng/                  # Shared SearXNG container config
+    ├── README.md                 # Shared Compose stack overview
+    ├── aziz/                     # Andrew Aziz Stocks-in-Play pipeline (workflow, scripts, ui, logs)
+    ├── one-hour-trade/           # The 1-Hour Trade High Volume Runner pipeline (workflow, scripts, ui, logs, Colab)
+    └── fbpa-swing/               # FBPA Daily/Multi-Day Swing backtester (scripts, docs)
 ```
 
 ## Prerequisites
@@ -70,26 +70,26 @@ Clone or symlink into `~/.gemini/config/skills/aziz-stock-screener` (global) or 
 Scan the market (defaults to `--feed iex`, `--risk-pct 2.0`, live Alpaca equity; short setups and SPUS-only filtering are disabled by default unless `--allow-short` or `--spus` are passed):
 
 ```bash
-python3 scripts/scan_gappers.py
-python3 scripts/scan_gappers.py --spus
-python3 scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json --allow-short
+python3 n8n/aziz/scripts/scan_gappers.py
+python3 n8n/aziz/scripts/scan_gappers.py --spus
+python3 n8n/aziz/scripts/scan_gappers.py AAPL NVDA --feed sip --risk-pct 1.0 --equity 25000 --json --allow-short
 ```
 
-For scheduled 24/7 automation with Telegram alerts and an optional AI Agent + SearXNG web-search fallback, see [n8n/README.md](n8n/README.md).
+For scheduled 24/7 automation with Telegram alerts and an optional AI Agent + SearXNG web-search fallback, see [n8n/README.md](n8n/README.md) and [n8n/aziz/README.md](n8n/aziz/README.md).
 
 Preview a paper-trading bracket order (dry-run by default; pass `--execute` to submit to Alpaca Paper Trading, and `--allow-short` for short orders):
 
 ```bash
-python3 scripts/place_order.py SOFI long --stop 19.70
-python3 scripts/place_order.py SOFI long --stop 19.70 --execute
-python3 scripts/place_order.py SOFI short --stop 20.30 --allow-short
+python3 n8n/aziz/scripts/place_order.py SOFI long --stop 19.70
+python3 n8n/aziz/scripts/place_order.py SOFI long --stop 19.70 --execute
+python3 n8n/aziz/scripts/place_order.py SOFI short --stop 20.30 --allow-short
 ```
 
-Backtest the two-pass pipeline over historical trading days (defaults to `--strategy aziz` with 5m ORB + VWAP confirmation, structural stop floor + `2R <= ATR`, and 50/25/25 break-even scaling, `--feed sip`, `--no-spus`, `--no-allow-short`, `--no-use-ai`; pass `--strategy legacy` for the older 09:35 limit-bracket model; streams live progress to `stderr` and writes a debug `.log` file to `/workspace/logs` or `n8n/logs` unless `--no-log-file` is passed; requires `DEEPSEEK_API_KEY` when `--use-ai` is passed):
+Backtest the two-pass pipeline over historical trading days (defaults to `--strategy aziz` with 5m ORB + VWAP confirmation, structural stop floor + `2R <= ATR`, and 50/25/25 break-even scaling, `--feed sip`, `--no-spus`, `--no-allow-short`, `--no-use-ai`; pass `--strategy legacy` for the older 09:35 limit-bracket model; streams live progress to `stderr` and writes a debug `.log` file to `/workspace/logs/aziz` or `n8n/aziz/logs` unless `--no-log-file` is passed; requires `DEEPSEEK_API_KEY` when `--use-ai` is passed):
 
 ```bash
-python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18
-python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --strategy legacy
-python3 scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --spus --allow-short --use-ai --csv backtest.csv --log-file n8n/logs/spus_run.log
-python3 scripts/backtest.py --start 2026-12-01 --end 2026-12-18 --no-spus --no-allow-short --no-use-ai --db /tmp/backtest_logs.db --json --quiet
+python3 n8n/aziz/scripts/backtest.py --start 2026-11-01 --end 2026-12-18
+python3 n8n/aziz/scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --strategy legacy
+python3 n8n/aziz/scripts/backtest.py --start 2026-11-01 --end 2026-12-18 --spus --allow-short --use-ai --csv backtest.csv --log-file n8n/aziz/logs/spus_run.log
+python3 n8n/aziz/scripts/backtest.py --start 2026-12-01 --end 2026-12-18 --no-spus --no-allow-short --no-use-ai --db /tmp/backtest_logs.db --json --quiet
 ```

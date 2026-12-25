@@ -23,7 +23,7 @@
     },
     {
       "parameters": {
-        "command": "python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py --all --json > /tmp/aziz_premarket_rows.json && cat /tmp/aziz_premarket_rows.json"
+        "command": "python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/scan_gappers.py --all --json > /tmp/aziz_premarket_rows.json && cat /tmp/aziz_premarket_rows.json"
       },
       "id": "ff63db07-9360-4268-b622-d9fde3d842d9",
       "name": "Run Pre-Market Scan",
@@ -140,8 +140,8 @@
       ],
       "credentials": {
         "searXngApi": {
-          "id": "REPLACE_WITH_SEARXNG_CREDENTIAL_ID",
-          "name": "SearXNG Account"
+          "id": "6xdentzS0RqR1ONw",
+          "name": "SearXNG account"
         }
       }
     },
@@ -162,8 +162,8 @@
       "webhookId": "0ea8c0a1-c223-4338-984a-aedd677ef772",
       "credentials": {
         "telegramApi": {
-          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
-          "name": "Telegram Account"
+          "id": "j5HgRZuKmMGrbQsx",
+          "name": "Telegram account"
         }
       }
     },
@@ -189,7 +189,7 @@
     },
     {
       "parameters": {
-        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /workspace/aziz-stock-screener/scripts/scan_gappers.py $TICKERS --all --json > /tmp/aziz_open_rows.json && cat /tmp/aziz_open_rows.json; else echo \"[]\" > /tmp/aziz_open_rows.json && echo \"[]\"; fi"
+        "command": "TICKERS=$(cat /tmp/aziz_watchlist.txt 2>/dev/null); if [ -n \"$TICKERS\" ]; then python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/scan_gappers.py $TICKERS --all --json > /tmp/aziz_open_rows.json && cat /tmp/aziz_open_rows.json; else echo \"[]\" > /tmp/aziz_open_rows.json && echo \"[]\"; fi"
       },
       "id": "8e64abed-6cda-4c04-9041-257881ee4b19",
       "name": "Refresh Finalists (5m OR & ATR Check)",
@@ -248,7 +248,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/place_order.py --execute {{ $('Evaluate 9:35 Setups').item.json.topTicker }} {{ $('Evaluate 9:35 Setups').item.json.topSide }} --stop {{ $('Evaluate 9:35 Setups').item.json.topStop }} {{ $('Evaluate 9:35 Setups').item.json.topSide === 'short' ? '--allow-short' : '' }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/place_order.py --execute {{ $('Evaluate 9:35 Setups').item.json.topTicker }} {{ $('Evaluate 9:35 Setups').item.json.topSide }} --stop {{ $('Evaluate 9:35 Setups').item.json.topStop }} {{ $('Evaluate 9:35 Setups').item.json.topSide === 'short' ? '--allow-short' : '' }}"
       },
       "id": "87890d82-a22e-4421-ad85-f42005c34187",
       "name": "Execute Paper Bracket Order",
@@ -276,8 +276,8 @@
       "webhookId": "8f291d3c-135d-4dde-bab0-e73888625d10",
       "credentials": {
         "telegramApi": {
-          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
-          "name": "Telegram Account"
+          "id": "j5HgRZuKmMGrbQsx",
+          "name": "Telegram account"
         }
       }
     },
@@ -296,8 +296,8 @@
       "name": "DeepSeek Chat Model",
       "credentials": {
         "deepSeekApi": {
-          "id": "REPLACE_WITH_DEEPSEEK_CREDENTIAL_ID",
-          "name": "DeepSeek Account"
+          "id": "KP3IHLOtOCQk08GS",
+          "name": "DeepSeek account"
         }
       }
     },
@@ -318,8 +318,8 @@
       "webhookId": "f7c83664-d677-4c23-b8a6-8cfc08cd2761",
       "credentials": {
         "telegramApi": {
-          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
-          "name": "Telegram Account"
+          "id": "j5HgRZuKmMGrbQsx",
+          "name": "Telegram account"
         }
       }
     },
@@ -340,14 +340,14 @@
       "webhookId": "e0649019-d015-4540-b105-0370d8c539fe",
       "credentials": {
         "telegramApi": {
-          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
-          "name": "Telegram Account"
+          "id": "j5HgRZuKmMGrbQsx",
+          "name": "Telegram account"
         }
       }
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-premarket --rows-file /tmp/aziz_premarket_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, parse_error: $('Parse Pre-Market Candidates').item.json.parseError, stderr: $('Parse Pre-Market Candidates').item.json.stderr, summary: $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-premarket --rows-file /tmp/aziz_premarket_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, parse_error: $('Parse Pre-Market Candidates').item.json.parseError, stderr: $('Parse Pre-Market Candidates').item.json.stderr, summary: $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000001",
       "name": "Log Pre-Market",
@@ -361,7 +361,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.watchlistTickers : '', evaluated_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.evaluatedTickers : [], ai_output: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? $('Parse AI Watchlist').item.json.aiOutput : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.telegramMessage : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-ai --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_candidates: $('Parse Pre-Market Candidates').item.json.hasCandidates, watchlist_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.watchlistTickers : '', evaluated_tickers: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.evaluatedTickers : [], ai_output: ($('Parse Pre-Market Candidates').item.json.hasCandidates && $('AI Catalyst Evaluator (Optional)').isExecuted) ? $('Parse AI Watchlist').item.json.aiOutput : '', telegram_node: $('Parse Pre-Market Candidates').item.json.hasCandidates ? 'Send Pre-Market Watchlist (Telegram)' : 'Send No Pre-Market Watchlist (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Pre-Market Candidates').item.json.hasCandidates ? $('Parse AI Watchlist').item.json.telegramMessage : $('Parse Pre-Market Candidates').item.json.deterministicSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000002",
       "name": "Log AI & Pre-Market Telegram",
@@ -375,7 +375,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-open --rows-file /tmp/aziz_open_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, top_ticker: $('Evaluate 9:35 Setups').item.json.topTicker, parse_error: $('Evaluate 9:35 Setups').item.json.parseError, stderr: $('Evaluate 9:35 Setups').item.json.stderr, summary: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-open --rows-file /tmp/aziz_open_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, top_ticker: $('Evaluate 9:35 Setups').item.json.topTicker, parse_error: $('Evaluate 9:35 Setups').item.json.parseError, stderr: $('Evaluate 9:35 Setups').item.json.stderr, summary: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000003",
       "name": "Log 9:35 Refresh",
@@ -389,7 +389,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, ticker: $('Evaluate 9:35 Setups').item.json.topTicker, order_detail: $('Evaluate 9:35 Setups').item.json.hasActionable ? ($('Execute Paper Bracket Order').item.json.stdout || '') : '', error_detail: $('Evaluate 9:35 Setups').item.json.hasActionable ? ($('Execute Paper Bracket Order').item.json.stderr || '') : '', telegram_node: $('Evaluate 9:35 Setups').item.json.hasActionable ? 'Send 9:35 Setup & Execution (Telegram)' : 'Send No Actionable Setup Found', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-order --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, has_actionable: $('Evaluate 9:35 Setups').item.json.hasActionable, ticker: $('Evaluate 9:35 Setups').item.json.topTicker, order_detail: $('Evaluate 9:35 Setups').item.json.hasActionable ? ($('Execute Paper Bracket Order').item.json.stdout || '') : '', error_detail: $('Evaluate 9:35 Setups').item.json.hasActionable ? ($('Execute Paper Bracket Order').item.json.stderr || '') : '', telegram_node: $('Evaluate 9:35 Setups').item.json.hasActionable ? 'Send 9:35 Setup & Execution (Telegram)' : 'Send No Actionable Setup Found', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Evaluate 9:35 Setups').item.json.openSummary }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000004",
       "name": "Log 9:35 Order & Telegram",
@@ -414,7 +414,7 @@
     },
     {
       "parameters": {
-        "command": "=python3 /workspace/aziz-stock-screener/scripts/log_run.py log-error --payload-b64 {{ JSON.stringify({ execution_id: ($json.execution && $json.execution.id) || $execution.id, node_name: ($json.execution && $json.execution.lastNodeExecuted) || 'Unknown Node', error_message: ($json.execution && $json.execution.error && $json.execution.error.message) || 'Unknown workflow error' }).base64Encode() }}"
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-error --payload-b64 {{ JSON.stringify({ execution_id: ($json.execution && $json.execution.id) || $execution.id, node_name: ($json.execution && $json.execution.lastNodeExecuted) || 'Unknown Node', error_message: ($json.execution && $json.execution.error && $json.execution.error.message) || 'Unknown workflow error' }).base64Encode() }}"
       },
       "id": "b1a10001-0000-4000-8000-000000000006",
       "name": "Log Workflow Error",
@@ -675,12 +675,12 @@
       ]
     }
   },
-  "active": false,
+  "active": true,
   "settings": {
     "executionOrder": "v1",
     "binaryMode": "separate",
     "timezone": "America/New_York",
-    "errorWorkflow": "REPLACE_WITH_WORKFLOW_ID"
+    "errorWorkflow": "u0tVN2Yu1Ifjf47F"
   },
   "versionId": "81454f7a-88c1-4dd0-a601-1bb7c632d149",
   "meta": {
@@ -688,6 +688,6 @@
     "instanceId": "6079d95b0a4efbc7ba569d3f62dad2b65e6cafdefb95823d701862109155390b"
   },
   "nodeGroups": [],
-  "id": "REPLACE_WITH_WORKFLOW_ID",
+  "id": "u0tVN2Yu1Ifjf47F",
   "tags": []
 }

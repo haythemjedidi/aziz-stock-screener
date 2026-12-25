@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from alpaca.data.enums import DataFeed
 
-from scripts.backtest import (
+from n8n.aziz.scripts.backtest import (
     build_arg_parser,
     compute_aziz_stop,
     compute_portfolio_metrics,
@@ -263,7 +263,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
         ).encode("utf-8")
         fake_resp.__enter__.return_value = fake_resp
 
-        with patch("scripts.backtest.urllib.request.urlopen", return_value=fake_resp) as mock_open:
+        with patch("n8n.aziz.scripts.backtest.urllib.request.urlopen", return_value=fake_resp) as mock_open:
             decisions, raw_text = evaluate_with_deepseek(candidates, api_key="k", model="deepseek-chat")
             sent_req = mock_open.call_args[0][0]
             self.assertEqual(mock_open.call_args.kwargs.get("timeout"), 120)
@@ -275,7 +275,7 @@ class TestBacktestOrchestrator(unittest.TestCase):
         self.assertEqual(decisions["MCHP"][0], "kept")
         self.assertIn("MCHP", raw_text)
 
-        with patch("scripts.backtest.urllib.request.urlopen", side_effect=URLError("down")):
+        with patch("n8n.aziz.scripts.backtest.urllib.request.urlopen", side_effect=URLError("down")):
             fb_decisions, fb_raw = evaluate_with_deepseek(candidates, api_key="k", model="deepseek-chat")
         self.assertEqual(fb_decisions["MCHP"][0], "not_run")
         self.assertEqual(fb_raw, "")
@@ -361,8 +361,8 @@ class TestBacktestOrchestrator(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             csv_path = os.path.join(tmpdir, "bt.csv")
             db_path = os.path.join(tmpdir, "bt.db")
-            with patch("scripts.backtest.resolve_scan_symbols", return_value=["MCHP"]), patch(
-                "scripts.backtest.evaluate_with_deepseek",
+            with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["MCHP"]), patch(
+                "n8n.aziz.scripts.backtest.evaluate_with_deepseek",
                 return_value=({"MCHP": ("kept", "Strong gap")}, "1) MCHP kept"),
             ):
                 result = run_backtest(
@@ -397,11 +397,6 @@ class TestBacktestOrchestrator(unittest.TestCase):
             pick_count = conn.execute("SELECT COUNT(*) FROM stock_picks").fetchone()[0]
             conn.close()
             self.assertGreaterEqual(pick_count, 2)
-
-        with open("scripts/backtest.py", "r", encoding="utf-8") as f1, open(
-            "n8n/scripts/backtest.py", "r", encoding="utf-8"
-        ) as f2:
-            self.assertEqual(f1.read(), f2.read())
 
 
 class TestBacktestReviewFixes(unittest.TestCase):
@@ -519,8 +514,8 @@ class TestBacktestReviewFixes(unittest.TestCase):
             ),
             "trades": [],
         }
-        with patch("scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
-            "scripts.backtest.run_backtest", return_value=fake_result
+        with patch("n8n.aziz.scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
+            "n8n.aziz.scripts.backtest.run_backtest", return_value=fake_result
         ), patch("sys.argv", ["backtest.py", "--start", "2026-12-17", "--end", "2026-12-18", "--json", "--no-log-file"]):
             from io import StringIO
             buf = StringIO()
@@ -536,7 +531,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
             {"choices": [{"message": {"content": "Unable to decide right now."}}]}
         ).encode("utf-8")
         fake_resp.__enter__.return_value = fake_resp
-        with patch("scripts.backtest.urllib.request.urlopen", return_value=fake_resp):
+        with patch("n8n.aziz.scripts.backtest.urllib.request.urlopen", return_value=fake_resp):
             dec, _ = evaluate_with_deepseek(candidates, api_key="k", model="deepseek-chat")
         self.assertEqual(dec["MCHP"][0], "not_run")
 
@@ -590,8 +585,8 @@ class TestBacktestReviewFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             db_path = os.path.join(tmpdir, "bt_ai.db")
             ai_summary = "1) SYMA kept\nDiscarded:\nSYMB, SYMC, SYMD, SYME"
-            with patch("scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
-                "scripts.backtest.evaluate_with_deepseek",
+            with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
+                "n8n.aziz.scripts.backtest.evaluate_with_deepseek",
                 return_value=(
                     {
                         "SYMA": ("kept", "SYMA kept"),
@@ -618,8 +613,8 @@ class TestBacktestReviewFixes(unittest.TestCase):
             self.assertEqual(symf_row[0], "not_run")
 
             # All-discarded AI response skips 09:35 execution -> 0 signals
-            with patch("scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
-                "scripts.backtest.evaluate_with_deepseek",
+            with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=syms), patch(
+                "n8n.aziz.scripts.backtest.evaluate_with_deepseek",
                 return_value=({s: ("discarded", "No") for s in syms[:5]}, "Discarded:\nALL"),
             ):
                 res_disc = run_backtest(
@@ -687,7 +682,7 @@ class TestBacktestReviewFixes(unittest.TestCase):
 
         data_client.get_stock_bars.side_effect = fake_bars
 
-        with patch("scripts.backtest.resolve_scan_symbols", return_value=["SHRT", "HIGH"]):
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["SHRT", "HIGH"]):
             # allow_short=False, enforce_price_filter=True -> SHRT skipped, HIGH filtered out -> 0 trades
             res_strict = run_backtest(
                 MagicMock(), data_client, MagicMock(),
@@ -805,8 +800,8 @@ class TestBacktestLogging(unittest.TestCase):
             err_buf = StringIO()
             out_buf = StringIO()
             try:
-                with patch("scripts.backtest.get_clients", return_value=(MagicMock(), data_client, MagicMock())), patch(
-                    "scripts.backtest.resolve_scan_symbols", return_value=["MCHP"]
+                with patch("n8n.aziz.scripts.backtest.get_clients", return_value=(MagicMock(), data_client, MagicMock())), patch(
+                    "n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["MCHP"]
                 ), patch(
                     "sys.argv",
                     [
@@ -868,8 +863,8 @@ class TestBacktestLogging(unittest.TestCase):
         out_buf = StringIO()
         err_buf = StringIO()
         try:
-            with patch("scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
-                "scripts.backtest.run_backtest", return_value=fake_result
+            with patch("n8n.aziz.scripts.backtest.get_clients", return_value=(MagicMock(), MagicMock(), MagicMock())), patch(
+                "n8n.aziz.scripts.backtest.run_backtest", return_value=fake_result
             ), patch(
                 "pandas.DataFrame.to_markdown", side_effect=ImportError("Missing optional dependency 'tabulate'")
             ), patch(
@@ -1171,7 +1166,7 @@ class TestAzizExecutionCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             csv_path = os.path.join(tmpdir, "aziz.csv")
             db_path = os.path.join(tmpdir, "aziz.db")
-            with patch("scripts.backtest.resolve_scan_symbols", return_value=["STAL", "RUNN"]):
+            with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["STAL", "RUNN"]):
                 res = run_backtest(
                     MagicMock(), data_client, MagicMock(),
                     date(2026, 12, 17), date(2026, 12, 18), DataFeed.SIP,

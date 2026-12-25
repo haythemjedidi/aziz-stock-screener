@@ -10,8 +10,8 @@ import tempfile
 import unittest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_LOG_RUN_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "log_run.py")
-_MANAGE_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "manage_position.py")
+_LOG_RUN_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "log_run.py")
+_MANAGE_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "manage_position.py")
 
 
 def _load_module(name: str, path: str):
@@ -37,7 +37,7 @@ class TestOneHourLogRun(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_init_db_creates_wal_tables(self):
-        self.assertEqual(log_run.DEFAULT_DB_PATH, "/workspace/logs/one_hour_logs.db")
+        self.assertEqual(log_run.DEFAULT_DB_PATH, "/workspace/logs/one-hour-trade/one_hour_logs.db")
 
         conn = log_run.init_db(self.db_path)
         try:

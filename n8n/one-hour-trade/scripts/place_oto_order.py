@@ -32,7 +32,7 @@ ENTRY_TICK_BUFFER = 0.01
 STOP_TICK_BUFFER = 0.01
 PDT_EQUITY_THRESHOLD = 25_000.0
 DEFAULT_MAX_OPEN_POSITIONS = 2
-DEFAULT_DB_PATH = "/workspace/logs/one_hour_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/one-hour-trade/one_hour_logs.db"
 ET_TZ = ZoneInfo("America/New_York")
 
 _TERMINAL_ORDER_STATUSES = {

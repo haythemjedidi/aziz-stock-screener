@@ -27,28 +27,28 @@ export DEEPSEEK_API_KEY="your_deepseek_key"   # required for --mode fbpa and --m
 Full FBPA run on the SPUS universe with CSV export and strict JSON output:
 
 ```bash
-python3 n8n-fbpa-swing/scripts/backtest.py \
+python3 n8n/fbpa-swing/scripts/backtest.py \
   --check spus \
   --start 2026-06-01 --end 2026-12-01 \
   --horizon 5 --equity 100000 --max-positions 5 \
   --fee-bps 10 --mode fbpa --feed sip \
-  --csv n8n-fbpa-swing/logs/spus_fbpa.csv --json
+  --csv n8n/fbpa-swing/logs/spus_fbpa.csv --json
 ```
 
 Full FBPA run on the S&P 500 universe with ticker de-identification and free IEX feed:
 
 ```bash
-python3 n8n-fbpa-swing/scripts/backtest.py \
+python3 n8n/fbpa-swing/scripts/backtest.py \
   --check sp500 \
   --start 2026-06-01 --end 2026-12-01 \
   --mode fbpa --deidentify --feed iex \
-  --csv n8n-fbpa-swing/logs/sp500_fbpa.csv
+  --csv n8n/fbpa-swing/logs/sp500_fbpa.csv
 ```
 
 No-news ablation (same daily news-filtered candidates, headlines stripped, News Analyst call skipped):
 
 ```bash
-python3 n8n-fbpa-swing/scripts/backtest.py \
+python3 n8n/fbpa-swing/scripts/backtest.py \
   --check spus \
   --start 2026-06-01 --end 2026-12-01 \
   --mode no-news --fee-bps 10 --feed sip
@@ -57,7 +57,7 @@ python3 n8n-fbpa-swing/scripts/backtest.py \
 Zero-LLM deterministic baseline (`SPY Buy-and-Hold` and `SPY 1/20-Day MA`; `DEEPSEEK_API_KEY` not required):
 
 ```bash
-python3 n8n-fbpa-swing/scripts/backtest.py \
+python3 n8n/fbpa-swing/scripts/backtest.py \
   --check spus \
   --start 2026-06-01 --end 2026-12-01 \
   --mode rules-only --fee-bps 10 --no-log-file
@@ -66,7 +66,7 @@ python3 n8n-fbpa-swing/scripts/backtest.py \
 Fast smoke test on explicit tickers (mutually exclusive with `--check` and `--universe-file`):
 
 ```bash
-python3 n8n-fbpa-swing/scripts/backtest.py AAPL MSFT NVDA \
+python3 n8n/fbpa-swing/scripts/backtest.py AAPL MSFT NVDA \
   --start 2026-11-01 --end 2026-11-30 \
   --mode fbpa --feed iex -v
 ```
@@ -97,7 +97,7 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | `--deepseek-model` | `deepseek-chat` | DeepSeek chat completion model |
 | `--csv` | none | Export closed trades CSV (includes header row even with zero trades) |
 | `--json` | off | Emit strict JSON report to stdout (`allow_nan=False`) |
-| `--log-file` / `--no-log-file` | auto `.log` | Override or disable DEBUG file log in `n8n-fbpa-swing/logs/` |
+| `--log-file` / `--no-log-file` | auto `.log` | Override or disable DEBUG file log in `n8n/fbpa-swing/logs/` |
 | `-v` / `-q` | INFO | Set stderr log verbosity to DEBUG or WARNING |
 
 ## Causality & Accounting Rules

@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-DEFAULT_DB_PATH = "/workspace/logs/one_hour_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/one-hour-trade/one_hour_logs.db"
 ET_TZ = ZoneInfo("America/New_York")
 
 PASS_PRE_OR_SCAN = "pre_or_scan"
@@ -1036,7 +1036,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--db",
-        default=os.environ.get("LOG_DB_PATH", DEFAULT_DB_PATH),
+        default=os.environ.get("ONE_HOUR_DB_PATH") or os.environ.get("LOG_DB_PATH") or DEFAULT_DB_PATH,
         help="Path to SQLite database file",
     )
     parser.add_argument("--payload-b64", default="", help="Base64-encoded JSON payload")

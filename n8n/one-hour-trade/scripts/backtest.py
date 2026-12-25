@@ -58,11 +58,12 @@ _log_run = load_sibling_module("log_run.py", "one_hour_bt_log_run")
 
 
 def default_log_path(now: datetime | None = None) -> str:
-    """Returns default `.log` file path in `/workspace/logs` (Docker) or `n8n-1-hour-trade/logs`."""
+    """Returns default `.log` file path in `/workspace/logs/one-hour-trade` (Docker) or `n8n/one-hour-trade/logs`."""
     stamp = (now or datetime.now(ET_TZ)).strftime("%Y%m%d_%H%M%S")
     filename = f"backtest_{stamp}.log"
-    if os.path.isdir("/workspace/logs") and os.access("/workspace/logs", os.W_OK):
-        return os.path.join("/workspace/logs", filename)
+    for docker_dir in ("/workspace/logs/one-hour-trade", "/workspace/logs"):
+        if os.path.isdir(docker_dir) and os.access(docker_dir, os.W_OK):
+            return os.path.join(docker_dir, filename)
     base_dir = os.path.dirname(_SCRIPTS_DIR)
     return os.path.join(base_dir, "logs", filename)
 
@@ -646,10 +647,11 @@ def evaluate_with_deepseek(
         return {t: ("not_run", "") for t in tickers}, ""
 
     system_prompt = (
-        "You are a 1-Hour Trade High Volume Runner analyst in a historical backtest.\n"
-        "1. Judge ONLY from the provided JSON fields and headlines; never use future memory.\n"
-        "2. Do NOT reject a qualified runner solely for missing headlines.\n"
-        "3. List kept tickers first, then a 'Discarded:' section listing any rejected tickers."
+        "You are a strict risk-first analyst for The 1-Hour Trade high-volume runner strategy in a historical backtest.\n"
+        "1. Judge ONLY from the provided JSON fields and '72h Catalyst Headlines'; never use outside or future memory.\n"
+        "2. REJECT non-common equities (warrants, rights, units such as tickers ending in W, R, U) and reject any candidate whose headlines show offerings, dilution, ATM equity sales, reverse splits, Nasdaq non-compliance, trading halts, or pump-and-dump/spam noise.\n"
+        "3. REJECT low-conviction setups: e.g., SECONDARY-only movers with modest TOD RVOL and 'No 72h Alpaca headline' or weak/non-material news, wide or sloppy structural stops where Risk/Share is excessive relative to Entry Stop, or bearish reversal warnings in 'Candles'. Keep only high-conviction breakouts backed by strong RVOL, clean structure, and material catalyst or strong technical confirmation.\n"
+        "4. Strict formatting: write approved tickers (uppercase, one per line) first, followed by a line containing only 'Discarded:' and each rejected ticker with its reason. If NO candidate clears this bar, write 'NONE' on the first line above 'Discarded:' and NEVER mention any rejected ticker symbol before 'Discarded:'."
     )
     body = json.dumps(
         {
@@ -1119,7 +1121,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-file",
         default="",
-        help="Optional path to write detailed run log (default: /workspace/logs or n8n-1-hour-trade/logs).",
+        help="Optional path to write detailed run log (default: /workspace/logs/one-hour-trade or n8n/one-hour-trade/logs).",
     )
     parser.add_argument("--no-log-file", action="store_true", help="Disable writing a .log file.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print DEBUG details to stderr.")

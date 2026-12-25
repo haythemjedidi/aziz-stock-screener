@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.log_run import handle_event, init_db, parse_ai_decisions
+from n8n.aziz.scripts.log_run import handle_event, init_db, parse_ai_decisions
 
 
 class TestLogRun(unittest.TestCase):
@@ -153,7 +153,7 @@ class TestLogRun(unittest.TestCase):
         }
         b64 = base64.b64encode(json.dumps(err_payload).encode()).decode()
         proc = subprocess.run(
-            [sys.executable, "scripts/log_run.py", "log-error", "--db", self.db_path, "--payload-b64", b64],
+            [sys.executable, "n8n/aziz/scripts/log_run.py", "log-error", "--db", self.db_path, "--payload-b64", b64],
             capture_output=True,
             text=True,
             check=True,
@@ -270,7 +270,7 @@ class TestLogRun(unittest.TestCase):
         proc = subprocess.run(
             [
                 sys.executable,
-                "scripts/log_run.py",
+                "n8n/aziz/scripts/log_run.py",
                 "log-premarket",
                 "--db",
                 self.db_path,

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_SCAN_RUNNERS_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "scan_runners.py")
+_SCAN_RUNNERS_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "scan_runners.py")
 ET_TZ = ZoneInfo("America/New_York")
 
 

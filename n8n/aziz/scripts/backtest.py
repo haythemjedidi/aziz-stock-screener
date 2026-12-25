@@ -50,28 +50,47 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.requests import NewsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 
-if __name__ == "__main__" and __package__ is None:
+if __package__:
+    from .log_run import handle_event, parse_ai_decisions
+    from .place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
+    from .scan_gappers import (
+        DEFAULT_RISK_PCT,
+        MAX_PRICE,
+        MIN_3D_MOVE_PCT,
+        MIN_ATR,
+        MIN_AVG_DAILY_VOL,
+        MIN_GAP_PCT,
+        MIN_PREMARKET_VOL,
+        MIN_PRICE,
+        MIN_RECENT_RVOL,
+        STOP_BUFFER,
+        calculate_daily_metrics,
+        calculate_trade_plan,
+        format_dataframe_table,
+        get_clients,
+        resolve_scan_symbols,
+    )
+else:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from scripts.log_run import handle_event, parse_ai_decisions
-from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
-from scripts.scan_gappers import (
-    DEFAULT_RISK_PCT,
-    MAX_PRICE,
-    MIN_3D_MOVE_PCT,
-    MIN_ATR,
-    MIN_AVG_DAILY_VOL,
-    MIN_GAP_PCT,
-    MIN_PREMARKET_VOL,
-    MIN_PRICE,
-    MIN_RECENT_RVOL,
-    STOP_BUFFER,
-    calculate_daily_metrics,
-    calculate_trade_plan,
-    format_dataframe_table,
-    get_clients,
-    resolve_scan_symbols,
-)
+    from scripts.log_run import handle_event, parse_ai_decisions
+    from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
+    from scripts.scan_gappers import (
+        DEFAULT_RISK_PCT,
+        MAX_PRICE,
+        MIN_3D_MOVE_PCT,
+        MIN_ATR,
+        MIN_AVG_DAILY_VOL,
+        MIN_GAP_PCT,
+        MIN_PREMARKET_VOL,
+        MIN_PRICE,
+        MIN_RECENT_RVOL,
+        STOP_BUFFER,
+        calculate_daily_metrics,
+        calculate_trade_plan,
+        format_dataframe_table,
+        get_clients,
+        resolve_scan_symbols,
+    )
 
 ET_TZ = ZoneInfo("America/New_York")
 BARS_BATCH_SIZE = 200
@@ -79,13 +98,14 @@ logger = logging.getLogger("backtest")
 
 
 def default_log_path(now: datetime | None = None) -> str:
-    """Returns default `.log` file path in `/workspace/logs` (Docker) or `n8n/logs`."""
+    """Returns default `.log` file path in `/workspace/logs/aziz` (Docker) or `n8n/aziz/logs`."""
     stamp = (now or datetime.now(ET_TZ)).strftime("%Y%m%d_%H%M%S")
     filename = f"backtest_{stamp}.log"
-    if os.path.isdir("/workspace/logs") and os.access("/workspace/logs", os.W_OK):
-        return os.path.join("/workspace/logs", filename)
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(repo_root, "n8n", "logs", filename)
+    for docker_dir in ("/workspace/logs/aziz", "/workspace/logs"):
+        if os.path.isdir(docker_dir) and os.access(docker_dir, os.W_OK):
+            return os.path.join(docker_dir, filename)
+    pipeline_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(pipeline_dir, "logs", filename)
 
 
 def configure_logging(
@@ -1354,7 +1374,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-file",
         default="",
-        help="Optional path to write detailed run log (default: /workspace/logs or n8n/logs).",
+        help="Optional path to write detailed run log (default: /workspace/logs/aziz or n8n/aziz/logs).",
     )
     parser.add_argument(
         "--no-log-file",

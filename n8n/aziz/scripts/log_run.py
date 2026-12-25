@@ -17,7 +17,7 @@ import sys
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-DEFAULT_DB_PATH = "/workspace/logs/screener_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/aziz/screener_logs.db"
 ET_TZ = ZoneInfo("America/New_York")
 
 
@@ -613,7 +613,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--db",
-        default=os.environ.get("LOG_DB_PATH", DEFAULT_DB_PATH),
+        default=os.environ.get("AZIZ_DB_PATH") or os.environ.get("LOG_DB_PATH") or DEFAULT_DB_PATH,
         help="Path to SQLite database file",
     )
     parser.add_argument("--payload-b64", default="", help="Base64-encoded JSON payload")

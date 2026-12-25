@@ -7,10 +7,10 @@ import unittest
 import uuid
 from pathlib import Path
 
-WORKFLOW_PATH = Path("n8n-1-hour-trade/One_Hour_Trade.json")
-COMPOSE_PATH = Path("n8n-1-hour-trade/docker-compose.yml")
-README_PATH = Path("n8n-1-hour-trade/README.md")
-PROJECT_DIR = Path("n8n-1-hour-trade")
+WORKFLOW_PATH = Path("n8n/one-hour-trade/One_Hour_Trade.json")
+COMPOSE_PATH = Path("n8n/docker-compose.yml")
+README_PATH = Path("n8n/one-hour-trade/README.md")
+PROJECT_DIR = Path("n8n/one-hour-trade")
 TEXT_SUFFIXES = {".py", ".json", ".yml", ".yaml", ".md", ".txt", ".example", ""}
 
 EMOJI_RE = re.compile(
@@ -86,7 +86,7 @@ class TestOneHourWorkflow(unittest.TestCase):
             self.assertIn(scan_node_name, nodes_by_name)
             cmd = nodes_by_name[scan_node_name]["parameters"]["command"]
             self.assertIn(
-                "/workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/scan_runners.py", cmd
+                "/workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/scan_runners.py", cmd
             )
             self.assertIn("--all", cmd)
             self.assertIn("--json", cmd)
@@ -96,7 +96,7 @@ class TestOneHourWorkflow(unittest.TestCase):
         self.assertEqual(order_node.get("onError"), "continueRegularOutput")
         order_cmd = order_node["parameters"]["command"]
         self.assertIn(
-            "/workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/place_oto_order.py",
+            "/workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/place_oto_order.py",
             order_cmd,
         )
         self.assertIn("--hod-15m", order_cmd)
@@ -155,7 +155,7 @@ class TestOneHourWorkflow(unittest.TestCase):
         # Management branch avoids Telegram spam on false branch
         manage_node = nodes_by_name["Manage Positions"]
         self.assertIn(
-            "/workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/manage_position.py",
+            "/workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/manage_position.py",
             manage_node["parameters"]["command"],
         )
         self.assertIn("--execute", manage_node["parameters"]["command"])
@@ -189,7 +189,7 @@ class TestOneHourWorkflow(unittest.TestCase):
             self.assertEqual(node.get("onError"), "continueRegularOutput")
             cmd = node["parameters"]["command"]
             self.assertIn(
-                "/workspace/aziz-stock-screener/n8n-1-hour-trade/scripts/log_run.py", cmd
+                "/workspace/aziz-stock-screener/n8n/one-hour-trade/scripts/log_run.py", cmd
             )
             self.assertIn("--payload-b64", cmd)
 
@@ -571,7 +571,7 @@ console.log(JSON.stringify(dryRunPayload));
         import tempfile
 
         spec = importlib.util.spec_from_file_location(
-            "one_hour_log_run", Path("n8n-1-hour-trade/scripts/log_run.py")
+            "one_hour_log_run", Path("n8n/one-hour-trade/scripts/log_run.py")
         )
         log_run = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(log_run)
@@ -606,9 +606,10 @@ console.log(JSON.stringify(dryRunPayload));
 
     def test_docker_compose_ports_and_no_emojis_across_project(self):
         compose_text = COMPOSE_PATH.read_text(encoding="utf-8")
-        self.assertIn("5679:5678", compose_text)
+        self.assertIn("5678:5678", compose_text)
+        self.assertIn("5680:5680", compose_text)
         self.assertIn("5681:5681", compose_text)
-        self.assertIn("127.0.0.1:8081:8080", compose_text)
+        self.assertIn("127.0.0.1:8080:8080", compose_text)
         self.assertIn(":/workspace/aziz-stock-screener", compose_text)
 
         readme_text = README_PATH.read_text(encoding="utf-8")
@@ -617,8 +618,9 @@ console.log(JSON.stringify(dryRunPayload));
         self.assertIn("n8n/", readme_text)
 
         gitignore_text = Path(".gitignore").read_text(encoding="utf-8")
-        self.assertIn("n8n-1-hour-trade/logs/", gitignore_text)
-        self.assertIn("n8n-1-hour-trade/.env", gitignore_text)
+        self.assertIn("n8n/one-hour-trade/logs/", gitignore_text)
+        self.assertIn("n8n/aziz/logs/", gitignore_text)
+        self.assertIn("n8n/.env", gitignore_text)
 
         offenders = []
         for path in sorted(PROJECT_DIR.rglob("*")):

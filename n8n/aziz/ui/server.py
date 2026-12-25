@@ -3,7 +3,7 @@
 Lightweight SQLite Log Viewer (Option A) for the Andrew Aziz n8n Screener.
 
 Serves a filterable HTML dashboard (form + checkboxes by type and stock)
-directly from `/workspace/logs/screener_logs.db` using Python 3 stdlib only.
+directly from `/workspace/logs/aziz/screener_logs.db` using Python 3 stdlib only.
 """
 
 import html
@@ -13,7 +13,7 @@ import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-DEFAULT_DB_PATH = "/workspace/logs/screener_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/aziz/screener_logs.db"
 DEFAULT_PORT = 5680
 
 PASS_TYPES = ["08:45 ET", "09:35 ET", "error"]
@@ -522,7 +522,7 @@ def create_app_handler(db_path: str):
 
 
 def main() -> None:
-    db_path = os.environ.get("LOG_DB_PATH", DEFAULT_DB_PATH)
+    db_path = os.environ.get("AZIZ_DB_PATH") or os.environ.get("LOG_DB_PATH") or DEFAULT_DB_PATH
     port = int(os.environ.get("PORT", str(DEFAULT_PORT)))
     conn = open_db(db_path)
     conn.close()

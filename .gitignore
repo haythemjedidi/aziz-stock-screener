@@ -4,13 +4,13 @@ graphify-out/
 # Brainstorming, worktrees & n8n logs
 .superpowers/
 .worktrees/
-n8n/logs/
-n8n-1-hour-trade/logs/
+n8n/aziz/logs/
+n8n/one-hour-trade/logs/
+n8n/fbpa-swing/logs/
 
 # Environment files
 .env
 n8n/.env
-n8n-1-hour-trade/.env
 
 # Python
 __pycache__/

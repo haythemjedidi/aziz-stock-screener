@@ -16,7 +16,7 @@ from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
 from alpaca.trading.requests import StopLimitOrderRequest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_PLACE_OTO_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "place_oto_order.py")
+_PLACE_OTO_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "place_oto_order.py")
 
 
 def _load_place_oto():

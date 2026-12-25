@@ -3,7 +3,7 @@ import types
 import unittest
 from unittest.mock import MagicMock, patch
 
-import scripts.place_order as place_order
+import n8n.aziz.scripts.place_order as place_order
 
 
 def _acct(

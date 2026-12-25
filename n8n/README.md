@@ -1,88 +1,39 @@
-# n8n Automation Setup (Self-Hosted + SearXNG + Telegram)
+# n8n Automation & Pipeline Stack
 
-This folder provides a two-pass n8n workflow and a self-hosted SearXNG Docker setup for the Andrew Aziz stock screener.
+Shared Docker Compose infrastructure (`n8n` + `SearXNG` + per-pipeline HTML dashboards) for all trading pipelines in this repository.
 
-> Note: `Execute Command` nodes require a **self-hosted** n8n instance (`Execute Command` is disabled on n8n Cloud).
-
-## Contents
+## Directory Layout
 
 ```text
 n8n/
-├── Aziz_Stock_Screener.json   # Importable n8n workflow (08:45 ET + 09:35 ET passes)
-├── docker-compose.yml            # Builds and runs SearXNG locally on port 8080
-├── README.md
-└── searxng/
-    ├── Dockerfile                # SearXNG image with custom settings.yml
-    └── settings.yml              # Enables JSON output (formats: [html, json]) + limiter: false
+├── docker-compose.yml       # Shared stack: n8n (5678), SearXNG (8080), aziz UI (5680), 1-Hour UI (5681)
+├── n8n.Dockerfile           # Shared n8n image with python3, alpaca-py, pandas, tabulate
+├── .env / .env.example      # Shared environment variables (Alpaca, DeepSeek, Telegram, SCREENER_PATH)
+├── searxng/                 # Shared SearXNG JSON search sidecar config
+├── aziz/                    # Andrew Aziz Stocks-in-Play screener, workflow, UI, logs
+├── one-hour-trade/          # The 1-Hour Trade High Volume Runner workflow, UI, logs, Colab notebook
+└── fbpa-swing/              # FBPA Daily/Multi-Day Swing causal backtester
 ```
 
-## 1. Start SearXNG (Free Web Search Fallback)
+## Quick Start
 
-1. Generate a random secret key and place it in `n8n/searxng/settings.yml` (`server.secret_key`):
-   ```bash
-   openssl rand -hex 32
-   ```
-2. Build and start SearXNG from `n8n/`:
+1. Copy `n8n/.env.example` to `n8n/.env` and fill in your Alpaca Paper API keys, DeepSeek key, and Telegram chat ID.
+2. Ensure `n8n/searxng/settings.yml` has a generated `server.secret_key` (`openssl rand -hex 32`).
+3. Start the shared stack from `n8n/`:
    ```bash
    cd n8n
    docker compose up -d --build
    ```
-3. Verify JSON search output works:
-   ```bash
-   curl "http://localhost:8080/search?q=NVDA+stock+news&format=json"
-   ```
+   `docker-compose.yml` mounts `${SCREENER_PATH:-..}:/workspace/aziz-stock-screener` and isolates each pipeline's logs under `./<pipeline>/logs:/workspace/logs/<pipeline>:rw`.
 
-## 2. Prepare the Host Environment for n8n
+## Services & Ports
 
-Ensure the machine running n8n has Python dependencies installed and Alpaca credentials exported in n8n's process environment:
+- **n8n UI:** `http://localhost:5678` (import workflows from `n8n/aziz/Aziz_Stock_Screener.json` and `n8n/one-hour-trade/One_Hour_Trade.json`)
+- **Aziz Log UI:** `http://localhost:5680` (`/workspace/logs/aziz/screener_logs.db`)
+- **1-Hour Trade UI:** `http://localhost:5681` (`/workspace/logs/one-hour-trade/one_hour_logs.db`)
+- **SearXNG JSON API:** `http://127.0.0.1:8080` (`http://searxng:8080/` inside Docker)
 
-```bash
-pip install -r ../requirements.txt
-export ALPACA_API_KEY="your_key"
-export ALPACA_SECRET_KEY="your_secret"
-```
-
-## 3. Import and Configure the Workflow
-
-1. Open your self-hosted n8n UI, create a new workflow, and choose **Import from File** -> select `n8n/Aziz_Stock_Screener.json`.
-2. Update the script paths in the three `Execute Command` nodes:
-   - `Run Pre-Market Scan`
-   - `Refresh Finalists (5m OR & ATR Check)`
-   - `Execute Paper Bracket Order`
-   Replace `/path/to/aziz-stock-screener` with the actual path to this repository on your host.
-3. Configure credentials on the nodes:
-   - **Telegram** (`Send Pre-Market Watchlist (Telegram)` and `Send 9:35 Setup & Execution (Telegram)`): add your Telegram Bot credential and replace `REPLACE_WITH_TELEGRAM_CHAT_ID`.
-   - **SearXNG Web Search**: create a SearXNG credential pointing to `http://localhost:8080/` (or `http://host.docker.internal:8080/` if n8n itself runs in Docker).
-   - **Chat Model (`OpenAI Chat Model`)**: attach your OpenAI API credential, or delete it and connect a Gemini / Anthropic / Ollama Chat Model sub-node instead.
-4. Confirm workflow **Settings -> Timezone** is set to `America/New_York` so `45 8 * * 1-5` and `35 9 * * 1-5` follow US Eastern Time (including DST).
-
-## 4. Disabling / Bypassing the Optional AI Agent Node
-
-If you want zero LLM usage and pure Python output:
-1. Disable or disconnect `AI Catalyst Evaluator (Optional)`, `DeepSeek Chat Model`, and `SearXNG Web Search` (keep the `AI Catalyst Evaluator (Optional)` node on the canvas so `Log AI & Pre-Market Telegram`'s `isExecuted` check stays valid).
-2. Connect the true branch of `Has Pre-Market Candidates?` directly to `Parse AI Watchlist` (not `Save Watchlist`, because downstream nodes read from `Parse AI Watchlist`, which automatically falls back to the deterministic top 4 candidates and `deterministicSummary`, writes `/tmp/aziz_watchlist.txt` in `Save Watchlist`, and sends `Send Pre-Market Watchlist (Telegram)`).
-
-When `AI Catalyst Evaluator (Optional)` is enabled, it locks up to 3–4 single-stock Stocks in Play (rejecting ETFs, sector-wide sympathy noise, and non-catalyst drift via a `Discarded:` section) before `Parse AI Watchlist` updates `/tmp/aziz_watchlist.txt`. If the AI node errors or returns unparseable output, `Parse AI Watchlist` automatically falls back to the deterministic top 4 summary.
-
-## Execution & Safety Behavior
-
-- Days with zero qualifying candidates stop at `Has Pre-Market Candidates?` with **0 LLM tokens** spent.
-- **Shorting is disabled by default:** `scan_gappers.py` filters out short setups and `place_order.py` blocks short orders unless `--allow-short` is passed. To enable shorting in n8n, add `--allow-short` to `Run Pre-Market Scan`, `Refresh Finalists (5m OR & ATR Check)`, and `Execute Paper Bracket Order`.
-- **SPUS ETF filter is disabled by default:** `scan_gappers.py` scans all US equities unless `--spus` is passed. To restrict scans to SPUS ETF holdings in n8n, add `--spus` to `Run Pre-Market Scan` and `Refresh Finalists (5m OR & ATR Check)`.
-- `Execute Paper Bracket Order` runs `place_order.py` with `--execute`, automatically submitting a **paper-trading** bracket order (`paper=True` in `scripts/place_order.py`) when an actionable 09:35 ET setup is found. Remove `--execute` from that node if you prefer manual dry-run previews first.
-
-## SQLite Run Logs & HTML Filter UI (Port 5680)
-
-- `n8n/docker-compose.yml` mounts `./logs:/workspace/logs:rw` into both `n8n` and the `screener-ui` service (`python:3.12-alpine`, running as `1000:1000`).
-- Workflow checkpoints and `Error Trigger` events call `scripts/log_run.py` (non-fatal `continueRegularOutput`) to record `runs`, `node_events`, and `stock_picks` (including `--all` `FILTERED OUT` rows and rejection notes) into `n8n/logs/screener_logs.db`.
-- Open `http://localhost:5680/` (or `http://user-hp-pc:5680/` over Tailscale) to filter runs by date range, pass (`08:45 ET`, `09:35 ET`, `error`), node status, bias, outcome, and stock ticker checkboxes.
-
-## Historical Backtesting
-
-Run point-in-time historical simulations inside the `n8n` container (defaults to `--strategy aziz` and `--feed sip`; pass `--strategy legacy` for the older 09:35 bracket model; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
-
-```bash
-docker exec n8n python3 /workspace/aziz-stock-screener/scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18
-```
-
-Pass `--csv /workspace/logs/backtest.csv` or `--db /workspace/logs/backtest_logs.db` to export results without touching live `screener_logs.db`. Detailed execution logs stream live to `stderr` (`-v`/`--verbose` for per-ticker debug lines, `-q`/`--quiet` for warnings only) and automatically save to `/workspace/logs/backtest_YYYYMMDD_HHMMSS.log` (override with `--log-file`, disable with `--no-log-file`).
+See each pipeline's README for strategy details:
+- [Aziz Stocks-in-Play](aziz/README.md)
+- [The 1-Hour Trade](one-hour-trade/README.md)
+- [FBPA Swing Backtest](fbpa-swing/README.md)

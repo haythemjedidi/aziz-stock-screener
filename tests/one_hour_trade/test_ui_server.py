@@ -10,8 +10,8 @@ from urllib.error import HTTPError
 from urllib.request import urlopen
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-_LOG_RUN_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "scripts", "log_run.py")
-_UI_SERVER_PATH = os.path.join(_REPO_ROOT, "n8n-1-hour-trade", "ui", "server.py")
+_LOG_RUN_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "scripts", "log_run.py")
+_UI_SERVER_PATH = os.path.join(_REPO_ROOT, "n8n", "one-hour-trade", "ui", "server.py")
 
 _EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
 
@@ -215,7 +215,7 @@ class TestOneHourUIServer(unittest.TestCase):
 
     def test_constants_and_open_db(self):
         ui_server = _load_ui_server()
-        self.assertEqual(ui_server.DEFAULT_DB_PATH, "/workspace/logs/one_hour_logs.db")
+        self.assertEqual(ui_server.DEFAULT_DB_PATH, "/workspace/logs/one-hour-trade/one_hour_logs.db")
         self.assertEqual(ui_server.DEFAULT_PORT, 5681)
 
         conn = ui_server.open_db(self.db_path)

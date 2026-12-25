@@ -34,7 +34,7 @@ from alpaca.trading.requests import (
 )
 
 CLIENT_ORDER_PREFIX = "1hr_"
-DEFAULT_DB_PATH = "/workspace/logs/one_hour_logs.db"
+DEFAULT_DB_PATH = "/workspace/logs/one-hour-trade/one_hour_logs.db"
 DEFAULT_CANCEL_STALE_AFTER = "10:15"
 DEFAULT_RESISTANCE_ACTION = "tighten"
 MIN_BREAKEVEN_PROFIT_BUFFER = 0.02
@@ -833,7 +833,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--db",
-        default=DEFAULT_DB_PATH,
+        default=os.environ.get("ONE_HOUR_DB_PATH") or os.environ.get("LOG_DB_PATH") or DEFAULT_DB_PATH,
         help=f"SQLite DB path for active trade state (default: {DEFAULT_DB_PATH})",
     )
     parser.add_argument(
