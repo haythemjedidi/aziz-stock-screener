@@ -725,7 +725,7 @@ def evaluate_fact_layer_finbert(
     """Score bounded 72h headlines locally with FinBERT and calibrate q_t."""
     if not snapshot.news_items:
         return NewsAssessment(
-            q_t=0.45,
+            q_t=0.52,
             source_role="no_news",
             specificity="none",
             claims=[],
@@ -745,7 +745,7 @@ def evaluate_fact_layer_finbert(
 
     if not texts:
         return NewsAssessment(
-            q_t=0.45,
+            q_t=0.52,
             source_role="no_news",
             specificity="none",
             claims=[],
@@ -803,16 +803,17 @@ def evaluate_action_layer_deterministic(
     config: PolicyConfig,
 ) -> tuple[float, float, float, str]:
     """Compute deterministic (u_hat, e_hat, e_min, rationale) for local FinBERT mode."""
-    q_val = news_assessment.q_t if news_assessment is not None else 0.45
+    q_val = news_assessment.q_t if news_assessment is not None else 0.52
     delta = delta_misprice if delta_misprice is not None else (q_val - p_mkt_t)
-    fee_roundtrip_pct = 2.0 * (float(config.fee_bps) / 10_000.0) * 100.0
+    one_side_fee_pct = (float(config.fee_bps) / 10_000.0) * 100.0
+    fee_drag_pct = one_side_fee_pct if snapshot.current_weight > 0.0 else 2.0 * one_side_fee_pct
     u_hat = _clip01(0.50 + 0.35 * (q_val - 0.5) + 0.25 * delta)
-    e_hat = 1.5 * (q_val - 0.5) + 1.0 * delta - fee_roundtrip_pct
+    e_hat = 1.5 * (q_val - 0.5) + 1.0 * delta - fee_drag_pct
     spread = 0.08 + 0.10 * (1.0 - q_val)
     e_min = e_hat - spread
     rationale = (
         f"Deterministic action: q={q_val:.3f}, p_mkt={p_mkt_t:.3f}, "
-        f"delta={delta:+.3f}, fee_rt={fee_roundtrip_pct:.2f}%"
+        f"delta={delta:+.3f}, fee_drag={fee_drag_pct:.2f}%"
     )
     return u_hat, e_hat, e_min, rationale
 

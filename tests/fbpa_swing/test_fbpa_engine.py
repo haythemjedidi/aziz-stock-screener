@@ -512,7 +512,27 @@ class TestFbpaEngine(unittest.TestCase):
         self.assertFalse(fallback)
         self.assertEqual(act, "Wait")
         self.assertEqual(w, 0.0)
-        self.assertAlmostEqual(card.q_t, 0.45, places=6)
+        self.assertAlmostEqual(card.q_t, 0.52, places=6)
+
+        held_snap = build_causal_snapshot(
+            "CORP", as_of, stock_bars, spy_bars, [], current_weight=0.20, days_held=1
+        )
+        held_snap.ar_t = 0.01
+        held_snap.r_exc_5d = 0.02
+        held_act, held_w, held_card, held_fallback = evaluate_snapshot(
+            held_snap,
+            "",
+            DEFAULT_FINBERT_MODEL,
+            "finbert",
+            PolicyConfig(),
+            1,
+            finbert_scorer=scorer_mock,
+        )
+        scorer_mock.assert_not_called()
+        self.assertFalse(held_fallback)
+        self.assertEqual(held_act, "Hold")
+        self.assertAlmostEqual(held_w, 0.20, places=6)
+        self.assertAlmostEqual(held_card.q_t, 0.52, places=6)
 
     def test_evaluate_snapshot_finbert_repeats_and_error_fallback(self):
         stock_bars = _make_bars(22, 100.0)
