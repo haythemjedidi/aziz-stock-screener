@@ -3,10 +3,11 @@ import json
 import math
 import os
 import sys
+import tempfile
 import unittest
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -16,12 +17,18 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "n8n-fbpa
 from alpaca.data.enums import DataFeed
 
 from scripts.backtest import (
+    build_arg_parser,
     fetch_bounded_news,
     fetch_daily_bars_batched,
+    format_summary,
     get_trading_days,
+    main,
     rank_daily_candidates,
+    run_backtest,
     simulate_spy_benchmarks,
+    validate_args,
 )
+from scripts.fbpa_engine import PolicyConfig
 
 ET_TZ = ZoneInfo("America/New_York")
 
@@ -367,3 +374,351 @@ class TestScreenerAndBenchmarks(unittest.TestCase):
             simulate_spy_benchmarks(spy_df, eval_days, starting_equity=0.0, fee_bps=10.0)
         with self.assertRaises(ValueError):
             simulate_spy_benchmarks(spy_df, eval_days, starting_equity=100_000.0, fee_bps=-1.0)
+
+
+def _make_news_client(articles_by_day: dict[date, list[SimpleNamespace]]) -> MagicMock:
+    mock_nc = MagicMock()
+
+    def fake_get_news(req):
+        end_date = req.end.astimezone(ET_TZ).date()
+        return SimpleNamespace(data={"news": articles_by_day.get(end_date, [])}, next_page_token=None)
+
+    mock_nc.get_news.side_effect = fake_get_news
+    return mock_nc
+
+
+class TestPortfolioAndCli(unittest.TestCase):
+    def test_validate_args_rejects_invalid_bounds_and_missing_deepseek_key(self):
+        parser = build_arg_parser()
+
+        base = ["--check", "spus", "--start", "2026-06-01", "--end", "2026-06-10"]
+        with patch.dict(os.environ, {"DEEPSEEK_API_KEY": "sk-test"}, clear=False):
+            # Valid baseline passes
+            validate_args(parser.parse_args(base))
+
+            # start > end
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(["--check", "spus", "--start", "2026-06-10", "--end", "2026-06-01"]))
+            # horizon < 1
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--horizon", "0"]))
+            # max_positions < 1
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--max-positions", "0"]))
+            # fee_bps < 0
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--fee-bps", "-0.5"]))
+            # --check + positional TICKERS conflict
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["AAPL"]))
+            # neither --check nor TICKERS nor --universe-file
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(["--start", "2026-06-01", "--end", "2026-06-10"]))
+
+        env_no_key = dict(os.environ)
+        env_no_key.pop("DEEPSEEK_API_KEY", None)
+        with patch.dict(os.environ, env_no_key, clear=True):
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--mode", "fbpa"]))
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--mode", "no-news"]))
+            # rules-only does not require DEEPSEEK_API_KEY
+            validate_args(parser.parse_args(base + ["--mode", "rules-only"]))
+
+    def test_run_backtest_sells_execute_before_buys_and_anchor_days_held_on_topup(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=7)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        aaa_closes = [100.0] * len(hist_days) + [105.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+        aaa_opens = [100.0] * len(hist_days) + [100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = aaa_opens
+
+        bbb_closes = [100.0] * len(hist_days) + [100.0, 100.0, 100.0, 100.0, 106.0, 108.0, 110.0]
+        bbb_opens = [100.0] * len(hist_days) + [100.0, 100.0, 100.0, 100.0, 100.0, 106.0, 108.0]
+        bbb_df = _make_daily_df(all_days, bbb_closes)
+        bbb_df["open"] = bbb_opens
+
+        # AAA gets fresh news on D0; BBB gets fresh news on D4 (same day AAA hits horizon=3)
+        mock_nc = _make_news_client(
+            {
+                eval_days[0]: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA launches major product line",
+                        summary="Official release.",
+                        created_at=datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ],
+                eval_days[4]: [
+                    SimpleNamespace(
+                        symbols=["BBB"],
+                        headline="BBB beats annual revenue target",
+                        summary="Official filing.",
+                        created_at=datetime(eval_days[4].year, eval_days[4].month, eval_days[4].day, 13, 0, tzinfo=ET_TZ),
+                        source="reuters",
+                    )
+                ],
+            }
+        )
+
+        observed_days_held: list[tuple[date, int]] = []
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            payload = json.loads(user_payload)
+            as_of = date.fromisoformat(payload["as_of_date"])
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.70,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Strong catalyst"],
+                    "rationale": "Verified",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.55, "rationale": "Modest pricing"})
+            if "Portfolio Manager" in system_prompt:
+                cur_w = float(payload.get("current_weight", 0.0))
+                dh = int(payload.get("days_held", 0))
+                if cur_w > 0.0:
+                    observed_days_held.append((as_of, dh))
+                    # On D1 (days_held==0), return high tier to trigger TopUp from 0.8 to 1.0
+                    u_val = 0.65 if dh == 0 else 0.62
+                else:
+                    # Fresh entry: base tier on D0 (0.8), high tier on D4 (1.0)
+                    u_val = 0.545 if as_of == eval_days[0] else 0.65
+                return json.dumps({"u": u_val, "e_pct": 0.60, "needs_audit": False, "rationale": "Conviction"})
+            return json.dumps({"audit_note": "Consistent"})
+
+        cfg = PolicyConfig(horizon=3, max_positions=1, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        report = run_backtest(
+            symbols=["AAA", "BBB"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df, "BBB": bbb_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            compound=True,
+            max_candidates_per_day=5,
+            max_news_symbols=3,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=fake_llm,
+        )
+
+        # AAA entered D1 open, TopUp on D2 open kept entry_date=D1 so days_held climbed 0, 1, 2, 3;
+        # BBB entered D5 open so its holding clock started cleanly at 0 on D5 close.
+        self.assertEqual(
+            observed_days_held,
+            [(eval_days[1], 0), (eval_days[2], 1), (eval_days[3], 2), (eval_days[4], 3), (eval_days[5], 0)],
+        )
+        self.assertEqual(report["episodes"]["top_ups_count"], 1)
+        self.assertEqual(len(report["trades"]), 2)
+
+        aaa_trade, bbb_trade = report["trades"]
+        self.assertEqual(aaa_trade["symbol"], "AAA")
+        self.assertEqual(aaa_trade["entry_date"], eval_days[1].isoformat())
+        self.assertEqual(aaa_trade["exit_date"], eval_days[5].isoformat())
+        self.assertEqual(aaa_trade["exit_reason"], "horizon_limit")
+        # D0 close 105 -> planned floor(80000/105)=761, D1 open 100 -> fee 76.10, eq=99923.90
+        # D1 TopUp target floor(99923.90/100)=999 -> +238 shares = 999 total
+        self.assertEqual(aaa_trade["shares"], 999)
+
+        # BBB entered on D5 open using slot & cash freed by AAA Sell on D5 open, settled at D6 close
+        self.assertEqual(bbb_trade["symbol"], "BBB")
+        self.assertEqual(bbb_trade["entry_date"], eval_days[5].isoformat())
+        self.assertEqual(bbb_trade["exit_date"], eval_days[6].isoformat())
+        self.assertEqual(bbb_trade["exit_reason"], "window_end")
+        self.assertGreater(bbb_trade["shares"], 0)
+
+        # Final settlement matches _simulate_single_spy_rule
+        self.assertEqual(report["equity_curve"][-1]["invested"], 0.0)
+        self.assertEqual(report["equity_curve"][-1]["positions"], 0)
+        for row in report["equity_curve"]:
+            self.assertGreaterEqual(row["cash"], 0.0)
+            self.assertTrue(math.isclose(row["cash"] + row["invested"], row["equity"], abs_tol=1e-6))
+
+        total_pnl = sum(t["net_pnl"] for t in report["trades"])
+        self.assertTrue(
+            math.isclose(
+                report["portfolio"]["ending_equity"] - report["portfolio"]["starting_equity"],
+                total_pnl,
+                abs_tol=1e-6,
+            )
+        )
+        self.assertEqual(report["episodes"]["exit_reasons"]["horizon_limit"], 1)
+        self.assertEqual(report["episodes"]["exit_reasons"]["window_end"], 1)
+        json.dumps(report, allow_nan=False)
+
+    def test_run_backtest_gap_up_clamps_shares_without_negative_cash(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        # Both close at 100.0 on D0, then gap up +30% to 130.0 on D1 open
+        # AAA moves +5% on D0 (ranked 0), BBB moves +2% on D0 (ranked 1)
+        # Keep D0 close = 100.0 by setting prior close slightly lower
+        aaa_closes = [95.0] * len(hist_days) + [100.0, 130.0, 130.0]
+        aaa_opens = [95.0] * len(hist_days) + [95.0, 130.0, 130.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = aaa_opens
+
+        bbb_closes = [98.0] * len(hist_days) + [100.0, 130.0, 130.0]
+        bbb_opens = [98.0] * len(hist_days) + [98.0, 130.0, 130.0]
+        bbb_df = _make_daily_df(all_days, bbb_closes)
+        bbb_df["open"] = bbb_opens
+
+        mock_nc = _make_news_client(
+            {
+                eval_days[0]: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA announces blowout guidance",
+                        summary="Raised outlook.",
+                        created_at=datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    ),
+                    SimpleNamespace(
+                        symbols=["BBB"],
+                        headline="BBB signs multiyear enterprise deal",
+                        summary="New revenue.",
+                        created_at=datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 12, 30, tzinfo=ET_TZ),
+                        source="reuters",
+                    ),
+                ]
+            }
+        )
+
+        def always_buy_llm(system_prompt, user_payload, model, temperature, api_key):
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.70,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Strong"],
+                    "rationale": "Solid",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.50, "rationale": "Not priced in"})
+            if "Portfolio Manager" in system_prompt:
+                return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+            return json.dumps({"audit_note": "ok"})
+
+        cfg = PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        report = run_backtest(
+            symbols=["AAA", "BBB"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df, "BBB": bbb_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=always_buy_llm,
+        )
+
+        trades_by_sym = {t["symbol"]: t for t in report["trades"]}
+        # Planned: 500 shares each at D0 close 100.0
+        # D1 open 130.0: AAA takes 500 * 130 * 1.001 = 65_065.0; remaining cash = 34_935.0
+        # BBB clamps to floor(34_935.0 / (130 * 1.001)) = 268 shares
+        self.assertEqual(trades_by_sym["AAA"]["shares"], 500)
+        self.assertEqual(trades_by_sym["BBB"]["shares"], 268)
+        for row in report["equity_curve"]:
+            self.assertGreaterEqual(row["cash"], 0.0)
+            self.assertTrue(math.isclose(row["cash"] + row["invested"], row["equity"], abs_tol=1e-6))
+
+    def test_run_backtest_zero_trades_produces_valid_json_and_csv(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+        aaa_df = _make_daily_df(all_days, [50.0] * len(all_days))
+        aaa_df["open"] = 50.0
+
+        empty_nc = _make_news_client({})
+        report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=PolicyConfig(),
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=empty_nc,
+        )
+
+        self.assertEqual(report["portfolio"]["total_return_pct"], 0.0)
+        self.assertEqual(report["portfolio"]["total_trades"], 0)
+        self.assertEqual(report["episodes"]["coverage_pct"], 0.0)
+        self.assertEqual(report["trades"], [])
+        self.assertEqual(report["equity_curve"][-1]["equity"], 100_000.0)
+        strict_json = json.dumps(report, allow_nan=False)
+        self.assertIn('"total_trades": 0', strict_json)
+
+        # Summary formatting must succeed without tabulate installed
+        with patch.dict(sys.modules, {"tabulate": None}):
+            summary = format_summary(report)
+        self.assertIn("SPY Buy-and-Hold", summary)
+        self.assertIn("SPY 1/20-Day MA", summary)
+        self.assertIn("0.00%", summary)
+
+        # End-to-end CLI smoke check in rules-only mode with --csv and --json (mocked Alpaca clients)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = os.path.join(tmpdir, "out.csv")
+            fake_spy_bars = {
+                "SPY": [
+                    _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 100.0, 101.0, 99.0, 100.0, 1e6)
+                    for d in all_days
+                ]
+            }
+            fake_dc = MagicMock()
+            fake_dc.get_stock_bars.return_value = SimpleNamespace(data=fake_spy_bars)
+            fake_tc = MagicMock()
+            fake_tc.get_all_assets.return_value = [
+                SimpleNamespace(symbol="AAA", tradable=True, status="active", asset_class="us_equity", exchange="NASDAQ")
+            ]
+            with (
+                patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=False),
+                patch("scripts.backtest.TradingClient", return_value=fake_tc),
+                patch("scripts.backtest.StockHistoricalDataClient", return_value=fake_dc),
+                patch("scripts.backtest.NewsClient", return_value=empty_nc),
+                patch("builtins.print") as mock_print,
+            ):
+                rc = main(
+                    [
+                        "AAA",
+                        "--start",
+                        eval_days[0].isoformat(),
+                        "--end",
+                        eval_days[-1].isoformat(),
+                        "--mode",
+                        "rules-only",
+                        "--csv",
+                        csv_path,
+                        "--json",
+                        "--no-log-file",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            printed = mock_print.call_args.args[0]
+            parsed = json.loads(printed)
+            json.dumps(parsed, allow_nan=False)
+            self.assertEqual(parsed["portfolio"]["total_trades"], 0)
+            self.assertTrue(os.path.isfile(csv_path))
+            with open(csv_path, encoding="utf-8") as fh:
+                lines = [ln.strip() for ln in fh if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("entry_date,exit_date,symbol", lines[0])

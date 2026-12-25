@@ -1,30 +1,72 @@
-"""Point-in-time Alpaca data loader, daily event screener, and SPY benchmarks."""
+"""Point-in-time Alpaca data loader, event screener, portfolio simulator, and CLI."""
 
 from __future__ import annotations
 
+import argparse
+import csv
+import json
+import logging
 import math
+import os
 import statistics
-from datetime import date, datetime, time, timezone
+import sys
+from dataclasses import dataclass, replace
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 import pandas as pd
 from alpaca.data.enums import DataFeed
+from alpaca.data.historical import NewsClient, StockHistoricalDataClient
 from alpaca.data.requests import NewsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
+from alpaca.trading.client import TradingClient
 
-from scripts.fbpa_engine import ET_TZ
+if __name__ == "__main__" and __package__ is None:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from scripts.fbpa_engine import (
+    ET_TZ,
+    DecisionCard,
+    LLMCaller,
+    PolicyConfig,
+    build_causal_snapshot,
+    evaluate_snapshot,
+)
+from scripts.universe import resolve_universe
 
 BARS_BATCH_SIZE = 200
 NEWS_BATCH_SIZE = 50
+DEFAULT_STARTING_EQUITY = 100_000.0
 DEFAULT_FEE_BPS = 10.0
 DEFAULT_MAX_CANDIDATES_PER_DAY = 10
 DEFAULT_MAX_NEWS_SYMBOLS = 3
+DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_WARMUP_DAYS = 45
 _BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 _MIN_RVOL = 0.1
 _MAX_RVOL = 20.0
 _PRIOR_VOL_WINDOW = 20
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
+_VALID_MODES = frozenset({"fbpa", "no-news", "rules-only"})
+_EXIT_REASON_KEYS = ("hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
+TRADE_CSV_COLUMNS = [
+    "entry_date",
+    "exit_date",
+    "symbol",
+    "shares",
+    "entry_avg_price",
+    "exit_price",
+    "entry_cost",
+    "exit_proceeds",
+    "fees",
+    "net_pnl",
+    "net_return_pct",
+    "holding_days",
+    "max_drawdown_pct",
+    "exit_reason",
+]
+logger = logging.getLogger("fbpa_swing_backtest")
 
 
 def _to_date(value: Any) -> date:
@@ -515,3 +557,853 @@ def simulate_spy_benchmarks(
         "buy_and_hold": _simulate_single_spy_rule(spy_df, eval_days, starting_equity, fee_rate, use_ma20=False),
         "ma20": _simulate_single_spy_rule(spy_df, eval_days, starting_equity, fee_rate, use_ma20=True),
     }
+
+
+@dataclass
+class _Position:
+    symbol: str
+    shares: int
+    entry_date: date
+    entry_day_idx: int
+    entry_notional_total: float
+    entry_cost_total: float
+    fees_paid: float
+    peak_close: float
+    max_drawdown_pct: float
+    card: DecisionCard
+
+
+@dataclass
+class _PendingOrder:
+    symbol: str
+    action: str
+    planned_shares: int
+    rank: int
+    card: DecisionCard
+    exit_reason: str = ""
+
+
+def _build_price_lookup(df: pd.DataFrame) -> dict[date, tuple[float, float]]:
+    return {
+        row["date"]: (float(row["open"]), float(row["close"]))
+        for _, row in df.iterrows()
+    }
+
+
+def _classify_exit_reason(card: DecisionCard, days_held: int, config: PolicyConfig) -> str:
+    if days_held >= config.horizon:
+        return "horizon_limit"
+    if card.u_tilde is not None and card.u_tilde < config.exit_u_max:
+        return "hysteresis_u"
+    if card.e_hat is not None and card.e_hat < config.exit_e_max:
+        return "hysteresis_e"
+    return "hysteresis_u"
+
+
+def _record_closed_trade(
+    pos: _Position,
+    exit_date: date,
+    exit_price: float,
+    holding_days: int,
+    exit_reason: str,
+    fee_rate: float,
+) -> tuple[dict[str, Any], float, float, float]:
+    notional = pos.shares * exit_price
+    exit_fee = notional * fee_rate
+    proceeds = notional - exit_fee
+    net_pnl = proceeds - pos.entry_cost_total
+    entry_avg_price = (pos.entry_notional_total / pos.shares) if pos.shares > 0 else 0.0
+    net_return_pct = (net_pnl / pos.entry_cost_total * 100.0) if pos.entry_cost_total > 0.0 else 0.0
+    trade = {
+        "entry_date": pos.entry_date.isoformat(),
+        "exit_date": exit_date.isoformat(),
+        "symbol": pos.symbol,
+        "shares": pos.shares,
+        "entry_avg_price": entry_avg_price,
+        "exit_price": exit_price,
+        "entry_cost": pos.entry_cost_total,
+        "exit_proceeds": proceeds,
+        "fees": pos.fees_paid + exit_fee,
+        "net_pnl": net_pnl,
+        "net_return_pct": net_return_pct,
+        "holding_days": holding_days,
+        "max_drawdown_pct": pos.max_drawdown_pct,
+        "exit_reason": exit_reason,
+    }
+    return trade, proceeds, exit_fee, notional
+
+
+def _filter_fresh_news(
+    bounded_news: dict[str, list[dict[str, Any]]],
+    fresh_start_et: datetime,
+) -> dict[str, list[dict[str, Any]]]:
+    fresh: dict[str, list[dict[str, Any]]] = {}
+    for sym, items in bounded_news.items():
+        kept = []
+        for item in items:
+            created_et = _to_et_datetime(item.get("created_at"))
+            if created_et is not None and created_et >= fresh_start_et:
+                kept.append(item)
+        if kept:
+            fresh[sym] = kept
+    return fresh
+
+
+def _compute_episode_metrics(
+    trades: list[dict[str, Any]],
+    total_new_candidates: int,
+    evaluated_candidates: int,
+    entered_trades: int,
+    top_ups_count: int,
+    skipped_slot_or_cash_cap: int,
+) -> dict[str, Any]:
+    trade_returns = [float(t["net_return_pct"]) for t in trades]
+    trade_pnls = [float(t["net_pnl"]) for t in trades]
+    holding_days_list = [int(t["holding_days"]) for t in trades]
+    trade_mdds = [float(t["max_drawdown_pct"]) for t in trades]
+
+    wins = [r for r in trade_returns if r > 0.0]
+    losses = [r for r in trade_returns if r < 0.0]
+    gross_profit = sum(p for p in trade_pnls if p > 0.0)
+    gross_loss = abs(sum(p for p in trade_pnls if p < 0.0))
+
+    avg_win = statistics.fmean(wins) if wins else 0.0
+    avg_loss = statistics.fmean(losses) if losses else 0.0
+    mean_ret = statistics.fmean(trade_returns) if trade_returns else 0.0
+    median_ret = statistics.median(trade_returns) if trade_returns else 0.0
+    if len(trade_returns) >= 2:
+        std_ret = statistics.stdev(trade_returns)
+        trade_sharpe = (mean_ret / std_ret) if std_ret > 0.0 else 0.0
+    else:
+        trade_sharpe = 0.0
+
+    exit_reasons = {key: 0 for key in _EXIT_REASON_KEYS}
+    for trade in trades:
+        reason = str(trade.get("exit_reason") or "")
+        exit_reasons[reason] = exit_reasons.get(reason, 0) + 1
+
+    coverage_pct = (entered_trades / total_new_candidates * 100.0) if total_new_candidates > 0 else 0.0
+    return {
+        "total_new_candidates": total_new_candidates,
+        "evaluated_candidates": evaluated_candidates,
+        "entered_trades": entered_trades,
+        "coverage_pct": coverage_pct,
+        "top_ups_count": top_ups_count,
+        "skipped_slot_or_cash_cap": skipped_slot_or_cash_cap,
+        "win_rate_pct": (len(wins) / len(trade_returns) * 100.0) if trade_returns else 0.0,
+        "profit_factor": (gross_profit / gross_loss) if gross_loss > 0.0 else None,
+        "payoff_ratio": (avg_win / abs(avg_loss)) if wins and losses and avg_loss != 0.0 else None,
+        "expectancy_pct": mean_ret,
+        "mean_trade_return_pct": mean_ret,
+        "mean_net_return_pct": mean_ret,
+        "median_net_return_pct": median_ret,
+        "best_trade_pct": max(trade_returns) if trade_returns else 0.0,
+        "worst_trade_pct": min(trade_returns) if trade_returns else 0.0,
+        "trade_sharpe": trade_sharpe,
+        "event_sharpe": trade_sharpe,
+        "avg_holding_days": statistics.fmean(holding_days_list) if holding_days_list else 0.0,
+        "median_holding_days": statistics.median(holding_days_list) if holding_days_list else 0.0,
+        "min_holding_days": min(holding_days_list) if holding_days_list else 0,
+        "max_holding_days": max(holding_days_list) if holding_days_list else 0,
+        "total_position_days": sum(holding_days_list),
+        "exit_reasons": exit_reasons,
+        "avg_trade_mdd_pct": statistics.fmean(trade_mdds) if trade_mdds else 0.0,
+    }
+
+
+def run_backtest(
+    symbols: list[str],
+    trading_days: list[date],
+    bars_by_symbol: dict[str, pd.DataFrame],
+    spy_bars: pd.DataFrame,
+    config: PolicyConfig | None = None,
+    mode: str = "fbpa",
+    starting_equity: float = DEFAULT_STARTING_EQUITY,
+    compound: bool = True,
+    max_candidates_per_day: int = DEFAULT_MAX_CANDIDATES_PER_DAY,
+    max_news_symbols: int = DEFAULT_MAX_NEWS_SYMBOLS,
+    deidentify: bool = False,
+    deepseek_api_key: str = "",
+    deepseek_model: str = DEFAULT_DEEPSEEK_MODEL,
+    news_client=None,
+    llm_caller: LLMCaller | None = None,
+    log: logging.Logger | None = None,
+) -> dict[str, Any]:
+    """Simulate a point-in-time FBPA swing portfolio with next-open execution."""
+    mode_key = mode.strip().lower()
+    if mode_key not in _VALID_MODES:
+        raise ValueError(f"Unsupported mode '{mode}'. Expected 'fbpa', 'no-news', or 'rules-only'.")
+    if starting_equity <= 0.0 or not math.isfinite(starting_equity):
+        raise ValueError("starting_equity must be a positive finite number.")
+
+    cfg = config or PolicyConfig()
+    if cfg.horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+    if cfg.max_positions < 1:
+        raise ValueError("max_positions must be >= 1.")
+    if cfg.fee_bps < 0.0 or not math.isfinite(cfg.fee_bps):
+        raise ValueError("fee_bps must be a non-negative finite number.")
+
+    active_log = log or logger
+    fee_rate = float(cfg.fee_bps) / 10_000.0
+    eval_days = sorted({_to_date(d) for d in trading_days})
+    universe_symbols = _clean_symbols(symbols)
+
+    norm_bars: dict[str, pd.DataFrame] = {}
+    price_lookup: dict[str, dict[date, tuple[float, float]]] = {}
+    for sym in universe_symbols:
+        df = _normalize_bar_frame(bars_by_symbol.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)))
+        if not df.empty:
+            norm_bars[sym] = df
+            price_lookup[sym] = _build_price_lookup(df)
+    spy_df = _normalize_bar_frame(spy_bars)
+
+    cash = float(starting_equity)
+    positions: dict[str, _Position] = {}
+    pending_orders: list[_PendingOrder] = []
+    trades: list[dict[str, Any]] = []
+    equity_curve: list[dict[str, Any]] = []
+    pos_counts: list[int] = []
+    exposure_pcts: list[float] = []
+    exposed_days = 0
+    total_fees = 0.0
+    total_traded_notional = 0.0
+    total_new_candidates = 0
+    evaluated_candidates = 0
+    entered_trades = 0
+    top_ups_count = 0
+    skipped_slot_or_cash_cap = 0
+    fallback_count = 0
+
+    last_idx = len(eval_days) - 1
+    for idx, day_d in enumerate(eval_days):
+        # Morning D open: execute Sells first to free slots and cash, then Buys/TopUps in rank order.
+        if pending_orders:
+            sells = [order for order in pending_orders if order.action == "Sell"]
+            entries = sorted(
+                (order for order in pending_orders if order.action in ("Buy", "TopUp")),
+                key=lambda item: item.rank,
+            )
+            pending_orders = []
+
+            for order in sells:
+                pos = positions.get(order.symbol)
+                bar_pair = price_lookup.get(order.symbol, {}).get(day_d)
+                if pos is None or bar_pair is None or bar_pair[0] <= 0.0:
+                    continue
+                open_px = bar_pair[0]
+                trade, proceeds, exit_fee, notional = _record_closed_trade(
+                    pos=pos,
+                    exit_date=day_d,
+                    exit_price=open_px,
+                    holding_days=idx - pos.entry_day_idx,
+                    exit_reason=order.exit_reason,
+                    fee_rate=fee_rate,
+                )
+                cash += proceeds
+                total_fees += exit_fee
+                total_traded_notional += notional
+                trades.append(trade)
+                del positions[order.symbol]
+                active_log.debug(
+                    "%s SELL %s qty=%d px=%.4f pnl=%.2f reason=%s",
+                    day_d,
+                    order.symbol,
+                    trade["shares"],
+                    open_px,
+                    trade["net_pnl"],
+                    order.exit_reason,
+                )
+
+            for order in entries:
+                bar_pair = price_lookup.get(order.symbol, {}).get(day_d)
+                if bar_pair is None or bar_pair[0] <= 0.0:
+                    skipped_slot_or_cash_cap += 1
+                    continue
+                open_px = bar_pair[0]
+                unit_cost = open_px * (1.0 + fee_rate)
+                max_affordable = math.floor(cash / unit_cost) if unit_cost > 0.0 else 0
+                qty = min(order.planned_shares, max_affordable)
+
+                if order.action == "Buy":
+                    if order.symbol in positions or len(positions) >= cfg.max_positions or qty < 1:
+                        skipped_slot_or_cash_cap += 1
+                        continue
+                    notional = qty * open_px
+                    fee = notional * fee_rate
+                    cash = max(0.0, cash - (notional + fee))
+                    total_fees += fee
+                    total_traded_notional += notional
+                    entered_trades += 1
+                    card = replace(order.card, entry_date=day_d, days_held=0)
+                    positions[order.symbol] = _Position(
+                        symbol=order.symbol,
+                        shares=qty,
+                        entry_date=day_d,
+                        entry_day_idx=idx,
+                        entry_notional_total=notional,
+                        entry_cost_total=notional + fee,
+                        fees_paid=fee,
+                        peak_close=0.0,
+                        max_drawdown_pct=0.0,
+                        card=card,
+                    )
+                    active_log.debug("%s BUY %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
+                else:
+                    pos = positions.get(order.symbol)
+                    if pos is None:
+                        continue
+                    # Preserve initial entry_date and entry_day_idx across top-ups.
+                    pos.card = replace(order.card, entry_date=pos.entry_date, days_held=idx - pos.entry_day_idx)
+                    if qty < 1:
+                        skipped_slot_or_cash_cap += 1
+                        continue
+                    notional = qty * open_px
+                    fee = notional * fee_rate
+                    cash = max(0.0, cash - (notional + fee))
+                    total_fees += fee
+                    total_traded_notional += notional
+                    top_ups_count += 1
+                    pos.shares += qty
+                    pos.entry_notional_total += notional
+                    pos.entry_cost_total += notional + fee
+                    pos.fees_paid += fee
+                    active_log.debug("%s TOPUP %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
+
+        # Close D mark-to-market and intra-trade drawdown tracking.
+        invested_d = 0.0
+        close_prices_d: dict[str, float] = {}
+        for sym, pos in positions.items():
+            bar_pair = price_lookup.get(sym, {}).get(day_d)
+            close_px = bar_pair[1] if bar_pair is not None else (
+                pos.peak_close if pos.peak_close > 0.0 else pos.entry_notional_total / pos.shares
+            )
+            close_prices_d[sym] = close_px
+            invested_d += pos.shares * close_px
+            if pos.peak_close <= 0.0 or close_px >= pos.peak_close:
+                pos.peak_close = close_px
+            else:
+                dd_pct = ((pos.peak_close - close_px) / pos.peak_close) * 100.0
+                pos.max_drawdown_pct = max(pos.max_drawdown_pct, dd_pct)
+
+        equity_d = cash + invested_d
+        pos_count_d = len(positions)
+        if pos_count_d > 0:
+            exposed_days += 1
+        pos_counts.append(pos_count_d)
+        exposure_pcts.append((invested_d / equity_d * 100.0) if equity_d > 0.0 else 0.0)
+        equity_curve.append(
+            {
+                "date": day_d.isoformat(),
+                "equity": equity_d,
+                "cash": cash,
+                "invested": invested_d,
+                "positions": pos_count_d,
+            }
+        )
+
+        # Final day settlement at trading_days[-1] close (matches SPY benchmark settlement).
+        if idx == last_idx:
+            for sym in sorted(list(positions.keys())):
+                pos = positions[sym]
+                close_px = close_prices_d[sym]
+                trade, proceeds, exit_fee, notional = _record_closed_trade(
+                    pos=pos,
+                    exit_date=day_d,
+                    exit_price=close_px,
+                    holding_days=idx - pos.entry_day_idx + 1,
+                    exit_reason="window_end",
+                    fee_rate=fee_rate,
+                )
+                cash += proceeds
+                total_fees += exit_fee
+                total_traded_notional += notional
+                trades.append(trade)
+                del positions[sym]
+            if trades:
+                equity_curve[-1]["equity"] = cash
+                equity_curve[-1]["cash"] = cash
+                equity_curve[-1]["invested"] = 0.0
+                equity_curve[-1]["positions"] = 0
+            continue
+
+        if mode_key == "rules-only":
+            continue
+
+        # Post-close D decisions strictly bounded to D 16:00 ET.
+        window_end_et = datetime(day_d.year, day_d.month, day_d.day, 16, 0, tzinfo=ET_TZ)
+        window_start_et = window_end_et - timedelta(days=3)
+        fresh_start_et = window_end_et - timedelta(days=1)
+        query_symbols = _clean_symbols(universe_symbols + list(positions.keys()))
+        bounded_news = fetch_bounded_news(
+            news_client,
+            query_symbols,
+            window_start_et,
+            window_end_et,
+            max_news_symbols=max_news_symbols,
+        )
+        include_news = mode_key == "fbpa"
+        sizing_equity = equity_d if compound else float(starting_equity)
+        next_orders: list[_PendingOrder] = []
+        pending_sells_count = 0
+
+        # 1. Re-evaluate all held symbols first so sells free slots for new entries.
+        for sym in sorted(positions.keys()):
+            pos = positions[sym]
+            close_px = close_prices_d[sym]
+            days_held = idx - pos.entry_day_idx
+            current_weight = (pos.shares * close_px / equity_d) if equity_d > 0.0 else 0.0
+            snap = build_causal_snapshot(
+                symbol=sym,
+                as_of_date=day_d,
+                stock_bars=norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)),
+                spy_bars=spy_df,
+                raw_news=bounded_news.get(sym, []),
+                prior_card=pos.card,
+                current_weight=current_weight,
+                deidentify=deidentify,
+                include_news=include_news,
+                days_held=days_held,
+            )
+            action, target_weight, card, used_fallback = evaluate_snapshot(
+                snapshot=snap,
+                api_key=deepseek_api_key,
+                model=deepseek_model,
+                mode=mode_key,
+                config=cfg,
+                open_positions=len(positions) - pending_sells_count,
+                llm_caller=llm_caller,
+            )
+            if used_fallback:
+                fallback_count += 1
+            if action == "Sell":
+                reason = _classify_exit_reason(card, days_held, cfg)
+                pending_sells_count += 1
+                next_orders.append(
+                    _PendingOrder(
+                        symbol=sym,
+                        action="Sell",
+                        planned_shares=pos.shares,
+                        rank=0,
+                        card=card,
+                        exit_reason=reason,
+                    )
+                )
+            elif action == "TopUp" and close_px > 0.0:
+                target_shares = math.floor((target_weight * sizing_equity) / close_px)
+                shortfall = target_shares - pos.shares
+                if shortfall >= 1:
+                    next_orders.append(
+                        _PendingOrder(
+                            symbol=sym,
+                            action="TopUp",
+                            planned_shares=shortfall,
+                            rank=len(next_orders),
+                            card=card,
+                        )
+                    )
+                else:
+                    pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
+            else:
+                pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
+
+        # 2. Screen fresh-news candidates and evaluate up to max_candidates_per_day.
+        fresh_news = _filter_fresh_news(bounded_news, fresh_start_et)
+        ranked_candidates = rank_daily_candidates(
+            day_d=day_d,
+            bars_by_symbol=norm_bars,
+            spy_bars=spy_df,
+            news_by_symbol=fresh_news,
+            held_symbols=set(positions.keys()),
+            max_candidates_per_day=max_candidates_per_day,
+        )
+        total_new_candidates += len(ranked_candidates)
+        projected_open = len(positions) - pending_sells_count
+
+        for rank_idx, sym in enumerate(ranked_candidates):
+            bar_pair = price_lookup.get(sym, {}).get(day_d)
+            if bar_pair is None or bar_pair[1] <= 0.0:
+                continue
+            close_px = bar_pair[1]
+            evaluated_candidates += 1
+            snap = build_causal_snapshot(
+                symbol=sym,
+                as_of_date=day_d,
+                stock_bars=norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)),
+                spy_bars=spy_df,
+                raw_news=bounded_news.get(sym, []),
+                prior_card=None,
+                current_weight=0.0,
+                deidentify=deidentify,
+                include_news=include_news,
+                days_held=0,
+            )
+            action, target_weight, card, used_fallback = evaluate_snapshot(
+                snapshot=snap,
+                api_key=deepseek_api_key,
+                model=deepseek_model,
+                mode=mode_key,
+                config=cfg,
+                open_positions=projected_open,
+                llm_caller=llm_caller,
+            )
+            if used_fallback:
+                fallback_count += 1
+            if action == "Buy":
+                planned_shares = math.floor((target_weight * sizing_equity) / close_px)
+                if planned_shares >= 1:
+                    projected_open += 1
+                    next_orders.append(
+                        _PendingOrder(
+                            symbol=sym,
+                            action="Buy",
+                            planned_shares=planned_shares,
+                            rank=100 + rank_idx,
+                            card=card,
+                        )
+                    )
+                else:
+                    skipped_slot_or_cash_cap += 1
+
+        pending_orders = next_orders
+
+    trade_pnls = [float(t["net_pnl"]) for t in trades]
+    portfolio_metrics = _compute_equity_metrics(
+        equity_curve=equity_curve,
+        starting_equity=starting_equity,
+        total_fees=total_fees,
+        trade_pnls=trade_pnls,
+        exposed_days=exposed_days,
+        exposure_pcts=exposure_pcts,
+    )
+    portfolio_metrics.pop("equity_curve", None)
+
+    benchmarks = simulate_spy_benchmarks(
+        spy_bars=spy_df,
+        trading_days=eval_days,
+        starting_equity=starting_equity,
+        fee_bps=cfg.fee_bps,
+    )
+    spy_bh_ret = float(benchmarks["buy_and_hold"]["total_net_return_pct"])
+    avg_equity = (
+        statistics.fmean(float(row["equity"]) for row in equity_curve)
+        if equity_curve
+        else float(starting_equity)
+    )
+    portfolio_metrics.update(
+        {
+            "mode": mode_key,
+            "excess_return_vs_spy_pct": float(portfolio_metrics["total_net_return_pct"]) - spy_bh_ret,
+            "total_fees_paid": float(total_fees),
+            "fee_drag_pct": (float(total_fees) / float(starting_equity) * 100.0),
+            "avg_concurrent_positions": statistics.fmean(pos_counts) if pos_counts else 0.0,
+            "max_concurrent_positions": max(pos_counts) if pos_counts else 0,
+            "turnover_pct": (total_traded_notional / avg_equity * 100.0) if avg_equity > 0.0 else 0.0,
+            "fallback_count": fallback_count,
+        }
+    )
+
+    episode_metrics = _compute_episode_metrics(
+        trades=trades,
+        total_new_candidates=total_new_candidates,
+        evaluated_candidates=evaluated_candidates,
+        entered_trades=entered_trades,
+        top_ups_count=top_ups_count,
+        skipped_slot_or_cash_cap=skipped_slot_or_cash_cap,
+    )
+    return {
+        "portfolio": portfolio_metrics,
+        "episodes": episode_metrics,
+        "benchmarks": benchmarks,
+        "trades": trades,
+        "equity_curve": equity_curve,
+    }
+
+
+def _parse_cli_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        return date.fromisoformat(value.strip())
+    raise ValueError(f"Invalid date value: {value!r}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for the FBPA swing backtester."""
+    parser = argparse.ArgumentParser(
+        description="Point-in-time FBPA daily/multi-day swing trading backtester."
+    )
+    parser.add_argument("tickers", nargs="*", help="Optional explicit ticker symbols for smoke tests.")
+    parser.add_argument("--check", choices=("spus", "sp500"), default=None, help="Universe constituent preset.")
+    parser.add_argument("--universe-file", default=None, help="Optional local CSV override for universe constituents.")
+    parser.add_argument("--start", "--start-date", dest="start", type=date.fromisoformat, required=True, help="Start date (YYYY-MM-DD).")
+    parser.add_argument("--end", "--end-date", dest="end", type=date.fromisoformat, required=True, help="End date (YYYY-MM-DD).")
+    parser.add_argument("--horizon", type=int, default=5, help="Maximum holding horizon in trading days.")
+    parser.add_argument("--equity", type=float, default=DEFAULT_STARTING_EQUITY, help="Starting account equity.")
+    parser.add_argument("--no-compound", action="store_true", help="Size positions off starting equity instead of MTM equity.")
+    parser.add_argument("--max-positions", type=int, default=5, help="Maximum concurrent open positions.")
+    parser.add_argument("--fee-bps", type=float, default=DEFAULT_FEE_BPS, help="One-sided transaction fee in bps.")
+    parser.add_argument("--max-candidates-per-day", type=int, default=DEFAULT_MAX_CANDIDATES_PER_DAY, help="Max fresh-news candidates evaluated per day.")
+    parser.add_argument("--max-news-symbols", type=int, default=DEFAULT_MAX_NEWS_SYMBOLS, help="Max tagged symbols allowed per news article.")
+    parser.add_argument("--k-samples", type=int, default=3, help="Number of Portfolio Manager samples per evaluation.")
+    parser.add_argument("--temperature", type=float, default=0.3, help="Portfolio Manager sampling temperature.")
+    parser.add_argument("--delta-0", type=float, default=0.005, help="Upside calibration offset delta_0.")
+    parser.add_argument("--lambda-mom", type=float, default=0.12, help="5-day excess return momentum coefficient.")
+    parser.add_argument("--entry-u-min", type=float, default=0.52, help="Minimum calibrated upside probability for entry.")
+    parser.add_argument("--entry-e-min", type=float, default=0.15, help="Minimum median expected net return pct for entry.")
+    parser.add_argument("--entry-worst-min", type=float, default=0.18, help="Minimum worst-case expected net return pct for entry.")
+    parser.add_argument("--high-u-min", type=float, default=0.57, help="Calibrated upside threshold for full 1.0x slot sizing.")
+    parser.add_argument("--exit-u-max", type=float, default=0.45, help="Hysteretic exit floor on calibrated upside probability.")
+    parser.add_argument("--exit-e-max", type=float, default=-0.10, help="Hysteretic exit floor on median expected net return pct.")
+    parser.add_argument("--mode", choices=("fbpa", "no-news", "rules-only"), default="fbpa", help="Backtest mode.")
+    parser.add_argument("--deidentify", action="store_true", help="Mask ticker symbols in news text before LLM calls.")
+    parser.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca historical bar data feed.")
+    parser.add_argument("--deepseek-model", default=DEFAULT_DEEPSEEK_MODEL, help="DeepSeek model identifier.")
+    parser.add_argument("--csv", default=None, help="Optional path to export closed trades CSV.")
+    parser.add_argument("--json", action="store_true", help="Print strict JSON report to stdout.")
+    parser.add_argument("--log-file", default=None, help="Optional custom path for DEBUG execution log.")
+    parser.add_argument("--no-log-file", action="store_true", help="Disable writing a .log file.")
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable DEBUG logging on stderr.")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Only emit WARNING/ERROR logs on stderr.")
+    return parser
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    """Validate CLI flag combinations, bounds, and required credentials before network calls."""
+    has_check = bool(args.check)
+    has_tickers = bool(args.tickers)
+    has_file = bool(args.universe_file)
+    if has_check and has_tickers:
+        raise ValueError("Cannot specify both --check and positional TICKERS.")
+    if has_tickers and has_file:
+        raise ValueError("Cannot specify both positional TICKERS and --universe-file.")
+    if not has_check and not has_tickers and not has_file:
+        raise ValueError("Specify --check {spus,sp500}, --universe-file, or positional TICKERS.")
+
+    start_date = _parse_cli_date(args.start)
+    end_date = _parse_cli_date(args.end)
+    if start_date > end_date:
+        raise ValueError("start date must be <= end date.")
+
+    if args.horizon < 1:
+        raise ValueError("horizon must be >= 1.")
+    if args.equity <= 0.0 or not math.isfinite(args.equity):
+        raise ValueError("equity must be a positive finite number.")
+    if args.max_positions < 1:
+        raise ValueError("max_positions must be >= 1.")
+    if args.fee_bps < 0.0 or not math.isfinite(args.fee_bps):
+        raise ValueError("fee_bps must be a non-negative finite number.")
+    if args.max_candidates_per_day < 1:
+        raise ValueError("max_candidates_per_day must be >= 1.")
+    if args.max_news_symbols < 1:
+        raise ValueError("max_news_symbols must be >= 1.")
+    if args.k_samples < 1:
+        raise ValueError("k_samples must be >= 1.")
+    if args.temperature < 0.0 or not math.isfinite(args.temperature):
+        raise ValueError("temperature must be a non-negative finite number.")
+
+    mode_key = str(args.mode).strip().lower()
+    if mode_key not in _VALID_MODES:
+        raise ValueError(f"Unsupported mode '{args.mode}'. Expected 'fbpa', 'no-news', or 'rules-only'.")
+    if mode_key in ("fbpa", "no-news") and not (os.environ.get("DEEPSEEK_API_KEY") or "").strip():
+        raise ValueError("DEEPSEEK_API_KEY is required for --mode fbpa and --mode no-news.")
+
+
+def _fmt_num(value: float | None, suffix: str = "", decimals: int = 2) -> str:
+    if value is None or not math.isfinite(value):
+        return "N/A"
+    return f"{value:.{decimals}f}{suffix}"
+
+
+def _render_table(rows: list[list[str]], headers: list[str]) -> str:
+    try:
+        from tabulate import tabulate
+
+        return tabulate(rows, headers=headers, tablefmt="github")
+    except ImportError:
+        widths = [len(h) for h in headers]
+        for row in rows:
+            for idx, cell in enumerate(row):
+                widths[idx] = max(widths[idx], len(str(cell)))
+        header_line = " | ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
+        sep_line = "-+-".join("-" * widths[i] for i in range(len(headers)))
+        body_lines = [
+            " | ".join(str(cell).ljust(widths[i]) for i, cell in enumerate(row))
+            for row in rows
+        ]
+        return "\n".join([header_line, sep_line, *body_lines])
+
+
+def format_summary(report: dict[str, Any]) -> str:
+    """Format portfolio, episode, and benchmark comparison tables (tabulate or plain-text fallback)."""
+    portfolio = report["portfolio"]
+    episodes = report["episodes"]
+    benchmarks = report["benchmarks"]
+    bh = benchmarks["buy_and_hold"]
+    ma = benchmarks["ma20"]
+    mode_label = str(portfolio.get("mode", "fbpa"))
+
+    headers = ["Metric", f"Strategy ({mode_label})", "SPY Buy-and-Hold", "SPY 1/20-Day MA"]
+    comp_rows = [
+        ["Total Net Return", _fmt_num(portfolio["total_net_return_pct"], "%"), _fmt_num(bh["total_net_return_pct"], "%"), _fmt_num(ma["total_net_return_pct"], "%")],
+        ["Exposure-Adj Return", _fmt_num(portfolio["exposure_adjusted_return_pct"], "%"), _fmt_num(bh["exposure_adjusted_return_pct"], "%"), _fmt_num(ma["exposure_adjusted_return_pct"], "%")],
+        ["Exposed Days", str(portfolio["exposed_days"]), str(bh["exposed_days"]), str(ma["exposed_days"])],
+        ["Avg Capital Exposure", _fmt_num(portfolio["avg_capital_exposure_pct"], "%"), _fmt_num(bh["avg_capital_exposure_pct"], "%"), _fmt_num(ma["avg_capital_exposure_pct"], "%")],
+        ["Sharpe Ratio", _fmt_num(portfolio["sharpe_ratio"]), _fmt_num(bh["sharpe_ratio"]), _fmt_num(ma["sharpe_ratio"])],
+        ["Sortino Ratio", _fmt_num(portfolio["sortino_ratio"]), _fmt_num(bh["sortino_ratio"]), _fmt_num(ma["sortino_ratio"])],
+        ["Calmar Ratio", _fmt_num(portfolio["calmar_ratio"]), _fmt_num(bh["calmar_ratio"]), _fmt_num(ma["calmar_ratio"])],
+        ["Profit Factor", _fmt_num(portfolio["profit_factor"]), _fmt_num(bh["profit_factor"]), _fmt_num(ma["profit_factor"])],
+        ["Max Drawdown", _fmt_num(portfolio["max_drawdown_pct"], "%"), _fmt_num(bh["max_drawdown_pct"], "%"), _fmt_num(ma["max_drawdown_pct"], "%")],
+    ]
+
+    ep_rows = [
+        ["Total Trades", str(portfolio["total_trades"])],
+        ["Candidates (New / Eval)", f"{episodes['total_new_candidates']} / {episodes['evaluated_candidates']}"],
+        ["Coverage", _fmt_num(episodes["coverage_pct"], "%")],
+        ["Top-Ups / Skipped", f"{episodes['top_ups_count']} / {episodes['skipped_slot_or_cash_cap']}"],
+        ["Win Rate", _fmt_num(episodes["win_rate_pct"], "%")],
+        ["Mean Trade Return", _fmt_num(episodes["mean_trade_return_pct"], "%")],
+        ["Trade Sharpe", _fmt_num(episodes["trade_sharpe"])],
+        ["Avg Holding Days", _fmt_num(episodes["avg_holding_days"])],
+        ["Avg Trade MDD", _fmt_num(episodes["avg_trade_mdd_pct"], "%")],
+        ["Total Fees Paid", f"${portfolio['total_fees']:.2f} ({_fmt_num(portfolio['fee_drag_pct'], '%')})"],
+        ["Turnover", _fmt_num(portfolio["turnover_pct"], "%")],
+        ["Excess Return vs SPY", _fmt_num(portfolio["excess_return_vs_spy_pct"], "%")],
+    ]
+
+    return "\n".join(
+        [
+            "Benchmark Comparison",
+            _render_table(comp_rows, headers),
+            "",
+            "Portfolio & Episode Summary",
+            _render_table(ep_rows, ["Metric", "Value"]),
+        ]
+    )
+
+
+def _default_log_path(now: datetime | None = None) -> str:
+    stamp = (now or datetime.now(ET_TZ)).strftime("%Y%m%d_%H%M%S")
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base_dir, "logs", f"backtest_{stamp}.log")
+
+
+def _configure_logging(log_file: str | None, verbose: bool, quiet: bool) -> None:
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+
+    console_level = logging.WARNING if quiet else (logging.DEBUG if verbose else logging.INFO)
+    console = logging.StreamHandler(sys.stderr)
+    console.setLevel(console_level)
+    console.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+    logger.addHandler(console)
+
+    if log_file:
+        parent = os.path.dirname(os.path.abspath(log_file))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        logger.addHandler(file_handler)
+
+
+def _write_trades_csv(path: str, trades: list[dict[str, Any]]) -> None:
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=TRADE_CSV_COLUMNS)
+        writer.writeheader()
+        for trade in trades:
+            writer.writerow({col: trade.get(col, "") for col in TRADE_CSV_COLUMNS})
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for the FBPA swing backtester."""
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        validate_args(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    log_path = None if args.no_log_file else (args.log_file or _default_log_path())
+    _configure_logging(log_path, verbose=args.verbose, quiet=args.quiet)
+
+    alpaca_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
+    alpaca_secret = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
+    if not alpaca_key or not alpaca_secret:
+        print("Error: Set ALPACA_API_KEY and ALPACA_SECRET_KEY environment variables.", file=sys.stderr)
+        return 2
+
+    trading_client = TradingClient(alpaca_key, alpaca_secret, paper=True)
+    data_client = StockHistoricalDataClient(alpaca_key, alpaca_secret)
+    news_client = NewsClient(alpaca_key, alpaca_secret)
+    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
+
+    universe = resolve_universe(
+        check=args.check,
+        tickers=args.tickers or None,
+        universe_file=args.universe_file,
+        trading_client=trading_client,
+    )
+    start_date = _parse_cli_date(args.start)
+    end_date = _parse_cli_date(args.end)
+    trading_days = get_trading_days(data_client, start_date, end_date, feed)
+    bars_start = start_date - timedelta(days=DEFAULT_WARMUP_DAYS)
+    all_bars = fetch_daily_bars_batched(data_client, universe + ["SPY"], bars_start, end_date, feed)
+    spy_bars = all_bars.pop("SPY", pd.DataFrame(columns=_BAR_COLUMNS))
+
+    config = PolicyConfig(
+        horizon=args.horizon,
+        max_positions=args.max_positions,
+        fee_bps=args.fee_bps,
+        k_samples=args.k_samples,
+        temperature=args.temperature,
+        delta_0=args.delta_0,
+        lambda_mom=args.lambda_mom,
+        entry_u_min=args.entry_u_min,
+        entry_e_min=args.entry_e_min,
+        entry_worst_min=args.entry_worst_min,
+        high_u_min=args.high_u_min,
+        exit_u_max=args.exit_u_max,
+        exit_e_max=args.exit_e_max,
+    )
+
+    report = run_backtest(
+        symbols=universe,
+        trading_days=trading_days,
+        bars_by_symbol=all_bars,
+        spy_bars=spy_bars,
+        config=config,
+        mode=args.mode,
+        starting_equity=args.equity,
+        compound=not args.no_compound,
+        max_candidates_per_day=args.max_candidates_per_day,
+        max_news_symbols=args.max_news_symbols,
+        deidentify=args.deidentify,
+        deepseek_api_key=(os.environ.get("DEEPSEEK_API_KEY") or "").strip(),
+        deepseek_model=args.deepseek_model,
+        news_client=news_client,
+        log=logger,
+    )
+
+    if args.csv:
+        _write_trades_csv(args.csv, report["trades"])
+
+    if args.json:
+        print(json.dumps(report, indent=2, allow_nan=False))
+    else:
+        print(format_summary(report))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
