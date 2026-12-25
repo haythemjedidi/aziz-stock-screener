@@ -16,7 +16,6 @@ from scripts.fbpa_engine import ET_TZ
 
 BARS_BATCH_SIZE = 200
 NEWS_BATCH_SIZE = 50
-NEWS_PAGE_LIMIT = 50
 DEFAULT_FEE_BPS = 10.0
 DEFAULT_MAX_CANDIDATES_PER_DAY = 10
 DEFAULT_MAX_NEWS_SYMBOLS = 3
@@ -208,7 +207,6 @@ def fetch_bounded_news(
                 symbols=",".join(batch),
                 start=start_et,
                 end=end_et,
-                limit=NEWS_PAGE_LIMIT,
                 sort="desc",
                 page_token=page_token,
             )
@@ -320,6 +318,8 @@ def _compute_equity_metrics(
     starting_equity: float,
     total_fees: float,
     trade_pnls: list[float],
+    exposed_days: int,
+    exposure_pcts: list[float],
 ) -> dict[str, Any]:
     ending_equity = float(equity_curve[-1]["equity"]) if equity_curve else float(starting_equity)
     total_return_pct = ((ending_equity / starting_equity) - 1.0) * 100.0
@@ -335,12 +335,9 @@ def _compute_equity_metrics(
     max_dd_pct = 0.0
     cur_underwater = 0
     max_underwater = 0
-    exposed_days = 0
-    exposure_pcts: list[float] = []
 
     for row in equity_curve:
         eq = float(row["equity"])
-        invested = float(row["invested"])
         daily_returns.append((eq / prev_eq - 1.0) if prev_eq > 0.0 else 0.0)
         prev_eq = eq
 
@@ -352,10 +349,6 @@ def _compute_equity_metrics(
             max_dd_pct = max(max_dd_pct, dd_pct)
             cur_underwater += 1
             max_underwater = max(max_underwater, cur_underwater)
-
-        if int(row["positions"]) > 0:
-            exposed_days += 1
-        exposure_pcts.append((invested / eq * 100.0) if eq > 0.0 else 0.0)
 
     if len(daily_returns) >= 2:
         mean_r = statistics.fmean(daily_returns)
@@ -421,6 +414,8 @@ def _simulate_single_spy_rule(
     total_fees = 0.0
     trade_pnls: list[float] = []
     equity_curve: list[dict[str, Any]] = []
+    session_exposed_days = 0
+    session_exposure_pcts: list[float] = []
     pending_action: str | None = None
 
     valid_days = [d for d in eval_days if d in bar_map]
@@ -450,6 +445,9 @@ def _simulate_single_spy_rule(
 
         invested = shares * close_px
         equity = cash + invested
+        if shares > 0:
+            session_exposed_days += 1
+        session_exposure_pcts.append((invested / equity * 100.0) if equity > 0.0 else 0.0)
         equity_curve.append(
             {
                 "date": day_d.isoformat(),
@@ -472,6 +470,8 @@ def _simulate_single_spy_rule(
                 entry_cost = 0.0
                 equity_curve[-1]["equity"] = cash
                 equity_curve[-1]["cash"] = cash
+                equity_curve[-1]["invested"] = 0.0
+                equity_curve[-1]["positions"] = 0
             continue
 
         if not use_ma20:
@@ -486,7 +486,14 @@ def _simulate_single_spy_rule(
                 elif close_px <= sma_20 and shares > 0:
                     pending_action = "sell"
 
-    return _compute_equity_metrics(equity_curve, starting_equity, total_fees, trade_pnls)
+    return _compute_equity_metrics(
+        equity_curve,
+        starting_equity,
+        total_fees,
+        trade_pnls,
+        session_exposed_days,
+        session_exposure_pcts,
+    )
 
 
 def simulate_spy_benchmarks(

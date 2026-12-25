@@ -200,6 +200,8 @@ class TestScreenerAndBenchmarks(unittest.TestCase):
 
         res = fetch_bounded_news(mock_nc, symbols, start_dt, end_dt, max_news_symbols=3)
         self.assertEqual(mock_nc.get_news.call_count, 3)
+        for call in mock_nc.get_news.call_args_list:
+            self.assertIsNone(call.args[0].limit)
         self.assertEqual(len(mock_nc.get_news.call_args_list[0].args[0].symbols.split(",")), 50)
         self.assertEqual(mock_nc.get_news.call_args_list[1].args[0].page_token, "page2")
         self.assertEqual(len(mock_nc.get_news.call_args_list[2].args[0].symbols.split(",")), 5)
@@ -308,9 +310,31 @@ class TestScreenerAndBenchmarks(unittest.TestCase):
         expected_bh_end = 0.10 + 95_904.0 - 95.904
         self.assertEqual(bh["total_trades"], 1)
         self.assertEqual(bh["exposed_days"], 4)
+        expected_bh_avg_exposure = (
+            (
+                0.0
+                + 104_895.0 / 104_895.10
+                + 94_905.0 / 94_905.10
+                + 93_906.0 / 93_906.10
+                + 95_904.0 / 95_904.10
+            )
+            / 5.0
+        ) * 100.0
+        self.assertTrue(math.isclose(bh["avg_capital_exposure_pct"], expected_bh_avg_exposure, abs_tol=1e-6))
+        self.assertEqual(bh["equity_curve"][-1]["invested"], 0.0)
+        self.assertEqual(bh["equity_curve"][-1]["positions"], 0)
         self.assertTrue(math.isclose(bh["total_fees"], expected_bh_fees, abs_tol=1e-6))
         self.assertTrue(math.isclose(bh["ending_equity"], expected_bh_end, abs_tol=1e-6))
         self.assertTrue(math.isclose(bh["total_return_pct"], bh["total_net_return_pct"], abs_tol=1e-9))
+
+        for name in ("buy_and_hold", "ma20"):
+            for row in res[name]["equity_curve"]:
+                self.assertTrue(
+                    math.isclose(row["cash"] + row["invested"], row["equity"], abs_tol=1e-6),
+                    msg=f"{name} {row['date']}: cash + invested != equity",
+                )
+                self.assertGreaterEqual(row["invested"], 0.0)
+                self.assertLessEqual(row["invested"], row["equity"] + 1e-6)
 
         # MA20:
         # day 20 close 100 <= sma 100 -> cash
