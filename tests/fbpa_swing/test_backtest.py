@@ -776,3 +776,185 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertEqual(rc_without_spy, 0)
         self.assertNotIn("SPY", without_spy_kwargs["bars_by_symbol"])
         self.assertFalse(without_spy_kwargs["spy_bars"].empty)
+
+    def test_validate_args_allows_finbert_without_deepseek_key_and_rejects_empty_model(self):
+        parser = build_arg_parser()
+        base = ["--check", "spus", "--start", "2026-06-01", "--end", "2026-06-10", "--mode", "finbert"]
+
+        env_no_key = dict(os.environ)
+        env_no_key.pop("DEEPSEEK_API_KEY", None)
+        with patch.dict(os.environ, env_no_key, clear=True):
+            args = parser.parse_args(base)
+            validate_args(args)
+            self.assertEqual(args.finbert_model, "ProsusAI/finbert")
+            self.assertEqual(args.finbert_device, "auto")
+
+            args_custom = parser.parse_args(base + ["--finbert-model", "yiyanghkust/finbert-tone", "--finbert-device", "cpu"])
+            validate_args(args_custom)
+            self.assertEqual(args_custom.finbert_model, "yiyanghkust/finbert-tone")
+            self.assertEqual(args_custom.finbert_device, "cpu")
+
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--finbert-model", ""]))
+            with self.assertRaises(ValueError):
+                validate_args(parser.parse_args(base + ["--finbert-model", "   "]))
+
+    def test_run_backtest_finbert_end_to_end_and_fail_fast_scorer_init(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=6)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        aaa_closes = [100.0] * len(hist_days) + [101.0, 101.0, 101.0, 101.0, 101.0, 101.0]
+        aaa_opens = [100.0] * len(hist_days) + [100.0, 101.0, 101.0, 101.0, 101.0, 101.0]
+        aaa_vols = [1_000_000.0] * len(hist_days) + [1_500_000.0] + [1_000_000.0] * 5
+        aaa_df = _make_daily_df(all_days, aaa_closes, aaa_vols)
+        aaa_df["open"] = aaa_opens
+
+        # Positive news strictly on D0; falls outside 72h lookback by D4/D5.
+        d0 = eval_days[0]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA raises FY2026 revenue guidance by 15%",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ]
+            }
+        )
+
+        scored_batches: list[list[str]] = []
+
+        def fake_scorer(texts: list[str]) -> list[dict[str, float]]:
+            scored_batches.append(list(texts))
+            return [{"positive": 0.96, "negative": 0.01, "neutral": 0.03} for _ in texts]
+
+        def fail_llm(*args, **kwargs):
+            raise AssertionError("LLM caller must not be invoked in finbert mode.")
+
+        def fail_network(*args, **kwargs):
+            raise AssertionError("Network call must not happen in finbert mode.")
+
+        cfg = PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0)
+        with (
+            patch("scripts.fbpa_engine.urllib.request.urlopen", side_effect=fail_network),
+            patch("scripts.backtest.load_finbert_scorer", side_effect=AssertionError("Should not load scorer when injected.")),
+        ):
+            report = run_backtest(
+                symbols=["AAA"],
+                trading_days=eval_days,
+                bars_by_symbol={"AAA": aaa_df},
+                spy_bars=spy_df,
+                config=cfg,
+                mode="finbert",
+                starting_equity=100_000.0,
+                deepseek_api_key="",
+                news_client=mock_nc,
+                llm_caller=fail_llm,
+                finbert_scorer=fake_scorer,
+            )
+
+        self.assertEqual(report["portfolio"]["mode"], "finbert")
+        self.assertEqual(report["portfolio"]["fallback_count"], 0)
+        self.assertGreaterEqual(len(scored_batches), 1)
+        self.assertEqual(len(report["trades"]), 1)
+        trade = report["trades"][0]
+        self.assertEqual(trade["symbol"], "AAA")
+        self.assertEqual(trade["entry_date"], eval_days[1].isoformat())
+        self.assertEqual(trade["exit_date"], eval_days[5].isoformat())
+        self.assertEqual(trade["exit_reason"], "window_end")
+        self.assertGreater(trade["shares"], 0)
+        for row in report["equity_curve"]:
+            self.assertGreaterEqual(row["cash"], 0.0)
+            self.assertTrue(math.isclose(row["cash"] + row["invested"], row["equity"], abs_tol=1e-6))
+        json.dumps(report, allow_nan=False)
+
+        # Fail-fast: when finbert_scorer=None, loader RuntimeError propagates before iterating trading days.
+        failing_nc = MagicMock()
+        with patch(
+            "scripts.backtest.load_finbert_scorer",
+            side_effect=RuntimeError("transformers missing"),
+        ) as mock_loader:
+            with self.assertRaisesRegex(RuntimeError, "transformers missing"):
+                run_backtest(
+                    symbols=["AAA"],
+                    trading_days=eval_days,
+                    bars_by_symbol={"AAA": aaa_df},
+                    spy_bars=spy_df,
+                    config=cfg,
+                    mode="finbert",
+                    deepseek_api_key="",
+                    news_client=failing_nc,
+                    finbert_model="custom/finbert",
+                    finbert_device="cpu",
+                    finbert_scorer=None,
+                )
+        mock_loader.assert_called_once_with("custom/finbert", "cpu")
+        failing_nc.get_news.assert_not_called()
+
+    def test_main_forwards_finbert_flags_to_run_backtest(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+        fake_bars = {
+            "SPY": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 100.0, 101.0, 99.0, 100.0, 1e6)
+                for d in all_days
+            ],
+            "AAA": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 50.0, 51.0, 49.0, 50.0, 1e6)
+                for d in all_days
+            ],
+        }
+        fake_dc = MagicMock()
+        fake_dc.get_stock_bars.return_value = SimpleNamespace(data=fake_bars)
+        fake_tc = MagicMock()
+        fake_tc.get_all_assets.return_value = [
+            SimpleNamespace(symbol="AAA", tradable=True, status="active", asset_class="us_equity", exchange="NASDAQ"),
+        ]
+        empty_report = {
+            "portfolio": {"total_trades": 0, "mode": "finbert"},
+            "episodes": {},
+            "benchmarks": {},
+            "trades": [],
+            "equity_curve": [],
+        }
+        env_no_deepseek = dict(os.environ)
+        env_no_deepseek.pop("DEEPSEEK_API_KEY", None)
+        env_no_deepseek.update({"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"})
+        with (
+            patch.dict(os.environ, env_no_deepseek, clear=True),
+            patch("scripts.backtest.TradingClient", return_value=fake_tc),
+            patch("scripts.backtest.StockHistoricalDataClient", return_value=fake_dc),
+            patch("scripts.backtest.NewsClient", return_value=_make_news_client({})),
+            patch("scripts.backtest.run_backtest", return_value=empty_report) as mock_run,
+            patch("builtins.print"),
+        ):
+            rc = main(
+                [
+                    "AAA",
+                    "--start",
+                    eval_days[0].isoformat(),
+                    "--end",
+                    eval_days[-1].isoformat(),
+                    "--mode",
+                    "finbert",
+                    "--finbert-model",
+                    "ProsusAI/finbert",
+                    "--finbert-device",
+                    "cpu",
+                    "--json",
+                    "--no-log-file",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["mode"], "finbert")
+        self.assertEqual(kwargs["finbert_model"], "ProsusAI/finbert")
+        self.assertEqual(kwargs["finbert_device"], "cpu")

@@ -25,12 +25,15 @@ if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from scripts.fbpa_engine import (
+    DEFAULT_FINBERT_MODEL,
     ET_TZ,
     DecisionCard,
+    FinbertScorer,
     LLMCaller,
     PolicyConfig,
     build_causal_snapshot,
     evaluate_snapshot,
+    load_finbert_scorer,
 )
 from scripts.universe import resolve_universe
 
@@ -48,7 +51,7 @@ _MAX_RVOL = 20.0
 _PRIOR_VOL_WINDOW = 20
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
-_VALID_MODES = frozenset({"fbpa", "no-news", "rules-only"})
+_VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "rules-only"})
 _EXIT_REASON_KEYS = ("hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
 TRADE_CSV_COLUMNS = [
     "entry_date",
@@ -728,11 +731,16 @@ def run_backtest(
     news_client=None,
     llm_caller: LLMCaller | None = None,
     log: logging.Logger | None = None,
+    finbert_model: str = DEFAULT_FINBERT_MODEL,
+    finbert_device: str = "auto",
+    finbert_scorer: FinbertScorer | None = None,
 ) -> dict[str, Any]:
     """Simulate a point-in-time FBPA swing portfolio with next-open execution."""
     mode_key = mode.strip().lower()
     if mode_key not in _VALID_MODES:
-        raise ValueError(f"Unsupported mode '{mode}'. Expected 'fbpa', 'no-news', or 'rules-only'.")
+        raise ValueError(
+            f"Unsupported mode '{mode}'. Expected 'fbpa', 'no-news', 'finbert', or 'rules-only'."
+        )
     if starting_equity <= 0.0 or not math.isfinite(starting_equity):
         raise ValueError("starting_equity must be a positive finite number.")
 
@@ -743,6 +751,14 @@ def run_backtest(
         raise ValueError("max_positions must be >= 1.")
     if cfg.fee_bps < 0.0 or not math.isfinite(cfg.fee_bps):
         raise ValueError("fee_bps must be a non-negative finite number.")
+
+    active_finbert_scorer: FinbertScorer | None = None
+    if mode_key == "finbert":
+        active_finbert_scorer = (
+            finbert_scorer
+            if finbert_scorer is not None
+            else load_finbert_scorer(finbert_model, finbert_device)
+        )
 
     active_log = log or logger
     fee_rate = float(cfg.fee_bps) / 10_000.0
@@ -942,7 +958,7 @@ def run_backtest(
             window_end_et,
             max_news_symbols=max_news_symbols,
         )
-        include_news = mode_key == "fbpa"
+        include_news = mode_key in ("fbpa", "finbert")
         sizing_equity = equity_d if compound else float(starting_equity)
         next_orders: list[_PendingOrder] = []
         pending_sells_count = 0
@@ -973,6 +989,7 @@ def run_backtest(
                 config=cfg,
                 open_positions=len(positions) - pending_sells_count,
                 llm_caller=llm_caller,
+                finbert_scorer=active_finbert_scorer,
             )
             if used_fallback:
                 fallback_count += 1
@@ -1046,6 +1063,7 @@ def run_backtest(
                 config=cfg,
                 open_positions=projected_open,
                 llm_caller=llm_caller,
+                finbert_scorer=active_finbert_scorer,
             )
             if used_fallback:
                 fallback_count += 1
@@ -1157,10 +1175,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--high-u-min", type=float, default=0.57, help="Calibrated upside threshold for full 1.0x slot sizing.")
     parser.add_argument("--exit-u-max", type=float, default=0.45, help="Hysteretic exit floor on calibrated upside probability.")
     parser.add_argument("--exit-e-max", type=float, default=-0.10, help="Hysteretic exit floor on median expected net return pct.")
-    parser.add_argument("--mode", choices=("fbpa", "no-news", "rules-only"), default="fbpa", help="Backtest mode.")
+    parser.add_argument("--mode", choices=("fbpa", "no-news", "finbert", "rules-only"), default="fbpa", help="Backtest mode.")
     parser.add_argument("--deidentify", action="store_true", help="Mask ticker symbols in news text before LLM calls.")
     parser.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca historical bar data feed.")
     parser.add_argument("--deepseek-model", default=DEFAULT_DEEPSEEK_MODEL, help="DeepSeek model identifier.")
+    parser.add_argument("--finbert-model", default=DEFAULT_FINBERT_MODEL, help="HuggingFace FinBERT model identifier.")
+    parser.add_argument("--finbert-device", choices=("auto", "cpu", "cuda", "mps"), default="auto", help="Device for local FinBERT inference.")
     parser.add_argument("--csv", default=None, help="Optional path to export closed trades CSV.")
     parser.add_argument("--json", action="store_true", help="Print strict JSON report to stdout.")
     parser.add_argument("--log-file", default=None, help="Optional custom path for DEBUG execution log.")
@@ -1206,9 +1226,13 @@ def validate_args(args: argparse.Namespace) -> None:
 
     mode_key = str(args.mode).strip().lower()
     if mode_key not in _VALID_MODES:
-        raise ValueError(f"Unsupported mode '{args.mode}'. Expected 'fbpa', 'no-news', or 'rules-only'.")
+        raise ValueError(
+            f"Unsupported mode '{args.mode}'. Expected 'fbpa', 'no-news', 'finbert', or 'rules-only'."
+        )
     if mode_key in ("fbpa", "no-news") and not (os.environ.get("DEEPSEEK_API_KEY") or "").strip():
         raise ValueError("DEEPSEEK_API_KEY is required for --mode fbpa and --mode no-news.")
+    if not isinstance(args.finbert_model, str) or not args.finbert_model.strip():
+        raise ValueError("finbert_model must be a non-empty string.")
 
 
 def _fmt_num(value: float | None, suffix: str = "", decimals: int = 2) -> str:
@@ -1395,6 +1419,8 @@ def main(argv: list[str] | None = None) -> int:
         deidentify=args.deidentify,
         deepseek_api_key=(os.environ.get("DEEPSEEK_API_KEY") or "").strip(),
         deepseek_model=args.deepseek_model,
+        finbert_model=args.finbert_model,
+        finbert_device=args.finbert_device,
         news_client=news_client,
         log=logger,
     )
