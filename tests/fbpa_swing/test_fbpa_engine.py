@@ -373,6 +373,30 @@ class TestFbpaEngine(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate_snapshot(snap, "fake-key", "deepseek-chat", "unknown", PolicyConfig(), 0)
 
+    def test_evaluate_snapshot_rejects_invalid_policy_config_without_fallback(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 500.0)
+        snap = build_causal_snapshot("AAPL", stock_bars["date"].iloc[-1], stock_bars, spy_bars, [], include_news=False)
+        calls = []
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            calls.append(system_prompt)
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.40, "rationale": "Neutral"})
+            return json.dumps({"u": 0.60, "e_pct": 0.50, "needs_audit": False, "rationale": "Good"})
+
+        with self.assertRaises(ValueError):
+            evaluate_snapshot(
+                snap,
+                "fake-key",
+                "deepseek-chat",
+                "no-news",
+                PolicyConfig(max_positions=0),
+                0,
+                llm_caller=fake_llm,
+            )
+        self.assertEqual(calls, [])
+
     def test_call_deepseek_json_posts_expected_payload(self):
         fake_body = json.dumps({"choices": [{"message": {"content": "```json\n{\"ok\": true}\n```"}}]})
         fake_resp = MagicMock()

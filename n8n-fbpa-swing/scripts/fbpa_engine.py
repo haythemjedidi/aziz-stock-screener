@@ -650,6 +650,8 @@ def evaluate_snapshot(
     mode_key = mode.strip().lower()
     if mode_key not in _VALID_MODES:
         raise ValueError(f"Unsupported mode '{mode}'. Expected 'fbpa' or 'no-news'.")
+    if config.max_positions <= 0:
+        raise ValueError("max_positions must be >= 1.")
 
     entry_date = (
         snapshot.prior_card.entry_date
@@ -677,31 +679,6 @@ def evaluate_snapshot(
             config=config,
             llm_caller=llm_caller,
         )
-        action, target_weight, u_tilde = decide_action(
-            u_hat=u_hat,
-            e_hat=e_hat,
-            e_min=e_min,
-            r_exc_5d=snapshot.r_exc_5d,
-            current_weight=snapshot.current_weight,
-            days_held=snapshot.days_held,
-            open_positions=open_positions,
-            config=config,
-        )
-        card = DecisionCard(
-            symbol=snapshot.symbol,
-            as_of_date=snapshot.as_of_date,
-            entry_date=entry_date,
-            days_held=snapshot.days_held,
-            q_t=q_t,
-            p_mkt_t=p_mkt_t,
-            delta_misprice=delta_misprice,
-            u_tilde=u_tilde,
-            e_hat=e_hat,
-            target_weight=target_weight,
-            action=action,
-            rationale=rationale,
-        )
-        return action, target_weight, card, False
     except Exception as exc:
         if snapshot.current_weight > 0.0:
             action = "Hold"
@@ -724,3 +701,29 @@ def evaluate_snapshot(
             rationale=f"LLM fallback: {exc}",
         )
         return action, target_weight, fallback_card, True
+
+    action, target_weight, u_tilde = decide_action(
+        u_hat=u_hat,
+        e_hat=e_hat,
+        e_min=e_min,
+        r_exc_5d=snapshot.r_exc_5d,
+        current_weight=snapshot.current_weight,
+        days_held=snapshot.days_held,
+        open_positions=open_positions,
+        config=config,
+    )
+    card = DecisionCard(
+        symbol=snapshot.symbol,
+        as_of_date=snapshot.as_of_date,
+        entry_date=entry_date,
+        days_held=snapshot.days_held,
+        q_t=q_t,
+        p_mkt_t=p_mkt_t,
+        delta_misprice=delta_misprice,
+        u_tilde=u_tilde,
+        e_hat=e_hat,
+        target_weight=target_weight,
+        action=action,
+        rationale=rationale,
+    )
+    return action, target_weight, card, False
