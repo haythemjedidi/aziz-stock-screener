@@ -21,7 +21,7 @@
 ## Review Focus
 
 1. FinBERT `id2label` casing/variants (`POSITIVE`/`Negative`/`neutral`) or non-finite logits must normalize cleanly or reject NaN/inf inputs cleanly.
-2. Missing `transformers`/`torch` or unavailable explicit device (`cuda`/`mps`) must fail fast before `run_backtest()` iterates days, whereas empty `snapshot.news_items` must score `q_t = 0.45` cleanly without failing.
+2. Missing `transformers`/`torch` or unavailable explicit device (`cuda`/`mps`) must fail fast before `run_backtest()` iterates days, whereas empty `snapshot.news_items` must score `q_t = 0.52` cleanly (keeping flat `Wait` and held `Hold`) without failing.
 3. Transient per-snapshot FinBERT scoring errors inside `evaluate_snapshot(..., mode="finbert")` must safely fall back to `Hold` (if holding) or `Wait` (if flat) with `used_fallback=True`.
 4. `attention_repeats >= 3` and vague headlines without numeric facts must invoke `estimate_corroboration` caps identically to `fbpa`, and transaction fee drag must block marginal FinBERT setups via `decide_action()`.
 5. Colab validation (`validate_notebook_params`) must require `DEEPSEEK_API_KEY` only for `fbpa`/`no-news` (never `finbert`/`rules-only`), reject empty custom tickers when `universe_preset == "custom_tickers"`, and handle both empty and non-empty trades in Cell 5 under `HEADLESS_PLOT`.
@@ -51,7 +51,7 @@
 Add tests pinning:
 - `test_evaluate_snapshot_finbert_positive_catalyst_triggers_buy`: positive FinBERT probabilities (`pos=0.92, neg=0.03, neu=0.05`) on headline with hard numbers (`"Corp beats Q3 EPS by $0.25"`), modest prior runup (`ar_t=0.01, r_exc_5d=0.01`) -> `action == "Buy"`, `used_fallback is False`, `card.q_t > 0.8`.
 - `test_evaluate_snapshot_finbert_negative_news_exits_held_position`: negative FinBERT probabilities (`pos=0.05, neg=0.90, neu=0.05`) on a held position -> `action == "Sell"`, `target_weight == 0.0`.
-- `test_evaluate_snapshot_finbert_empty_news_uses_neutral_qt_and_holds`: empty `news_items` with flat-to-positive price action -> `finbert_scorer` not called, `q_t == 0.45`, does not crash.
+- `test_evaluate_snapshot_finbert_empty_news_uses_neutral_qt_and_holds`: empty `news_items` with flat-to-positive price action -> `finbert_scorer` not called, `q_t == 0.52`, flat returns `"Wait"` and held returns `"Hold"` cleanly.
 - `test_evaluate_snapshot_finbert_repeats_and_error_fallback`: `attention_repeats=3` caps `q_t <= 0.65`, and raising inside `finbert_scorer` triggers safe `Hold`/`Wait` fallback (`used_fallback is True`).
 - `test_load_finbert_scorer_normalizes_labels_detects_device_and_errors_when_missing`: mocked missing `transformers`/`torch` raises `RuntimeError` with `pip install transformers torch`; mocked HuggingFace tokenizer/model with mixed-case `POSITIVE`/`NEGATIVE`/`NEUTRAL` `id2label` returns normalized float probabilities and selects `"cuda"`/`"cpu"` cleanly.
 

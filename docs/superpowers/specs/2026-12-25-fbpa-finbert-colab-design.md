@@ -49,16 +49,16 @@ Extend [n8n/fbpa-swing/](../../../n8n/fbpa-swing) with:
 #### Fact, Price & Action Layer Integration
 - **News text input:** For each item in `snapshot.news_items`, format `f"{headline} {summary}".strip()` (already bounded and optional-deidentified by `build_causal_snapshot`).
 - **`evaluate_fact_layer_finbert(snapshot, scorer) -> NewsAssessment`:**
-  - If `snapshot.news_items` is empty (for example, a held position on a day with no 72h headlines), return neutral-leaning `NewsAssessment(q_t=0.45, source_role="no_news", specificity="none", claims=[], rationale="FinBERT: no 72h headlines")`.
+  - If `snapshot.news_items` is empty (for example, a held position on a day with no 72h headlines), return neutral-leaning `NewsAssessment(q_t=0.52, source_role="no_news", specificity="none", claims=[], rationale="FinBERT: no 72h headlines")`.
   - Otherwise score all item texts with `scorer(texts)`, compute average net sentiment `mean_polarity = mean(pos - neg)` in `[-1.0, 1.0]`, map to `[0.0, 1.0]` via `raw_q = _clip01(0.5 + 0.5 * mean_polarity)`, infer `specificity` heuristically (`"hard_numbers_or_filing"` if headlines contain digits/`%`/`$`, else `"named_parties"`), classify `source_role` (`"syndicated_repeat"` if `snapshot.attention_repeats >= 3` else `"original_reporting"`), and pass through `estimate_corroboration(raw_q, source_role, specificity)`.
 - **`evaluate_price_layer_deterministic(snapshot) -> tuple[float, str]`:**
   - Strictly price-only (zero news input): `p_mkt_t = _clip01(0.50 + 1.5 * snapshot.ar_t + 0.8 * snapshot.r_exc_5d)` with concise numeric rationale.
 - **`evaluate_action_layer_deterministic(snapshot, news_assessment, p_mkt_t, delta_misprice, config) -> tuple[float, float, float, str]`:**
-  - `q_val = news_assessment.q_t if news_assessment is not None else 0.45`
+  - `q_val = news_assessment.q_t if news_assessment is not None else 0.52`
   - `delta = delta_misprice if delta_misprice is not None else (q_val - p_mkt_t)`
-  - `fee_roundtrip_pct = 2.0 * (float(config.fee_bps) / 10_000.0) * 100.0` (e.g., `0.20`% at `10` bps)
+  - `one_side_fee_pct = (float(config.fee_bps) / 10_000.0) * 100.0`; use `fee_drag_pct = one_side_fee_pct` when already holding (`snapshot.current_weight > 0.0`, only exit cost remains) vs `2.0 * one_side_fee_pct` for flat entries (e.g., `0.10`% vs `0.20`% at `10` bps)
   - `u_hat = _clip01(0.50 + 0.35 * (q_val - 0.5) + 0.25 * delta)`
-  - `e_hat = 1.5 * (q_val - 0.5) + 1.0 * delta - fee_roundtrip_pct`
+  - `e_hat = 1.5 * (q_val - 0.5) + 1.0 * delta - fee_drag_pct`
   - Uncertainty spread: `spread = 0.08 + 0.10 * (1.0 - q_val)` -> `e_min = e_hat - spread`.
   - Pass `(u_hat, e_hat, e_min, snapshot.r_exc_5d, snapshot.current_weight, snapshot.days_held, open_positions, config)` into existing `decide_action()` unchanged so all `PolicyConfig` thresholds and hysteretic exit rules apply uniformly.
 - Error handling in `evaluate_snapshot(..., mode="finbert", finbert_scorer=...)`: if scoring raises on an individual snapshot, return safe fallback (`Hold` if holding, `Wait` if flat) with `used_fallback=True`, matching `fbpa`/`no-news`.
