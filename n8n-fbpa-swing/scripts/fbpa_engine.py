@@ -1,0 +1,726 @@
+"""Causal snapshots, FBPA multi-layer DeepSeek engine, and strict hysteretic policy."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import statistics
+import urllib.request
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+from typing import Any, Callable
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+ET_TZ = ZoneInfo("America/New_York")
+
+_TRAILING_BARS = 20
+_NEWS_LOOKBACK_DAYS = 3
+_DEDUP_JACCARD_THRESHOLD = 0.75
+_DEDUP_PREFIX_TOKENS = 6
+_CONFLICT_Q_MIN = 0.65
+_CONFLICT_DELTA_MAX = -0.15
+_WEIGHT_EPS = 1e-6
+_ENTITY_PLACEHOLDER = "[ENTITY_0]"
+_VALID_MODES = frozenset({"fbpa", "no-news"})
+
+LLMCaller = Callable[[str, str, str, float, str], str]
+
+_NEWS_ANALYST_SYSTEM = (
+    "You are the News Analyst in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
+    "Assess only the provided timestamped news claims without assuming price moves. "
+    "Return strictly a JSON object with keys: "
+    '"q_t" (number in [0, 1] estimating corroborated factual strength), '
+    '"source_role" (one of "official_release", "original_reporting", "syndicated_repeat", "rumor_or_speculation"), '
+    '"specificity" (one of "hard_numbers_or_filing", "named_parties", "vague_rumor"), '
+    '"claims" (list of short atomic claim strings), and '
+    '"rationale" (concise string).'
+)
+
+_MARKET_STRATEGIST_SYSTEM = (
+    "You are the Market Strategist in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
+    "Estimate how strongly bullish expectations already appear priced in using only price, volume, "
+    "and abnormal return data (no news text is supplied). "
+    "Return strictly a JSON object with keys: "
+    '"p_mkt" (number in [0, 1] estimating market-implied pricing of upside) and '
+    '"rationale" (concise string).'
+)
+
+_TARGETED_AUDIT_SYSTEM = (
+    "You are the Targeted Audit step in a Fact-Belief-Price-Action (FBPA) trading pipeline. "
+    "Perform one focused consistency check on the supplied cross-layer evidence, identifying "
+    "whether news strength conflicts with market pricing, rumored claims, or prior thesis. "
+    'Return strictly a JSON object with key "audit_note" (concise string).'
+)
+
+_PORTFOLIO_MANAGER_SYSTEM = (
+    "You are the Portfolio Manager in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
+    "Evaluate remaining-horizon upside probability and expected net return percentage after fees "
+    "from the structured layer outputs and prior decision card. "
+    "Return strictly a JSON object with keys: "
+    '"u" (number in [0, 1] for remaining-horizon upside probability), '
+    '"e_pct" (number for expected net return in percent, e.g. 0.45 means +0.45%), '
+    '"needs_audit" (boolean indicating whether a targeted conflict check is needed), and '
+    '"rationale" (concise string).'
+)
+
+
+@dataclass
+class PolicyConfig:
+    """Thresholds and sampling parameters for the FBPA swing trading policy."""
+
+    horizon: int = 5
+    max_positions: int = 5
+    fee_bps: float = 10.0
+    k_samples: int = 3
+    temperature: float = 0.3
+    delta_0: float = 0.005
+    lambda_mom: float = 0.12
+    entry_u_min: float = 0.52
+    entry_e_min: float = 0.15
+    entry_worst_min: float = 0.18
+    high_u_min: float = 0.57
+    exit_u_max: float = 0.45
+    exit_e_max: float = -0.10
+
+
+@dataclass
+class DecisionCard:
+    """Versioned daily decision state carried across a position's holding period."""
+
+    symbol: str
+    as_of_date: date
+    entry_date: date | None
+    days_held: int
+    q_t: float | None
+    p_mkt_t: float | None
+    delta_misprice: float | None
+    u_tilde: float | None
+    e_hat: float | None
+    target_weight: float
+    action: str
+    rationale: str
+
+
+@dataclass
+class CausalSnapshot:
+    """Point-in-time snapshot strictly bounded to day D 16:00 ET."""
+
+    symbol: str
+    as_of_date: date
+    price_rows: list[dict[str, Any]]
+    ar_t: float
+    r_exc_5d: float
+    news_items: list[dict[str, Any]]
+    attention_repeats: int
+    prior_card: DecisionCard | None
+    current_weight: float
+    days_held: int
+
+
+@dataclass
+class NewsAssessment:
+    """Structured output of the decoupled Fact layer."""
+
+    q_t: float
+    source_role: str
+    specificity: str
+    claims: list[str]
+    rationale: str
+
+
+@dataclass
+class ManagerEvaluation:
+    """Single sampled evaluation from the Portfolio Manager."""
+
+    u: float
+    e_pct: float
+    needs_audit: bool
+    rationale: str
+
+
+def _clip01(value: float) -> float:
+    return max(0.0, min(1.0, value))
+
+
+def _require_finite(value: Any, name: str) -> float:
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"Field '{name}' must be a finite number.")
+    return num
+
+
+def _to_date(value: Any) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _to_et_datetime(value: Any) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    elif isinstance(value, datetime):
+        dt = value
+    else:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(ET_TZ)
+
+
+def _normalize_bars(bars: pd.DataFrame, as_of_date: date) -> pd.DataFrame:
+    if bars is None or bars.empty:
+        return pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+    df = bars.copy()
+    df["date"] = df["date"].map(_to_date)
+    df = df[df["date"] <= as_of_date]
+    if df.empty:
+        return df
+    return df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+
+
+def _compute_return_metrics(
+    stock_df: pd.DataFrame,
+    spy_df: pd.DataFrame,
+    as_of_date: date,
+    prior_card: DecisionCard | None,
+    current_weight: float,
+) -> tuple[float, float]:
+    if stock_df.empty or spy_df.empty:
+        return 0.0, 0.0
+
+    merged = pd.merge(
+        stock_df[["date", "close"]],
+        spy_df[["date", "close"]],
+        on="date",
+        how="inner",
+        suffixes=("_stock", "_spy"),
+    ).sort_values("date").reset_index(drop=True)
+
+    if len(merged) < 2:
+        return 0.0, 0.0
+
+    lookback = min(5, len(merged) - 1)
+    s_base = float(merged["close_stock"].iloc[-1 - lookback])
+    b_base = float(merged["close_spy"].iloc[-1 - lookback])
+    s_last = float(merged["close_stock"].iloc[-1])
+    b_last = float(merged["close_spy"].iloc[-1])
+    r_exc_5d = 0.0
+    if s_base > 0.0 and b_base > 0.0:
+        r_exc_5d = (s_last / s_base - 1.0) - (b_last / b_base - 1.0)
+
+    ar_t = 0.0
+    if current_weight > 0.0 and prior_card is not None and prior_card.entry_date is not None:
+        entry_date = prior_card.entry_date
+        r_stock = merged["close_stock"].astype(float).pct_change()
+        r_spy = merged["close_spy"].astype(float).pct_change()
+        mask = (merged["date"] > entry_date) & (merged["date"] <= as_of_date)
+        exc = (r_stock - r_spy)[mask].dropna()
+        if not exc.empty:
+            ar_t = float(exc.sum())
+
+    return ar_t, r_exc_5d
+
+
+def _headline_tokens(headline: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", headline.lower())
+
+
+def _is_duplicate_headline(tokens: list[str], seen_tokens: list[list[str]]) -> bool:
+    if not tokens:
+        return False
+    token_set = set(tokens)
+    for prev in seen_tokens:
+        if tokens == prev:
+            return True
+        if (
+            len(tokens) >= _DEDUP_PREFIX_TOKENS
+            and len(prev) >= _DEDUP_PREFIX_TOKENS
+            and tokens[:_DEDUP_PREFIX_TOKENS] == prev[:_DEDUP_PREFIX_TOKENS]
+        ):
+            return True
+        prev_set = set(prev)
+        union = token_set | prev_set
+        if union and (len(token_set & prev_set) / len(union)) >= _DEDUP_JACCARD_THRESHOLD:
+            return True
+    return False
+
+
+def _mask_symbol(text: str, symbol: str) -> str:
+    if not text or not symbol:
+        return text
+    pattern = re.compile(rf"\b{re.escape(symbol)}\b", flags=re.IGNORECASE)
+    return pattern.sub(_ENTITY_PLACEHOLDER, text)
+
+
+def _filter_and_dedup_news(
+    raw_news: list[dict[str, Any]],
+    symbol: str,
+    as_of_date: date,
+    deidentify: bool,
+) -> tuple[list[dict[str, Any]], int]:
+    window_end = datetime(as_of_date.year, as_of_date.month, as_of_date.day, 16, 0, tzinfo=ET_TZ)
+    window_start = window_end - timedelta(days=_NEWS_LOOKBACK_DAYS)
+
+    dated_items: list[tuple[datetime, dict[str, Any]]] = []
+    for item in raw_news:
+        if not isinstance(item, dict):
+            continue
+        created_et = _to_et_datetime(item.get("created_at"))
+        if created_et is None or created_et < window_start or created_et > window_end:
+            continue
+        dated_items.append((created_et, item))
+
+    dated_items.sort(key=lambda pair: pair[0])
+
+    kept: list[dict[str, Any]] = []
+    seen_tokens: list[list[str]] = []
+    attention_repeats = 0
+
+    for created_et, item in dated_items:
+        headline = str(item.get("headline") or "")
+        summary = str(item.get("summary") or "")
+        source = str(item.get("source") or "")
+        tokens = _headline_tokens(headline)
+        if _is_duplicate_headline(tokens, seen_tokens):
+            attention_repeats += 1
+            continue
+        if tokens:
+            seen_tokens.append(tokens)
+        if deidentify:
+            headline = _mask_symbol(headline, symbol)
+            summary = _mask_symbol(summary, symbol)
+        kept.append(
+            {
+                "headline": headline,
+                "summary": summary,
+                "created_at": created_et.isoformat(),
+                "source": source,
+            }
+        )
+
+    return kept, attention_repeats
+
+
+def build_causal_snapshot(
+    symbol: str,
+    as_of_date: date,
+    stock_bars: pd.DataFrame,
+    spy_bars: pd.DataFrame,
+    raw_news: list[dict],
+    prior_card: DecisionCard | None = None,
+    current_weight: float = 0.0,
+    deidentify: bool = False,
+    include_news: bool = True,
+    days_held: int = 0,
+) -> CausalSnapshot:
+    """Build a strict point-in-time snapshot bounded to as_of_date 16:00 ET."""
+    cutoff_date = _to_date(as_of_date)
+    stock_df = _normalize_bars(stock_bars, cutoff_date)
+    spy_df = _normalize_bars(spy_bars, cutoff_date)
+
+    trailing = stock_df.tail(_TRAILING_BARS)
+    price_rows = [
+        {
+            "date": row["date"].isoformat(),
+            "open": round(float(row["open"]), 4),
+            "high": round(float(row["high"]), 4),
+            "low": round(float(row["low"]), 4),
+            "close": round(float(row["close"]), 4),
+            "volume": int(row["volume"]),
+        }
+        for _, row in trailing.iterrows()
+    ]
+
+    ar_t, r_exc_5d = _compute_return_metrics(stock_df, spy_df, cutoff_date, prior_card, current_weight)
+
+    if include_news:
+        news_items, attention_repeats = _filter_and_dedup_news(
+            raw_news, symbol=symbol, as_of_date=cutoff_date, deidentify=deidentify
+        )
+    else:
+        news_items, attention_repeats = [], 0
+
+    return CausalSnapshot(
+        symbol=symbol,
+        as_of_date=cutoff_date,
+        price_rows=price_rows,
+        ar_t=ar_t,
+        r_exc_5d=r_exc_5d,
+        news_items=news_items,
+        attention_repeats=attention_repeats,
+        prior_card=prior_card,
+        current_weight=float(current_weight),
+        days_held=int(days_held),
+    )
+
+
+def estimate_corroboration(q_raw: float, source_role: str, specificity: str) -> float:
+    """Return corroborated fact score in [0, 1] from structured News Analyst output.
+
+    Isolated helper so a trained local MLP can replace this heuristic without changing callers.
+    """
+    q_val = _clip01(_require_finite(q_raw, "q_t"))
+    role = source_role.strip().lower() if isinstance(source_role, str) else ""
+    spec = specificity.strip().lower() if isinstance(specificity, str) else ""
+    if role == "rumor_or_speculation" or spec == "vague_rumor":
+        return min(q_val, 0.45)
+    if role == "syndicated_repeat":
+        return min(q_val, 0.65)
+    return q_val
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    if not isinstance(raw_text, str):
+        raise ValueError("LLM response must be a string.")
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    parsed = json.loads(cleaned.strip())
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object from LLM response.")
+    return parsed
+
+
+def call_deepseek_json(
+    system_prompt: str,
+    user_payload: str,
+    model: str,
+    temperature: float,
+    api_key: str,
+) -> str:
+    """Call DeepSeek chat completions API and return the assistant message text."""
+    body = {
+        "model": model,
+        "temperature": temperature,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_payload},
+        ],
+    }
+    req = urllib.request.Request(
+        DEEPSEEK_API_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return str(data["choices"][0]["message"]["content"])
+
+
+def _serialize_prior_card(card: DecisionCard | None) -> dict[str, Any] | None:
+    if card is None:
+        return None
+    return {
+        "as_of_date": card.as_of_date.isoformat(),
+        "entry_date": card.entry_date.isoformat() if card.entry_date else None,
+        "days_held": card.days_held,
+        "q_t": card.q_t,
+        "p_mkt_t": card.p_mkt_t,
+        "delta_misprice": card.delta_misprice,
+        "u_tilde": card.u_tilde,
+        "e_hat": card.e_hat,
+        "target_weight": card.target_weight,
+        "action": card.action,
+        "rationale": card.rationale,
+    }
+
+
+def evaluate_fact_layer(
+    snapshot: CausalSnapshot,
+    api_key: str,
+    model: str,
+    config: PolicyConfig,
+    llm_caller: LLMCaller | None = None,
+) -> NewsAssessment:
+    """Run the decoupled News Analyst call (news text only, no price rows)."""
+    caller = llm_caller or call_deepseek_json
+    payload = json.dumps(
+        {
+            "entity": _ENTITY_PLACEHOLDER,
+            "as_of_date": snapshot.as_of_date.isoformat(),
+            "news_items": snapshot.news_items,
+            "attention_repeats": snapshot.attention_repeats,
+        }
+    )
+    raw = caller(_NEWS_ANALYST_SYSTEM, payload, model, 0.0, api_key)
+    data = _parse_json_object(raw)
+    source_role = str(data.get("source_role") or "")
+    specificity = str(data.get("specificity") or "")
+    q_t = estimate_corroboration(data["q_t"], source_role, specificity)
+    claims_raw = data.get("claims")
+    claims = [str(c) for c in claims_raw] if isinstance(claims_raw, list) else []
+    rationale = str(data.get("rationale") or "")
+    return NewsAssessment(
+        q_t=q_t,
+        source_role=source_role,
+        specificity=specificity,
+        claims=claims,
+        rationale=rationale,
+    )
+
+
+def evaluate_price_layer(
+    snapshot: CausalSnapshot,
+    api_key: str,
+    model: str,
+    config: PolicyConfig,
+    llm_caller: LLMCaller | None = None,
+) -> tuple[float, str]:
+    """Run the decoupled Market Strategist call (price/volume/AR only, no news)."""
+    caller = llm_caller or call_deepseek_json
+    payload = json.dumps(
+        {
+            "entity": _ENTITY_PLACEHOLDER,
+            "as_of_date": snapshot.as_of_date.isoformat(),
+            "price_rows": snapshot.price_rows,
+            "ar_t": round(snapshot.ar_t, 6),
+            "r_exc_5d": round(snapshot.r_exc_5d, 6),
+            "current_weight": round(snapshot.current_weight, 6),
+            "days_held": snapshot.days_held,
+        }
+    )
+    raw = caller(_MARKET_STRATEGIST_SYSTEM, payload, model, 0.0, api_key)
+    data = _parse_json_object(raw)
+    p_mkt = _clip01(_require_finite(data["p_mkt"], "p_mkt"))
+    rationale = str(data.get("rationale") or "")
+    return p_mkt, rationale
+
+
+def _run_manager_samples(
+    caller: LLMCaller,
+    payload: str,
+    model: str,
+    config: PolicyConfig,
+    api_key: str,
+) -> list[ManagerEvaluation]:
+    k_samples = max(1, int(config.k_samples))
+    evals: list[ManagerEvaluation] = []
+    for _ in range(k_samples):
+        raw = caller(_PORTFOLIO_MANAGER_SYSTEM, payload, model, config.temperature, api_key)
+        data = _parse_json_object(raw)
+        evals.append(
+            ManagerEvaluation(
+                u=_clip01(_require_finite(data["u"], "u")),
+                e_pct=_require_finite(data["e_pct"], "e_pct"),
+                needs_audit=bool(data.get("needs_audit", False)),
+                rationale=str(data.get("rationale") or ""),
+            )
+        )
+    return evals
+
+
+def evaluate_action_layer(
+    snapshot: CausalSnapshot,
+    news_assessment: NewsAssessment | None,
+    p_mkt_t: float,
+    delta_misprice: float | None,
+    api_key: str,
+    model: str,
+    config: PolicyConfig,
+    llm_caller: LLMCaller | None = None,
+) -> tuple[float, float, float, str]:
+    """Run targeted audit (at most once) and K=3 Portfolio Manager evaluations."""
+    caller = llm_caller or call_deepseek_json
+    base_context: dict[str, Any] = {
+        "entity": _ENTITY_PLACEHOLDER,
+        "as_of_date": snapshot.as_of_date.isoformat(),
+        "horizon": config.horizon,
+        "fee_bps": config.fee_bps,
+        "ar_t": round(snapshot.ar_t, 6),
+        "r_exc_5d": round(snapshot.r_exc_5d, 6),
+        "current_weight": round(snapshot.current_weight, 6),
+        "days_held": snapshot.days_held,
+        "attention_repeats": snapshot.attention_repeats,
+        "q_t": news_assessment.q_t if news_assessment is not None else None,
+        "source_role": news_assessment.source_role if news_assessment is not None else None,
+        "specificity": news_assessment.specificity if news_assessment is not None else None,
+        "claims": news_assessment.claims if news_assessment is not None else None,
+        "p_mkt_t": p_mkt_t,
+        "delta_misprice": delta_misprice,
+        "prior_card": _serialize_prior_card(snapshot.prior_card),
+    }
+
+    has_conflict = (
+        news_assessment is not None
+        and delta_misprice is not None
+        and news_assessment.q_t >= _CONFLICT_Q_MIN
+        and delta_misprice <= _CONFLICT_DELTA_MAX
+    )
+
+    audit_note = ""
+    audit_ran = False
+    if has_conflict:
+        raw_audit = caller(_TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key)
+        audit_data = _parse_json_object(raw_audit)
+        audit_note = str(audit_data.get("audit_note") or audit_data.get("rationale") or "")
+        base_context["audit_note"] = audit_note
+        audit_ran = True
+
+    evals = _run_manager_samples(caller, json.dumps(base_context), model, config, api_key)
+
+    if not audit_ran and any(ev.needs_audit for ev in evals):
+        raw_audit = caller(_TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key)
+        audit_data = _parse_json_object(raw_audit)
+        audit_note = str(audit_data.get("audit_note") or audit_data.get("rationale") or "")
+        base_context["audit_note"] = audit_note
+        evals = _run_manager_samples(caller, json.dumps(base_context), model, config, api_key)
+
+    u_hat = float(statistics.median(ev.u for ev in evals))
+    e_hat = float(statistics.median(ev.e_pct for ev in evals))
+    e_min = float(min(ev.e_pct for ev in evals))
+    mgr_rationale = next((ev.rationale for ev in evals if ev.rationale), "")
+    rationale = f"[Audit: {audit_note}] {mgr_rationale}".strip() if audit_note else mgr_rationale
+    return u_hat, e_hat, e_min, rationale
+
+
+def decide_action(
+    u_hat: float,
+    e_hat: float,
+    e_min: float,
+    r_exc_5d: float,
+    current_weight: float,
+    days_held: int,
+    open_positions: int,
+    config: PolicyConfig,
+) -> tuple[str, float, float]:
+    """Apply momentum calibration, strict entry gates, and hysteretic exit rules."""
+    if config.max_positions <= 0:
+        raise ValueError("max_positions must be >= 1.")
+
+    u_tilde = _clip01(u_hat - config.delta_0 + config.lambda_mom * r_exc_5d)
+    is_holding = current_weight > 0.0
+
+    if is_holding and (
+        u_tilde < config.exit_u_max
+        or e_hat < config.exit_e_max
+        or days_held >= config.horizon
+    ):
+        return "Sell", 0.0, u_tilde
+
+    passes_entry = (
+        u_tilde >= config.entry_u_min
+        and e_hat > config.entry_e_min
+        and e_min > config.entry_worst_min
+    )
+    slot_cap = 1.0 / config.max_positions
+    tier_mult = 0.8 if u_tilde < config.high_u_min else 1.0
+    target_weight = tier_mult * slot_cap
+
+    if is_holding:
+        if passes_entry and target_weight > current_weight + _WEIGHT_EPS:
+            return "TopUp", target_weight, u_tilde
+        return "Hold", current_weight, u_tilde
+
+    if passes_entry and open_positions < config.max_positions:
+        return "Buy", target_weight, u_tilde
+    return "Wait", 0.0, u_tilde
+
+
+def evaluate_snapshot(
+    snapshot: CausalSnapshot,
+    api_key: str,
+    model: str,
+    mode: str,
+    config: PolicyConfig,
+    open_positions: int,
+    llm_caller: LLMCaller | None = None,
+) -> tuple[str, float, DecisionCard, bool]:
+    """Run the FBPA (or no-news) decision pipeline with safe LLM error fallback."""
+    mode_key = mode.strip().lower()
+    if mode_key not in _VALID_MODES:
+        raise ValueError(f"Unsupported mode '{mode}'. Expected 'fbpa' or 'no-news'.")
+
+    entry_date = (
+        snapshot.prior_card.entry_date
+        if snapshot.current_weight > 0.0 and snapshot.prior_card is not None
+        else None
+    )
+
+    try:
+        if mode_key == "no-news":
+            news_assessment: NewsAssessment | None = None
+        else:
+            news_assessment = evaluate_fact_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+
+        p_mkt_t, _ = evaluate_price_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+        q_t = news_assessment.q_t if news_assessment is not None else None
+        delta_misprice = (q_t - p_mkt_t) if q_t is not None else None
+
+        u_hat, e_hat, e_min, rationale = evaluate_action_layer(
+            snapshot=snapshot,
+            news_assessment=news_assessment,
+            p_mkt_t=p_mkt_t,
+            delta_misprice=delta_misprice,
+            api_key=api_key,
+            model=model,
+            config=config,
+            llm_caller=llm_caller,
+        )
+        action, target_weight, u_tilde = decide_action(
+            u_hat=u_hat,
+            e_hat=e_hat,
+            e_min=e_min,
+            r_exc_5d=snapshot.r_exc_5d,
+            current_weight=snapshot.current_weight,
+            days_held=snapshot.days_held,
+            open_positions=open_positions,
+            config=config,
+        )
+        card = DecisionCard(
+            symbol=snapshot.symbol,
+            as_of_date=snapshot.as_of_date,
+            entry_date=entry_date,
+            days_held=snapshot.days_held,
+            q_t=q_t,
+            p_mkt_t=p_mkt_t,
+            delta_misprice=delta_misprice,
+            u_tilde=u_tilde,
+            e_hat=e_hat,
+            target_weight=target_weight,
+            action=action,
+            rationale=rationale,
+        )
+        return action, target_weight, card, False
+    except Exception as exc:
+        if snapshot.current_weight > 0.0:
+            action = "Hold"
+            target_weight = snapshot.current_weight
+        else:
+            action = "Wait"
+            target_weight = 0.0
+        fallback_card = DecisionCard(
+            symbol=snapshot.symbol,
+            as_of_date=snapshot.as_of_date,
+            entry_date=entry_date,
+            days_held=snapshot.days_held,
+            q_t=None,
+            p_mkt_t=None,
+            delta_misprice=None,
+            u_tilde=None,
+            e_hat=None,
+            target_weight=target_weight,
+            action=action,
+            rationale=f"LLM fallback: {exc}",
+        )
+        return action, target_weight, fallback_card, True
