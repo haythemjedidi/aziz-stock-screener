@@ -122,7 +122,7 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 - Orders decided after close on `D` execute at `D+1` bar open: all `Sell` orders execute first, then `Buy` and `TopUp` orders execute in rank order with share counts clamped to available cash including fees.
 - `TopUp` orders keep `entry_date` and `days_held` anchored to the initial entry date so positions cannot bypass `--horizon`.
 - Positions still open at `--end` close settle at `--end` close with exit fees applied.
-- On `--mode fbpa`, `--mode no-news`, and `--mode finbert`, malformed model outputs, missing local dependencies, or inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat).
+- On `--mode fbpa`, `--mode no-news`, and `--mode finbert`, per-snapshot malformed model outputs or runtime inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat); on `--mode finbert`, missing `transformers`/`torch` or an unavailable explicit `--finbert-device` (`cuda`/`mps`) raises `RuntimeError` up front (fail-fast).
 
 ## Google Colab Notebook
 
