@@ -20,6 +20,7 @@ services:
       - TELEGRAM_CREDENTIAL_ID=${TELEGRAM_CREDENTIAL_ID:-}
       - AZIZ_DB_PATH=/workspace/logs/aziz/screener_logs.db
       - ONE_HOUR_DB_PATH=/workspace/logs/one-hour-trade/one_hour_logs.db
+      - FBPA_DB_PATH=/workspace/logs/fbpa-swing/fbpa_logs.db
       - N8N_SECURE_COOKIE=false
     volumes:
       - n8n_data:/home/node/.n8n
@@ -75,6 +76,28 @@ services:
     command: ["python3", "/app/server.py"]
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5681/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  fbpa-ui:
+    image: python:3.12-alpine
+    container_name: fbpa-swing-ui
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "5682:5682"
+    environment:
+      - TZ=America/New_York
+      - LOG_DB_PATH=/workspace/logs/fbpa-swing/fbpa_logs.db
+      - PORT=5682
+    volumes:
+      - ./fbpa-swing/ui:/app:ro
+      - ./fbpa-swing/logs:/workspace/logs/fbpa-swing:rw
+    command: ["python3", "/app/server.py"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:5682/health"]
       interval: 30s
       timeout: 10s
       retries: 5

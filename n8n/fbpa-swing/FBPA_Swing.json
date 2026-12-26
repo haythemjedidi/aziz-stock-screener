@@ -1,0 +1,547 @@
+{
+  "name": "FBPA Swing Trading (16:05 ET Post-Close Eval + 09:31 ET Open Exec)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "5 16 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "37a54292-3bb1-4bad-bfd9-80966cff3523",
+      "name": "Post-Close Schedule (16:05 ET)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "command": "rm -f /tmp/fbpa_eval_output.json /tmp/fbpa_eval_rows.json && python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/evaluate_daily.py --check spus --mode fbpa --feed iex --stop-loss-pct 15.0 --json > /tmp/fbpa_eval_output.json && python3 -c \"import json; from pathlib import Path; Path('/tmp/fbpa_eval_rows.json').write_text(json.dumps(json.loads(Path('/tmp/fbpa_eval_output.json').read_text(encoding='utf-8')).get('rows', [])), encoding='utf-8')\" && cat /tmp/fbpa_eval_output.json"
+      },
+      "id": "1cd16c67-e97c-4bde-879d-54574bf79c69",
+      "name": "Evaluate FBPA Daily",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        208,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = ($input.first() && $input.first().json) || {};\nconst raw = String(item.stdout || '{}').trim();\nconst stderr = String(item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  const parsed = JSON.parse(raw);\n  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {\n    data = parsed;\n  } else {\n    parseError = true;\n  }\n} catch (e) {\n  parseError = true;\n}\n\nconst hasExitError = item.exitCode !== undefined && item.exitCode !== 0;\nconst isParseError = parseError || hasExitError;\nconst skipped = !isParseError && Boolean(data.skipped);\nconst isMarketDay = !skipped && !isParseError;\nconst pendingOrders = Array.isArray(data.pending_orders) ? data.pending_orders : [];\nconst rows = Array.isArray(data.rows) ? data.rows : [];\nconst hasPendingOrders = isMarketDay && (Boolean(data.has_pending_orders) || pendingOrders.length > 0);\nconst shortStderr = stderr ? stderr.split('\\n').slice(-5).join(' | ') : '';\nconst summary = isParseError\n  ? 'Daily evaluation parse/execution error'\n  : String(data.summary || `Evaluated ${rows.length} row(s)`);\nconst telegramText = isParseError\n  ? ('FBPA Swing Post-Close Evaluation error: could not parse evaluator output.' + (shortStderr ? ` ${shortStderr}` : ''))\n  : String(data.telegram_text || summary);\n\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    targetExecDate: data.target_exec_date || '',\n    mode: String(data.mode || 'fbpa'),\n    universe: String(data.universe || 'spus'),\n    reason: String(data.reason || (isParseError ? 'parse_error' : '')),\n    skipped,\n    parse_error: isParseError,\n    isMarketDay,\n    hasPendingOrders,\n    pendingOrders,\n    rowCount: rows.length,\n    stderr: shortStderr,\n    summary,\n    telegramText\n  }\n}];"
+      },
+      "id": "bd334330-77cf-4d59-bbb1-cef824ca828a",
+      "name": "Parse Daily Evaluation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "28fef050-a1a0-4eeb-a13b-830bf7594a8c",
+              "leftValue": "={{ $('Parse Daily Evaluation').item.json.isMarketDay }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "c126ca5c-880f-4691-967d-562b875fbcd1",
+      "name": "Market Day?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        688,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/log_run.py log-eval --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, run_date: $('Parse Daily Evaluation').item.json.runDate, pass_type: 'eval_1605', mode: $('Parse Daily Evaluation').item.json.mode, universe: $('Parse Daily Evaluation').item.json.universe, skipped: $('Parse Daily Evaluation').item.json.skipped, reason: $('Parse Daily Evaluation').item.json.reason, parse_error: $('Parse Daily Evaluation').item.json.parse_error, stderr: $('Parse Daily Evaluation').item.json.stderr, summary: $('Parse Daily Evaluation').item.json.summary, telegram_status: $('Parse Daily Evaluation').item.json.parse_error ? 'skipped' : '' }).base64Encode() }}"
+      },
+      "id": "daff6473-913e-41e8-8c84-2c237b063bfa",
+      "name": "Log Skipped Market Day",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        928,
+        384
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "f9992bc1-3880-4479-abd4-e6946b17890c",
+              "leftValue": "={{ $('Parse Daily Evaluation').item.json.hasPendingOrders }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "87eca86e-481c-4b6a-be5e-5964929f2316",
+      "name": "Has Pending Orders?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        928,
+        144
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ String($('Parse Daily Evaluation').item.json.telegramText || '').slice(0, 4000) }}",
+        "additionalFields": {}
+      },
+      "id": "26eb1830-7e81-4bee-a301-7fb8d5ddcad9",
+      "name": "Send Post-Close Plan (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1184,
+        48
+      ],
+      "webhookId": "1da65960-901c-42ce-9eee-4195e452dd56",
+      "credentials": {
+        "telegramApi": {
+          "id": "={{ $env.TELEGRAM_CREDENTIAL_ID }}",
+          "name": "Telegram account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ String($('Parse Daily Evaluation').item.json.telegramText || '').slice(0, 4000) }}",
+        "additionalFields": {}
+      },
+      "id": "941747cb-70ba-48db-b547-1d186e997d88",
+      "name": "Send Post-Close Hold/Wait (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1184,
+        240
+      ],
+      "webhookId": "e6419627-3eb7-44e7-a7e4-7cee2d70fcba",
+      "credentials": {
+        "telegramApi": {
+          "id": "={{ $env.TELEGRAM_CREDENTIAL_ID }}",
+          "name": "Telegram account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/log_run.py log-eval --rows-file /tmp/fbpa_eval_rows.json --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, run_date: $('Parse Daily Evaluation').item.json.runDate, pass_type: 'eval_1605', mode: $('Parse Daily Evaluation').item.json.mode, universe: $('Parse Daily Evaluation').item.json.universe, skipped: false, parse_error: false, has_pending_orders: $('Parse Daily Evaluation').item.json.hasPendingOrders, stderr: $('Parse Daily Evaluation').item.json.stderr, summary: $('Parse Daily Evaluation').item.json.summary, telegram_node: $('Parse Daily Evaluation').item.json.hasPendingOrders ? 'Send Post-Close Plan (Telegram)' : 'Send Post-Close Hold/Wait (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Daily Evaluation').item.json.telegramText }).base64Encode() }}"
+      },
+      "id": "fe3b780c-dc3b-48c6-a004-30c0df09a833",
+      "name": "Log Daily Evaluation",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1440,
+        144
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "31 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "e6bcf52f-7cb1-4549-a0a3-12a307efcc4e",
+      "name": "Market Open Schedule (09:31 ET)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/execute_orders.py --execute --feed iex --json"
+      },
+      "id": "0325ee3a-19fd-4d07-8637-6abaf857a6c9",
+      "name": "Execute Pending FBPA Orders",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        208,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = ($input.first() && $input.first().json) || {};\nconst raw = String(item.stdout || '{}').trim();\nconst stderr = String(item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  const parsed = JSON.parse(raw);\n  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {\n    data = parsed;\n  } else {\n    parseError = true;\n  }\n} catch (e) {\n  parseError = true;\n}\n\nconst hasExitError = item.exitCode !== undefined && item.exitCode !== 0;\nconst isParseError = parseError || hasExitError;\nconst skipped = !isParseError && Boolean(data.skipped);\nconst executedCount = Number(data.executed_count || 0);\nconst expiredCount = Number(data.expired_count || 0);\nconst trailingUpdates = Array.isArray(data.trailing_updates) ? data.trailing_updates : [];\nconst orders = Array.isArray(data.orders) ? data.orders : [];\nconst errors = Array.isArray(data.errors) ? data.errors : [];\nconst hasActivity = isParseError || (!skipped && (executedCount > 0 || expiredCount > 0 || trailingUpdates.length > 0 || orders.length > 0 || errors.length > 0));\nconst shortStderr = stderr ? stderr.split('\\n').slice(-5).join(' | ') : '';\nconst summary = isParseError\n  ? 'Open execution parse/execution error'\n  : String(data.summary || `Executed ${executedCount} order(s)`);\nconst telegramText = isParseError\n  ? ('FBPA Swing Open Execution error: could not parse executor output.' + (shortStderr ? ` ${shortStderr}` : ''))\n  : String(data.telegram_text || summary);\n\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    skipped,\n    parse_error: isParseError,\n    executedCount,\n    expiredCount,\n    trailingCount: trailingUpdates.length,\n    orderCount: orders.length,\n    errors,\n    hasActivity,\n    stderr: shortStderr,\n    summary,\n    telegramText\n  }\n}];"
+      },
+      "id": "bf5500fc-f354-4058-a9c5-0b1f95244a75",
+      "name": "Parse Open Execution",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "8fee96c8-2c91-4197-8989-86e370dcd098",
+              "leftValue": "={{ $('Parse Open Execution').item.json.hasActivity }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "6ad875d5-117d-4d53-8c2f-fc35e11bbf6a",
+      "name": "Has Execution Activity?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        688,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ String($('Parse Open Execution').item.json.telegramText || '').slice(0, 4000) }}",
+        "additionalFields": {}
+      },
+      "id": "2218665d-eb23-448b-a110-8e7d5c3a7919",
+      "name": "Send Open Execution (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        928,
+        544
+      ],
+      "webhookId": "ea29fa99-220e-4327-8257-be160c288efe",
+      "credentials": {
+        "telegramApi": {
+          "id": "={{ $env.TELEGRAM_CREDENTIAL_ID }}",
+          "name": "Telegram account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ String($('Parse Open Execution').item.json.telegramText || '').slice(0, 4000) }}",
+        "additionalFields": {}
+      },
+      "id": "0cbf1117-0973-48b6-9ca7-c7b56219b8b2",
+      "name": "Send No Pending Orders (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        928,
+        736
+      ],
+      "webhookId": "c9177de4-af23-42fc-ae39-1118e3e8a84f",
+      "credentials": {
+        "telegramApi": {
+          "id": "={{ $env.TELEGRAM_CREDENTIAL_ID }}",
+          "name": "Telegram account"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/log_run.py log-exec --payload-b64 {{ JSON.stringify({ execution_id: $execution.id, run_date: $('Parse Open Execution').item.json.runDate, pass_type: 'exec_0931', skipped: $('Parse Open Execution').item.json.skipped, parse_error: $('Parse Open Execution').item.json.parse_error, executed_count: $('Parse Open Execution').item.json.executedCount, errors: $('Parse Open Execution').item.json.errors, stderr: $('Parse Open Execution').item.json.stderr, summary: $('Parse Open Execution').item.json.summary, telegram_node: $('Parse Open Execution').item.json.hasActivity ? 'Send Open Execution (Telegram)' : 'Send No Pending Orders (Telegram)', telegram_status: $input.first().json.error ? 'error' : 'success', telegram_message: $('Parse Open Execution').item.json.telegramText }).base64Encode() }}"
+      },
+      "id": "706ed974-aa7c-49cf-9dda-4e69ad168851",
+      "name": "Log Open Execution",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1184,
+        640
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "8b70381a-1572-4814-b8b8-28af7cfba81e",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        960
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/fbpa-swing/scripts/log_run.py log-error --payload-b64 {{ JSON.stringify({ execution_id: ($json.execution && $json.execution.id) || $execution.id, node_name: ($json.execution && $json.execution.lastNodeExecuted) || 'Unknown Node', error_message: ($json.execution && $json.execution.error && $json.execution.error.message) || 'Unknown workflow error' }).base64Encode() }}"
+      },
+      "id": "a4d8ddd3-b74c-41fa-a67c-b0cbc99c4d61",
+      "name": "Log Workflow Error",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        208,
+        960
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Post-Close Schedule (16:05 ET)": {
+      "main": [
+        [
+          {
+            "node": "Evaluate FBPA Daily",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate FBPA Daily": {
+      "main": [
+        [
+          {
+            "node": "Parse Daily Evaluation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Daily Evaluation": {
+      "main": [
+        [
+          {
+            "node": "Market Day?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Market Day?": {
+      "main": [
+        [
+          {
+            "node": "Has Pending Orders?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log Skipped Market Day",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Pending Orders?": {
+      "main": [
+        [
+          {
+            "node": "Send Post-Close Plan (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Post-Close Hold/Wait (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Post-Close Plan (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log Daily Evaluation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Post-Close Hold/Wait (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log Daily Evaluation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Market Open Schedule (09:31 ET)": {
+      "main": [
+        [
+          {
+            "node": "Execute Pending FBPA Orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute Pending FBPA Orders": {
+      "main": [
+        [
+          {
+            "node": "Parse Open Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Open Execution": {
+      "main": [
+        [
+          {
+            "node": "Has Execution Activity?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Execution Activity?": {
+      "main": [
+        [
+          {
+            "node": "Send Open Execution (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send No Pending Orders (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Open Execution (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log Open Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send No Pending Orders (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log Open Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Log Workflow Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "America/New_York",
+    "errorWorkflow": "d237d761-4001-4a27-a9a0-eb28c38408ab"
+  },
+  "versionId": "d593a58f-a025-42e0-884d-65ea6656c1c3",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "nodeGroups": [],
+  "id": "d237d761-4001-4a27-a9a0-eb28c38408ab",
+  "tags": []
+}

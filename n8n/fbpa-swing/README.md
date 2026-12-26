@@ -1,6 +1,6 @@
-# FBPA Daily/Multi-Day Swing Backtest Prototype (Phase 1)
+# FBPA Daily/Multi-Day Swing Pipeline & Backtester
 
-Standalone Python backtester for evaluating an adapted Fact-Belief-Price-Action (FBPA) news-driven swing trading strategy under strict point-in-time causality and transaction fees before building any Phase 2 n8n or live paper-trading stack.
+Covers both the Phase 1 standalone Python backtester and the Phase 2 self-hosted n8n paper-trading pipeline (two-pass daily schedule, SQLite WAL logger, and HTML dashboard on port `5682`) for the Fact-Belief-Price-Action (FBPA) news-driven swing strategy.
 
 ## Architecture
 
@@ -8,6 +8,11 @@ Standalone Python backtester for evaluating an adapted Fact-Belief-Price-Action 
 - `scripts/fbpa_engine.py` - Builds causal snapshots strictly bounded to `<= D 16:00 ET` (with headline deduplication and optional ticker de-identification), runs either decoupled DeepSeek Fact / Price / Action layers (`K=3`, `temperature=0.3`, at most one targeted audit) or a local HuggingFace FinBERT Fact layer (`ProsusAI/finbert`) with deterministic Price / Action layers (`--mode finbert`), and applies strict entry and hysteretic exit rules.
 - `scripts/backtest.py` - Batches historical Alpaca daily bars and bounded news, ranks daily event candidates, executes a next-open portfolio state machine (sells before buys, gap-up cash clamping, anchored `days_held` and `entry_date` across top-ups, settlement at `--end` close), supports `fbpa`, `no-news`, `finbert`, and `rules-only` modes, computes `SPY Buy-and-Hold` and `SPY 1/20-Day MA` baselines, and exports summary tables, CSV trades, strict JSON (`allow_nan=False`), and execution logs.
 - `scripts/build_colab_notebook.py` & `fbpa_swing_backtest_colab.ipynb` - Bundles `universe.py`, `fbpa_engine.py`, and `backtest.py` into a standalone 5-cell Google Colab backtest notebook with `--check` freshness verification.
+- `scripts/log_run.py` - Phase 2 SQLite WAL schema and event logger (`runs`, `node_events`, `evaluations`, `positions`, `orders`) storing state at `/workspace/logs/fbpa-swing/fbpa_logs.db` (`FBPA_DB_PATH` / `LOG_DB_PATH`).
+- `scripts/evaluate_daily.py` - Phase 2 Pass 1 (`16:05 ET`) evaluator that reconciles open `fbpa_` positions against Alpaca Paper, expires stale orders, evaluates held positions and fresh-news candidates, and queues next-open `PENDING` orders.
+- `scripts/execute_orders.py` - Phase 2 Pass 2 (`09:31 ET`) Alpaca Paper (`paper=True`) order executor with 1x buying-power clamping, native GTC protective stop placement/cancellation, and monotonic trailing stop advances (defaults to `--dry-run`; pass `--execute` for live paper orders).
+- `ui/server.py` - Phase 2 stdlib HTML dashboard served on port `5682` (`GET /` filterable dashboard, `GET /health` health check).
+- `FBPA_Swing.json` - Importable self-hosted n8n workflow scheduling Pass 1 (`5 16 * * 1-5`), Pass 2 (`31 9 * * 1-5`), and `Error Trigger` -> `log_run.py log-error` in `America/New_York`.
 
 ## Requirements
 
@@ -126,6 +131,81 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 - `TopUp` orders keep `entry_date` and `days_held` anchored to the initial entry date so positions cannot bypass `--horizon`.
 - Positions still open at `--end` close settle at `--end` close with exit fees applied.
 - On `--mode fbpa`, `--mode no-news`, and `--mode finbert`, per-snapshot malformed model outputs or runtime inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat); on `--mode finbert`, missing `transformers`/`torch` or an unavailable explicit `--finbert-device` (`cuda`/`mps`) raises `RuntimeError` up front (fail-fast).
+
+## Phase 2: n8n Automation, SQLite DB & Dashboard UI
+
+The shared stack at `n8n/docker-compose.yml` sets `FBPA_DB_PATH=/workspace/logs/fbpa-swing/fbpa_logs.db`, mounts `./fbpa-swing/logs:/workspace/logs/fbpa-swing:rw`, and runs the `fbpa-ui` service (`container_name: fbpa-swing-ui`) on port `5682`.
+
+### Workflow Import & Schedules (`FBPA_Swing.json`)
+
+1. Start the shared stack from `n8n/`:
+   ```bash
+   cd n8n
+   docker compose up -d --build
+   curl "http://127.0.0.1:5682/health"
+   ```
+2. Open n8n (`http://localhost:5678`) and import `n8n/fbpa-swing/FBPA_Swing.json`.
+3. Configure Telegram notifications: the workflow uses `chatId: "={{ $env.TELEGRAM_CHAT_ID }}"` and credential ID placeholder `={{ $env.TELEGRAM_CREDENTIAL_ID }}`. Set both in `n8n/.env`, or re-select your Telegram Bot credential on the four Telegram nodes in the n8n UI after importing.
+4. Confirm workflow **Settings -> Timezone** is `America/New_York` and **Error Workflow** matches the imported workflow ID.
+
+Schedules (US Eastern Time, weekdays):
+
+- **Pass 1 (`5 16 * * 1-5`, 16:05 ET):** `Evaluate FBPA Daily` runs `evaluate_daily.py --check spus --mode fbpa --feed iex --stop-loss-pct 15.0 --json`, writes the `rows` array to `/tmp/fbpa_eval_rows.json`, and hands off to `Parse Daily Evaluation` -> `Market Day?`. Closed market days or parse errors branch to `Log Skipped Market Day` (`log_run.py log-eval`). Open market days branch on `Has Pending Orders?` to `Send Post-Close Plan (Telegram)` or `Send Post-Close Hold/Wait (Telegram)`, then `Log Daily Evaluation` (`log_run.py log-eval --rows-file /tmp/fbpa_eval_rows.json`).
+- **Pass 2 (`31 9 * * 1-5`, 09:31 ET):** `Execute Pending FBPA Orders` runs `execute_orders.py --execute --feed iex --json` -> `Parse Open Execution` -> `Has Execution Activity?` -> `Send Open Execution (Telegram)` or `Send No Pending Orders (Telegram)` -> `Log Open Execution` (`log_run.py log-exec`).
+- **Error Handling:** `Error Trigger` -> `Log Workflow Error` (`log_run.py log-error`).
+
+All `log_run.py` and Telegram nodes use `onError: "continueRegularOutput"` so logging or notification errors do not abort the pipeline.
+
+### Phase 2 CLI Scripts & Flags
+
+Pass 1 post-close evaluation (`scripts/evaluate_daily.py`):
+
+```bash
+python3 n8n/fbpa-swing/scripts/evaluate_daily.py \
+  --check spus --mode fbpa --feed iex --stop-loss-pct 15.0 --json
+```
+
+Key flags: positional `[TICKERS ...]`, `--check {spus,sp500}` (defaults to `spus`), `--universe-file`, `--mode {fbpa,no-news,finbert}` (default `fbpa`), `--feed {sip,iex}` (default `iex`), `--horizon 5`, `--max-positions 5`, `--equity FLOAT`, `--no-compound` (requires explicit `--equity > 0`), `--fee-bps 10.0`, `--stop-loss-pct 15.0` (`0` disables; mutually exclusive with `--stop-atr-mult > 0`), `--stop-atr-mult 0.0`, `--trailing-stop`, `--max-candidates-per-day 10`, `--max-news-symbols 3`, `--deidentify`, `--deepseek-model deepseek-chat`, `--finbert-model ProsusAI/finbert`, `--finbert-device auto`, `--date YYYY-MM-DD`, `--db PATH`, `--json`.
+
+Pass 2 market-open execution (`scripts/execute_orders.py`, defaults to `--dry-run`):
+
+```bash
+# Dry-run preview (does not submit orders)
+python3 n8n/fbpa-swing/scripts/execute_orders.py --feed iex --json
+
+# Live Alpaca Paper execution (used by FBPA_Swing.json)
+python3 n8n/fbpa-swing/scripts/execute_orders.py --execute --feed iex --json
+```
+
+Key flags: `--feed {iex,sip}` (default `iex`), `--fee-bps 10.0`, `--fill-timeout-sec 15`, `--execute`, `--force` (bypasses market-open check and runs the latest `PENDING` batch), `--db PATH`, `--json`.
+
+SQLite run/event logger (`scripts/log_run.py`):
+
+```bash
+python3 n8n/fbpa-swing/scripts/log_run.py log-eval --rows-file /tmp/fbpa_eval_rows.json --payload-b64 <b64>
+python3 n8n/fbpa-swing/scripts/log_run.py log-exec --payload-file /tmp/exec_payload.json
+python3 n8n/fbpa-swing/scripts/log_run.py log-error --payload-b64 <b64>
+```
+
+Supports `--db` (defaulting to `FBPA_DB_PATH`, then `LOG_DB_PATH`, then `/workspace/logs/fbpa-swing/fbpa_logs.db`), `--payload-b64`, `--payload-file`, `--rows-file`, or stdin JSON.
+
+### SQLite Database & Dashboard UI (`fbpa_logs.db`, Port `5682`)
+
+The database runs in WAL mode with `foreign_keys=ON` and five tables:
+- `runs`: pass metadata (`eval_1605`, `exec_0931`, `error`), mode, universe, status, and summary.
+- `node_events`: per-node execution events, item counts, messages, and error details.
+- `evaluations`: daily held and candidate feature/belief/action rows with fallback flag and rationale.
+- `positions`: persistent `OPEN` / `CLOSED` FBPA positions with locked stop settings (`stop_loss_pct`, `stop_atr_mult`, `trailing_stop`), `entry_date`, `peak_close`, `days_held`, `current_stop`, and realized `net_pnl`.
+- `orders`: `PENDING` / `DRY_RUN` / `SUBMITTED` / `FILLED` / `EXPIRED` / `ERROR` order history including `target_exec_date`, `client_order_id`, `alpaca_order_id`, and `stop_order_id`.
+
+Open `http://localhost:5682` to inspect KPI totals (runs, evaluations, open positions, closed trades + net P&L, errors) and filter Positions, Orders, Daily Evaluations, and Node Execution Events by date range, pass, node status, role, action, order status, position state, and ticker.
+
+Safety invariants:
+- Strictly paper-only (`TradingClient(..., paper=True)`).
+- Order isolation via `client_order_id` prefix `fbpa_`; external Alpaca holdings are never modified or closed.
+- Stale `PENDING` orders whose `target_exec_date` does not match today's US trading date are automatically marked `EXPIRED` (unless `--force`).
+- Buys and top-ups clamp integer share counts to 1x `min(effective_buying_power, non_marginable_buying_power)`.
+- `TopUp` keeps `entry_date` and `days_held` anchored to initial entry.
 
 ## Google Colab Notebook
 
