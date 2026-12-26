@@ -215,8 +215,11 @@ class TestExecuteOrders(unittest.TestCase):
         self.assertTrue(res["dry_run"])
         self.assertEqual(res["expired_count"], 1)
         self.assertEqual(res["executed_count"], 0)
+        self.assertEqual(len(res["orders"]), 1)
+        self.assertEqual(res["orders"][0]["status"], "WOULD_EXPIRE")
+        self.assertIn("WOULD_EXPIRE", res["telegram_text"])
         trading.submit_order.assert_not_called()
-        self.assertEqual(self._query_order(order_id)["status"], "EXPIRED")
+        self.assertEqual(self._query_order(order_id)["status"], "PENDING")
 
     def test_skips_when_market_closed_without_force(self):
         conn = init_db(self.db_path)
@@ -365,16 +368,136 @@ class TestExecuteOrders(unittest.TestCase):
         self.assertTrue(res["dry_run"])
         self.assertEqual(res["executed_count"], 0)
         self.assertEqual(len(res["orders"]), 2)
+        self.assertEqual([o["status"] for o in res["orders"]], ["DRY_RUN", "DRY_RUN"])
+        self.assertIn("DRY-RUN", res["summary"])
+        self.assertIn("DRY-RUN", res["telegram_text"])
         trading.submit_order.assert_not_called()
         trading.cancel_order_by_id.assert_not_called()
         trading.replace_order_by_id.assert_not_called()
 
-        self.assertEqual(self._query_order(sell_id)["status"], "DRY_RUN")
-        self.assertEqual(self._query_order(buy_id)["status"], "DRY_RUN")
+        self.assertEqual(self._query_order(sell_id)["status"], "PENDING")
+        self.assertEqual(self._query_order(buy_id)["status"], "PENDING")
         positions = self._query_positions()
         self.assertEqual(len(positions), 1)
         self.assertEqual(positions[0]["symbol"], "AAPL")
         self.assertEqual(positions[0]["state"], "OPEN")
+
+    def test_dry_run_followed_by_execute_executes_all_pending_orders(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date="2026-12-22",
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-aapl-1",
+            current_stop=85.0,
+            stop_loss_pct=15.0,
+            days_held=4,
+        )
+        stale_id = insert_pending_order(
+            conn,
+            run_date="2026-12-25",
+            target_exec_date="2026-12-28",
+            symbol="OLD",
+            action="Buy",
+            side="buy",
+            planned_shares=3,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="AAPL",
+            action="Sell",
+            side="sell",
+            planned_shares=10,
+            rank=0,
+            detail="horizon_limit",
+        )
+        buy_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=5,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = [SimpleNamespace(symbol="AAPL", qty="10")]
+        trading.get_account.return_value = _make_account(effective_bp=5_000.0, non_marginable_bp=5_000.0)
+        data = MagicMock()
+        data.get_stock_latest_trade.side_effect = lambda req: _make_trade_map(
+            {req.symbol_or_symbols: 120.0 if req.symbol_or_symbols == "AAPL" else 200.0}
+        )
+
+        dry_res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            execute=False,
+        )
+        self.assertTrue(dry_res["dry_run"])
+        self.assertEqual(dry_res["expired_count"], 1)
+        self.assertEqual(dry_res["executed_count"], 0)
+        self.assertEqual({o["symbol"]: o["status"] for o in dry_res["orders"]}, {
+            "OLD": "WOULD_EXPIRE",
+            "AAPL": "DRY_RUN",
+            "MSFT": "DRY_RUN",
+        })
+        self.assertEqual(self._query_order(stale_id)["status"], "PENDING")
+        self.assertEqual(self._query_order(sell_id)["status"], "PENDING")
+        self.assertEqual(self._query_order(buy_id)["status"], "PENDING")
+        self.assertEqual(self._query_positions("AAPL")[0]["state"], "OPEN")
+
+        def _get_order(oid):
+            if oid == "stop-aapl-1":
+                return _make_order_resp(oid, "canceled", 0, None)
+            return _make_order_resp(oid, "filled", 0, None)
+
+        def _submit(order_data):
+            if isinstance(order_data, MarketOrderRequest) and order_data.side == OrderSide.SELL:
+                return _make_order_resp("alp-sell-1", "filled", 10, 120.0)
+            if isinstance(order_data, MarketOrderRequest) and order_data.side == OrderSide.BUY:
+                return _make_order_resp("alp-buy-1", "filled", 5, 200.0)
+            if isinstance(order_data, StopOrderRequest):
+                return _make_order_resp("alp-stop-msft-1", "new", 0, None)
+            raise AssertionError(f"Unexpected order request: {order_data!r}")
+
+        trading.get_order_by_id.side_effect = _get_order
+        trading.submit_order.side_effect = _submit
+
+        exec_res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+        self.assertFalse(exec_res["dry_run"])
+        self.assertEqual(exec_res["expired_count"], 1)
+        self.assertEqual(exec_res["executed_count"], 2)
+        self.assertEqual(exec_res["errors"], [])
+        self.assertEqual(self._query_order(stale_id)["status"], "EXPIRED")
+        self.assertEqual(self._query_order(sell_id)["status"], "FILLED")
+        self.assertEqual(self._query_order(buy_id)["status"], "FILLED")
+        self.assertEqual(self._query_positions("AAPL")[0]["state"], "CLOSED")
+        self.assertEqual(self._query_positions("MSFT")[0]["state"], "OPEN")
 
     def test_sells_cancel_gtc_stop_first_and_buys_clamp_and_attach_gtc_stop(self):
         # Review Focus #4:
@@ -717,6 +840,9 @@ class TestExecuteOrders(unittest.TestCase):
         self.assertEqual(call_args[0], "stop-amd-old")
         self.assertIsInstance(call_args[1], ReplaceOrderRequest)
         self.assertAlmostEqual(call_args[1].stop_price, 108.0, places=2)
+        self.assertIsNotNone(call_args[1].client_order_id)
+        self.assertTrue(call_args[1].client_order_id.startswith("fbpa_"))
+        self.assertLessEqual(len(call_args[1].client_order_id), 48)
 
         amd = self._query_positions("AMD")[0]
         self.assertEqual(amd["stop_order_id"], "stop-amd-new")

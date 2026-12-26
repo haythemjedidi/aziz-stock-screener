@@ -17,6 +17,8 @@ if _FBPA_SWING_DIR not in sys.path:
     sys.path.insert(0, _FBPA_SWING_DIR)
 
 from alpaca.data.enums import DataFeed
+from alpaca.trading.enums import OrderSide, TimeInForce
+from alpaca.trading.requests import StopOrderRequest
 
 from scripts.evaluate_daily import (
     DEFAULT_STOP_LOSS_PCT,
@@ -958,6 +960,582 @@ class TestEvaluateDaily(unittest.TestCase):
             self.assertAlmostEqual(row["peak_close"], 108.0, places=4)
             self.assertEqual(row["days_held"], 2)
             self.assertIsNotNone(row["last_card_json"])
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_buy_filled_post_open_and_places_gtc_stop(self):
+        conn = init_db(self.db_path)
+        buy_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=10,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = 'SUBMITTED', filled_shares = 0, fill_price = 199.0,
+                alpaca_order_id = 'alp-buy-1',
+                detail = 'SUBMITTED Buy MSFT fill 0/10 @ $199.00 (no position/stop opened); awaiting EOD reconciliation'
+            WHERE id = ?
+            """,
+            (buy_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        filled_buy = SimpleNamespace(
+            id="alp-buy-1",
+            client_order_id="fbpa_20260610_MSFT_buy_1",
+            symbol="MSFT",
+            side="buy",
+            type="market",
+            status="filled",
+            filled_qty="10",
+            filled_avg_price="200.0",
+            filled_at=datetime(2026, 6, 10, 13, 35, tzinfo=timezone.utc),
+        )
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="MSFT", qty="10")],
+            orders=[filled_buy],
+        )
+        tc.submit_order.return_value = SimpleNamespace(id="alp-stop-msft-rec")
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(self.hist_days, [200.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAPL"],  # MSFT only appears via SUBMITTED order, verifying bar fetch & non-external handling
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(_hold_llm),
+        )
+
+        # MSFT must be evaluated as held (not treated as external).
+        self.assertEqual([r["symbol"] for r in result["rows"]], ["MSFT"])
+        self.assertEqual(result["rows"][0]["role"], "held")
+
+        tc.submit_order.assert_called_once()
+        stop_req = tc.submit_order.call_args.kwargs["order_data"]
+        self.assertIsInstance(stop_req, StopOrderRequest)
+        self.assertEqual(stop_req.symbol, "MSFT")
+        self.assertEqual(stop_req.qty, 10)
+        self.assertEqual(stop_req.side, OrderSide.SELL)
+        self.assertEqual(stop_req.time_in_force, TimeInForce.GTC)
+        self.assertAlmostEqual(stop_req.stop_price, 170.0, places=2)
+        self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+
+        conn = init_db(self.db_path)
+        try:
+            ord_row = conn.execute("SELECT * FROM orders WHERE id = ?", (buy_id,)).fetchone()
+            self.assertEqual(ord_row["status"], "FILLED")
+            self.assertEqual(ord_row["filled_shares"], 10)
+            self.assertAlmostEqual(ord_row["fill_price"], 200.0, places=4)
+            self.assertEqual(ord_row["stop_order_id"], "alp-stop-msft-rec")
+
+            pos = conn.execute("SELECT * FROM positions WHERE symbol = 'MSFT'").fetchone()
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["state"], "OPEN")
+            self.assertEqual(pos["shares"], 10)
+            self.assertAlmostEqual(pos["entry_avg_price"], 200.0, places=4)
+            self.assertAlmostEqual(pos["entry_cost_total"], 2002.0, places=4)
+            self.assertEqual(pos["stop_order_id"], "alp-stop-msft-rec")
+            self.assertAlmostEqual(pos["current_stop"], 170.0, places=2)
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_partial_buy_and_replaces_undersized_stop(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="MSFT",
+            entry_date=self.eval_date.isoformat(),
+            shares=3,
+            entry_avg_price=200.0,
+            entry_cost_total=600.6,
+            stop_order_id="stop-partial-3",
+            current_stop=170.0,
+            stop_loss_pct=15.0,
+            days_held=0,
+        )
+        buy_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=10,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = 'SUBMITTED', filled_shares = 3, fill_price = 200.0,
+                alpaca_order_id = 'alp-buy-partial', stop_order_id = 'stop-partial-3',
+                detail = 'SUBMITTED Buy MSFT fill 3/10 @ $200.00 (held_now=3); awaiting EOD reconciliation'
+            WHERE id = ?
+            """,
+            (buy_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="MSFT", qty="10")],
+            orders=[],
+        )
+        tc.get_order_by_id.side_effect = lambda oid: {
+            "alp-buy-partial": SimpleNamespace(
+                id="alp-buy-partial",
+                status="filled",
+                filled_qty="10",
+                filled_avg_price="200.0",
+                filled_at=datetime(2026, 6, 10, 13, 35, tzinfo=timezone.utc),
+            ),
+            "stop-partial-3": SimpleNamespace(
+                id="stop-partial-3",
+                status="new",
+                qty="3",
+            ),
+        }[oid]
+        tc.submit_order.return_value = SimpleNamespace(id="stop-full-10")
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(self.hist_days, [200.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(_hold_llm),
+        )
+
+        tc.cancel_order_by_id.assert_called_once_with("stop-partial-3")
+        stop_req = tc.submit_order.call_args.kwargs["order_data"]
+        self.assertIsInstance(stop_req, StopOrderRequest)
+        self.assertEqual(stop_req.qty, 10)
+        self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+
+        conn = init_db(self.db_path)
+        try:
+            ord_row = conn.execute("SELECT status, filled_shares, stop_order_id FROM orders WHERE id = ?", (buy_id,)).fetchone()
+            self.assertEqual(ord_row["status"], "FILLED")
+            self.assertEqual(ord_row["filled_shares"], 10)
+            self.assertEqual(ord_row["stop_order_id"], "stop-full-10")
+            pos = conn.execute("SELECT shares, entry_cost_total, stop_order_id FROM positions WHERE symbol = 'MSFT'").fetchone()
+            self.assertEqual(pos["shares"], 10)
+            self.assertAlmostEqual(pos["entry_cost_total"], 2002.0, places=4)
+            self.assertEqual(pos["stop_order_id"], "stop-full-10")
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_topup_filled_post_open_anchors_entry_and_updates_stop(self):
+        entry_d = self.hist_days[-3]
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="NVDA",
+            entry_date=entry_d.isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-nvda-old",
+            current_stop=85.0,
+            stop_loss_pct=15.0,
+            days_held=1,
+        )
+        topup_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="NVDA",
+            action="TopUp",
+            side="buy",
+            planned_shares=5,
+            rank=1,
+            stop_loss_pct=15.0,
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = 'SUBMITTED', filled_shares = 0, fill_price = 120.0,
+                alpaca_order_id = 'alp-topup-1',
+                detail = 'SUBMITTED TopUp NVDA fill 0/5 @ $120.00 (held_now=10); awaiting EOD reconciliation'
+            WHERE id = ?
+            """,
+            (topup_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        filled_topup = SimpleNamespace(
+            id="alp-topup-1",
+            status="filled",
+            filled_qty="5",
+            filled_avg_price="120.0",
+            filled_at=datetime(2026, 6, 10, 13, 35, tzinfo=timezone.utc),
+        )
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="NVDA", qty="15")],
+            orders=[filled_topup],
+        )
+        tc.submit_order.return_value = SimpleNamespace(id="stop-nvda-new")
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "NVDA": _make_series_bars(self.hist_days, [120.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["NVDA"],
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(_hold_llm),
+        )
+
+        tc.cancel_order_by_id.assert_called_once_with("stop-nvda-old")
+        stop_req = tc.submit_order.call_args.kwargs["order_data"]
+        self.assertIsInstance(stop_req, StopOrderRequest)
+        self.assertEqual(stop_req.qty, 15)
+        self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+
+        conn = init_db(self.db_path)
+        try:
+            ord_row = conn.execute("SELECT status, filled_shares, stop_order_id FROM orders WHERE id = ?", (topup_id,)).fetchone()
+            self.assertEqual(ord_row["status"], "FILLED")
+            self.assertEqual(ord_row["filled_shares"], 5)
+            self.assertEqual(ord_row["stop_order_id"], "stop-nvda-new")
+
+            pos = conn.execute("SELECT * FROM positions WHERE symbol = 'NVDA'").fetchone()
+            self.assertEqual(pos["entry_date"], entry_d.isoformat())
+            self.assertEqual(pos["shares"], 15)
+            # 1001.0 + 5 * 120 * 1.001 = 1601.6
+            self.assertAlmostEqual(pos["entry_cost_total"], 1601.6, places=4)
+            self.assertAlmostEqual(pos["entry_avg_price"], (10 * 100.0 + 5 * 120.0) / 15.0, places=4)
+            self.assertEqual(pos["stop_order_id"], "stop-nvda-new")
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_sell_filled_post_open_closes_position(self):
+        entry_d = self.hist_days[-3]
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date=entry_d.isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id=None,
+            current_stop=None,
+            stop_loss_pct=15.0,
+            days_held=1,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="AAPL",
+            action="Sell",
+            side="sell",
+            planned_shares=10,
+            rank=0,
+        )
+        conn.execute(
+            """
+            UPDATE orders
+            SET status = 'SUBMITTED', filled_shares = 0, fill_price = 120.0,
+                alpaca_order_id = 'alp-sell-1',
+                detail = 'SUBMITTED Sell AAPL fill 0/10 @ $120.00 (remaining=10); awaiting EOD reconciliation'
+            WHERE id = ?
+            """,
+            (sell_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        filled_sell = SimpleNamespace(
+            id="alp-sell-1",
+            client_order_id="fbpa_20260610_AAPL_sell_1",
+            symbol="AAPL",
+            side="sell",
+            type="market",
+            status="filled",
+            filled_qty="10",
+            filled_avg_price="125.0",
+            filled_at=datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc),
+        )
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[],
+            orders=[filled_sell],
+        )
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAPL": _make_series_bars(self.hist_days, [125.0] * n),
+        }
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAPL"],
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(lambda role, payload, calls: "{}"),
+        )
+
+        self.assertEqual(len(result["reconciled_closures"]), 1)
+        self.assertEqual(result["reconciled_closures"][0]["symbol"], "AAPL")
+        self.assertEqual(result["reconciled_closures"][0]["exit_reason"], "reconciled_sell")
+        self.assertAlmostEqual(result["reconciled_closures"][0]["exit_price"], 125.0, places=4)
+        # proceeds = 10 * 125 * (1 - 0.001) = 1248.75; net_pnl = 1248.75 - 1001.0 = 247.75
+        self.assertAlmostEqual(result["reconciled_closures"][0]["net_pnl"], 247.75, places=4)
+
+        conn = init_db(self.db_path)
+        try:
+            ord_row = conn.execute("SELECT status, filled_shares, fill_price FROM orders WHERE id = ?", (sell_id,)).fetchone()
+            self.assertEqual(ord_row["status"], "FILLED")
+            self.assertEqual(ord_row["filled_shares"], 10)
+            self.assertAlmostEqual(ord_row["fill_price"], 125.0, places=4)
+
+            pos = conn.execute("SELECT * FROM positions WHERE symbol = 'AAPL'").fetchone()
+            self.assertEqual(pos["state"], "CLOSED")
+            self.assertEqual(pos["exit_reason"], "reconciled_sell")
+            self.assertAlmostEqual(pos["exit_price"], 125.0, places=4)
+            self.assertAlmostEqual(pos["net_pnl"], 247.75, places=4)
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_buy_and_sell_expired_zero_fill_and_restores_stop(self):
+        entry_d = self.hist_days[-3]
+        conn = init_db(self.db_path)
+        buy_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="GOOG",
+            action="Buy",
+            side="buy",
+            planned_shares=5,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.execute(
+            "UPDATE orders SET status = 'SUBMITTED', filled_shares = 0, alpaca_order_id = 'alp-buy-exp' WHERE id = ?",
+            (buy_id,),
+        )
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date=entry_d.isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id=None,
+            current_stop=None,
+            stop_loss_pct=15.0,
+            days_held=1,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="AAPL",
+            action="Sell",
+            side="sell",
+            planned_shares=10,
+            rank=0,
+        )
+        conn.execute(
+            "UPDATE orders SET status = 'SUBMITTED', filled_shares = 0, alpaca_order_id = 'alp-sell-exp' WHERE id = ?",
+            (sell_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        expired_buy = SimpleNamespace(id="alp-buy-exp", status="expired", filled_qty="0", filled_avg_price=None)
+        expired_sell = SimpleNamespace(id="alp-sell-exp", status="canceled", filled_qty="0", filled_avg_price=None)
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="AAPL", qty="10")],
+            orders=[expired_buy, expired_sell],
+        )
+        tc.submit_order.return_value = SimpleNamespace(id="stop-aapl-restored")
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAPL": _make_series_bars(self.hist_days, [100.0] * n),
+            "GOOG": _make_series_bars(self.hist_days, [180.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAPL", "GOOG"],
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(_hold_llm),
+        )
+
+        self.assertEqual(result["reconciled_closures"], [])
+        tc.submit_order.assert_called_once()
+        stop_req = tc.submit_order.call_args.kwargs["order_data"]
+        self.assertIsInstance(stop_req, StopOrderRequest)
+        self.assertEqual(stop_req.symbol, "AAPL")
+        self.assertEqual(stop_req.qty, 10)
+        self.assertAlmostEqual(stop_req.stop_price, 85.0, places=2)
+        self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+
+        conn = init_db(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT status FROM orders WHERE id = ?", (buy_id,)).fetchone()["status"], "EXPIRED")
+            self.assertIsNone(conn.execute("SELECT * FROM positions WHERE symbol = 'GOOG'").fetchone())
+            self.assertEqual(conn.execute("SELECT status FROM orders WHERE id = ?", (sell_id,)).fetchone()["status"], "EXPIRED")
+            aapl = conn.execute("SELECT * FROM positions WHERE symbol = 'AAPL'").fetchone()
+            self.assertEqual(aapl["state"], "OPEN")
+            self.assertEqual(aapl["shares"], 10)
+            self.assertEqual(aapl["stop_order_id"], "stop-aapl-restored")
+            self.assertAlmostEqual(aapl["current_stop"], 85.0, places=2)
+        finally:
+            conn.close()
+
+    def test_reconciles_submitted_buy_warns_when_gtc_stop_submission_fails(self):
+        conn = init_db(self.db_path)
+        buy_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=10,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.execute(
+            "UPDATE orders SET status = 'SUBMITTED', filled_shares = 0, alpaca_order_id = 'alp-buy-warn' WHERE id = ?",
+            (buy_id,),
+        )
+        conn.commit()
+        conn.close()
+
+        filled_buy = SimpleNamespace(
+            id="alp-buy-warn",
+            status="filled",
+            filled_qty="10",
+            filled_avg_price="200.0",
+            filled_at=datetime(2026, 6, 10, 13, 35, tzinfo=timezone.utc),
+        )
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="MSFT", qty="10")],
+            orders=[filled_buy],
+        )
+        tc.submit_order.side_effect = RuntimeError("stop rejected after hours")
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(self.hist_days, [200.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            fee_bps=10.0,
+            llm_caller=_build_fake_llm(_hold_llm),
+        )
+
+        self.assertIn("Warnings:", result["summary"])
+        self.assertIn("stop rejected after hours", result["summary"])
+        conn = init_db(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT status FROM orders WHERE id = ?", (buy_id,)).fetchone()["status"], "FILLED")
+            pos = conn.execute("SELECT state, shares, stop_order_id FROM positions WHERE symbol = 'MSFT'").fetchone()
+            self.assertEqual(pos["state"], "OPEN")
+            self.assertEqual(pos["shares"], 10)
+            self.assertIsNone(pos["stop_order_id"])
         finally:
             conn.close()
 

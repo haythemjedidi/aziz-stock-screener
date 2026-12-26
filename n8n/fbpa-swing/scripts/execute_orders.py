@@ -237,11 +237,35 @@ def _build_client_order_id(today_compact: str, symbol: str, tag: str, order_id: 
 
 
 def _load_execution_state(
-    db_path: str, today_et_str: str, force: bool
-) -> tuple[int, list[dict[str, Any]], dict[str, dict[str, Any]], dict[tuple[str, str], float]]:
+    db_path: str, today_et_str: str, force: bool, execute: bool = True
+) -> tuple[
+    int,
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, dict[str, Any]],
+    dict[tuple[str, str], float],
+]:
     conn = init_db(db_path)
     try:
-        expired_count = expire_stale_orders(conn, today_et_str, strict=not force)
+        if execute:
+            expired_count = expire_stale_orders(conn, today_et_str, strict=not force)
+            would_expire_rows: list[dict[str, Any]] = []
+        elif not force:
+            stale_rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE status = 'PENDING'
+                  AND (target_exec_date IS NULL OR target_exec_date != ?)
+                ORDER BY id ASC
+                """,
+                (today_et_str,),
+            ).fetchall()
+            would_expire_rows = [dict(row) for row in stale_rows]
+            expired_count = len(would_expire_rows)
+        else:
+            would_expire_rows = []
+            expired_count = 0
+
         order_sql = """
             SELECT * FROM orders
             WHERE status = 'PENDING' AND target_exec_date = ?
@@ -290,8 +314,9 @@ def _load_execution_state(
                 if px is not None and px > 0.0:
                     eval_closes[(run_d, sym)] = px
 
-        conn.commit()
-        return expired_count, pending, open_positions, eval_closes
+        if execute:
+            conn.commit()
+        return expired_count, would_expire_rows, pending, open_positions, eval_closes
     finally:
         conn.close()
 
@@ -509,15 +534,6 @@ def _execute_sell(
     live_px = _get_live_price(data_client, sym, feed)
     if not execute:
         detail = f"DRY_RUN Sell preview qty={actual_qty} @ ${live_px:.2f}"
-        _persist_order_update(
-            db_path,
-            order_id,
-            "DRY_RUN",
-            detail,
-            filled_shares=actual_qty,
-            fill_price=live_px,
-            client_order_id=coid,
-        )
         return (
             _build_order_summary(
                 order_row, "DRY_RUN", detail, filled_shares=actual_qty, fill_price=live_px, client_order_id=coid
@@ -731,9 +747,6 @@ def _execute_buy_or_topup(
     if qty < 1:
         if not execute:
             detail = f"DRY_RUN insufficient buying power (bp=${available_bp:.2f}, live=${live_px:.2f})"
-            _persist_order_update(
-                db_path, order_id, "DRY_RUN", detail, filled_shares=0, fill_price=live_px, client_order_id=coid
-            )
             return (
                 _build_order_summary(order_row, "DRY_RUN", detail, filled_shares=0, fill_price=live_px, client_order_id=coid),
                 available_bp,
@@ -759,16 +772,6 @@ def _execute_buy_or_topup(
                 live_px,
             )
         detail = f"DRY_RUN {action} preview qty={qty} @ ${live_px:.2f}"
-        _persist_order_update(
-            db_path,
-            order_id,
-            "DRY_RUN",
-            detail,
-            filled_shares=qty,
-            fill_price=live_px,
-            stop_price=est_stop,
-            client_order_id=coid,
-        )
         return (
             _build_order_summary(
                 order_row,
@@ -1020,6 +1023,7 @@ def _advance_trailing_stops(
     data_client: Any,
     open_positions: dict[str, dict[str, Any]],
     touched_symbols: set[str],
+    today_compact: str,
     feed: DataFeed,
     execute: bool,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -1060,8 +1064,10 @@ def _advance_trailing_stops(
 
             new_stop_id = old_stop_id
             if execute:
+                trail_coid = f"{CLIENT_ORDER_PREFIX}{today_compact}_{sym}_trail_{pos['id']}"[:48]
                 replaced = trading_client.replace_order_by_id(
-                    old_stop_id, ReplaceOrderRequest(stop_price=new_stop)
+                    old_stop_id,
+                    ReplaceOrderRequest(stop_price=new_stop, client_order_id=trail_coid),
                 )
                 new_stop_id = str(getattr(replaced, "id", "") or old_stop_id)
                 _persist_position_stop(db_path, int(pos["id"]), new_stop_id, current_stop=new_stop)
@@ -1111,14 +1117,21 @@ def execute_pending_orders(
         if not bool(getattr(clock, "is_open", False)):
             return _build_skipped_result(today_et_str, dry_run=False, reason="market_closed")
 
-    expired_count, pending_orders, open_positions, eval_closes = _load_execution_state(
-        db_path, today_et_str, force
+    expired_count, would_expire_rows, pending_orders, open_positions, eval_closes = _load_execution_state(
+        db_path, today_et_str, force, execute
     )
 
     sells = [row for row in pending_orders if str(row["action"]) == "Sell"]
     buys = [row for row in pending_orders if str(row["action"]) in ("Buy", "TopUp")]
 
-    orders_out: list[dict[str, Any]] = []
+    orders_out: list[dict[str, Any]] = [
+        _build_order_summary(
+            row,
+            "WOULD_EXPIRE",
+            f"Would expire: missed target_exec_date (today={today_et_str})",
+        )
+        for row in would_expire_rows
+    ]
     errors: list[dict[str, Any]] = []
     touched_symbols: set[str] = set()
     executed_count = 0
@@ -1210,6 +1223,7 @@ def execute_pending_orders(
         data_client=data_client,
         open_positions=open_positions,
         touched_symbols=touched_symbols,
+        today_compact=today_compact,
         feed=feed,
         execute=execute,
     )

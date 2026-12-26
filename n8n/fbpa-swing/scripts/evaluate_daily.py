@@ -25,8 +25,8 @@ import pandas as pd
 from alpaca.data.enums import DataFeed
 from alpaca.data.historical import NewsClient, StockHistoricalDataClient
 from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest
+from alpaca.trading.enums import OrderSide, QueryOrderStatus, TimeInForce
+from alpaca.trading.requests import GetCalendarRequest, GetOrdersRequest, StopOrderRequest
 
 if __name__ == "__main__" and __package__ is None:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -71,12 +71,21 @@ from scripts.log_run import (
     fetch_open_positions,
     init_db,
     insert_pending_order,
+    upsert_position_open,
 )
 from scripts.universe import resolve_universe
 
 DEFAULT_STOP_LOSS_PCT = 15.0
 _VALID_MODES = frozenset({"fbpa", "no-news", "finbert"})
 _CALENDAR_LOOKAHEAD_DAYS = 10
+_STOP_TICK_BUFFER = 0.01
+_TERMINAL_UNFILLED_STATUSES = frozenset(
+    {"canceled", "cancelled", "expired", "rejected", "replaced", "done_for_day"}
+)
+_TERMINAL_ERROR_STATUSES = frozenset({"rejected"})
+_INACTIVE_STOP_STATUSES = frozenset(
+    {"canceled", "cancelled", "expired", "rejected", "replaced", "filled"}
+)
 
 
 def _now_iso() -> str:
@@ -278,6 +287,534 @@ def _pick_reconcile_order(
     return None, ("stop_loss" if stop_order_id else "reconciled_close")
 
 
+def _parse_numeric_field(obj: Any, attr: str) -> float | None:
+    if obj is None:
+        return None
+    val = getattr(obj, attr, None)
+    if not isinstance(val, (int, float, str)):
+        return None
+    return _safe_float(val)
+
+
+def _clamp_stop(raw_stop: float | None, ref_px: float) -> float | None:
+    if raw_stop is None or not math.isfinite(raw_stop) or raw_stop <= 0.0:
+        return None
+    clamped = round(float(raw_stop), 2)
+    if ref_px > _STOP_TICK_BUFFER and clamped >= ref_px:
+        clamped = round(ref_px - _STOP_TICK_BUFFER, 2)
+    return clamped if clamped > 0.0 else None
+
+
+def _fetch_alpaca_order(
+    alpaca_oid: str,
+    client_oid: str,
+    orders_by_id: dict[str, Any],
+    orders_by_coid: dict[str, Any],
+    trading_client: Any,
+) -> Any | None:
+    if alpaca_oid and alpaca_oid in orders_by_id:
+        return orders_by_id[alpaca_oid]
+    if client_oid and client_oid in orders_by_coid:
+        return orders_by_coid[client_oid]
+    if not alpaca_oid:
+        return None
+    try:
+        order = trading_client.get_order_by_id(alpaca_oid)
+    except Exception:
+        return None
+    if order is None:
+        return None
+    status = _enum_str(getattr(order, "status", None))
+    if not status or status.startswith("<magicmock"):
+        return None
+    return order
+
+
+def _ensure_position_gtc_stop(
+    trading_client: Any,
+    symbol: str,
+    order_id: int,
+    total_shares: int,
+    existing_stop_id: str | None,
+    existing_stop_px: float | None,
+    stop_price: float | None,
+    today_compact: str,
+    orders_by_id: dict[str, Any],
+    force_replace: bool = False,
+) -> tuple[str | None, float | None, str | None]:
+    if stop_price is None or total_shares <= 0:
+        return existing_stop_id, existing_stop_px, None
+
+    if existing_stop_id:
+        stop_order = orders_by_id.get(existing_stop_id)
+        if stop_order is None:
+            try:
+                candidate = trading_client.get_order_by_id(existing_stop_id)
+                if candidate is not None and not _enum_str(getattr(candidate, "status", None)).startswith("<magicmock"):
+                    stop_order = candidate
+            except Exception:
+                stop_order = None
+
+        stop_status = _enum_str(getattr(stop_order, "status", None)) if stop_order is not None else ""
+        stop_is_inactive = stop_status in _INACTIVE_STOP_STATUSES
+        stop_qty = _parse_numeric_field(stop_order, "qty") if stop_order is not None else None
+
+        if not stop_is_inactive and not force_replace and stop_qty is not None and int(stop_qty) >= total_shares:
+            return existing_stop_id, existing_stop_px, None
+
+        if not stop_is_inactive:
+            try:
+                trading_client.cancel_order_by_id(existing_stop_id)
+            except Exception as exc:
+                return (
+                    existing_stop_id,
+                    existing_stop_px,
+                    f"Failed to cancel undersized GTC stop {existing_stop_id} for {symbol}: {exc}",
+                )
+
+    stop_coid = f"{CLIENT_ORDER_PREFIX}{today_compact}_{symbol}_stop_{order_id}"[:48]
+    stop_req = StopOrderRequest(
+        symbol=symbol,
+        qty=int(total_shares),
+        side=OrderSide.SELL,
+        time_in_force=TimeInForce.GTC,
+        stop_price=float(stop_price),
+        client_order_id=stop_coid,
+    )
+    try:
+        resp = trading_client.submit_order(order_data=stop_req)
+        new_stop_id = str(getattr(resp, "id", "") or "").strip() or None
+        return new_stop_id, float(stop_price), None
+    except Exception as exc:
+        return None, None, f"GTC stop placement failed for {symbol} during reconciliation: {exc}"
+
+
+def _update_submitted_order_row(
+    conn: sqlite3.Connection,
+    order_id: int,
+    status: str,
+    detail: str,
+    filled_shares: int | None = None,
+    fill_price: float | None = None,
+    stop_price: float | None = None,
+    stop_order_id: str | None = None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE orders
+        SET status = ?,
+            filled_shares = COALESCE(?, filled_shares),
+            fill_price = COALESCE(?, fill_price),
+            stop_price = COALESCE(?, stop_price),
+            stop_order_id = COALESCE(?, stop_order_id),
+            detail = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (status, filled_shares, fill_price, stop_price, stop_order_id, detail, _now_iso(), order_id),
+    )
+
+
+def _reconcile_submitted_orders(
+    conn: sqlite3.Connection,
+    trading_client: Any,
+    submitted_orders: list[sqlite3.Row],
+    alpaca_by_symbol: dict[str, Any],
+    orders_by_id: dict[str, Any],
+    orders_by_coid: dict[str, Any],
+    bars_by_symbol: dict[str, pd.DataFrame],
+    spy_dates: list[date],
+    eval_date: date,
+    fee_rate: float,
+    closures: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    eval_date_str = eval_date.isoformat()
+    today_compact = eval_date_str.replace("-", "")
+
+    for ord_row in submitted_orders:
+        order_id = int(ord_row["id"])
+        sym = str(ord_row["symbol"]).strip().upper()
+        action = str(ord_row["action"])
+        alpaca_oid = str(ord_row["alpaca_order_id"] or "").strip()
+        client_oid = str(ord_row["client_order_id"] or "").strip()
+
+        alpaca_order = _fetch_alpaca_order(
+            alpaca_oid, client_oid, orders_by_id, orders_by_coid, trading_client
+        )
+        if alpaca_order is None:
+            warnings.append(
+                f"Could not fetch Alpaca order for SUBMITTED {action} {sym} (order_id={order_id})."
+            )
+            continue
+
+        alp_status = _enum_str(getattr(alpaca_order, "status", None))
+        filled_qty_f = _parse_numeric_field(alpaca_order, "filled_qty")
+        filled_qty = int(filled_qty_f) if filled_qty_f is not None else 0
+        fill_px = _parse_numeric_field(alpaca_order, "filled_avg_price")
+        if fill_px is None or fill_px <= 0.0:
+            fill_px = _safe_float(ord_row["fill_price"])
+
+        prev_filled = int(ord_row["filled_shares"] or 0)
+        delta_filled = max(0, filled_qty - prev_filled)
+        is_terminal_filled = alp_status == "filled"
+        is_terminal_unfilled = alp_status in _TERMINAL_UNFILLED_STATUSES
+        is_terminal = is_terminal_filled or is_terminal_unfilled
+
+        pos = conn.execute(
+            "SELECT * FROM positions WHERE symbol = ? AND state = 'OPEN' ORDER BY id DESC LIMIT 1",
+            (sym,),
+        ).fetchone()
+
+        if action == "Buy":
+            if filled_qty > 0:
+                if fill_px is None or fill_px <= 0.0:
+                    sym_df = bars_by_symbol.get(sym)
+                    if sym_df is not None and not sym_df.empty:
+                        fill_px = float(sym_df["close"].iloc[-1])
+                if fill_px is None or fill_px <= 0.0:
+                    warnings.append(
+                        f"Missing fill price for SUBMITTED Buy {sym} (order_id={order_id})."
+                    )
+                    continue
+
+                total_cost = round(filled_qty * fill_px * (1.0 + fee_rate), 6)
+                stop_loss_pct = float(ord_row["stop_loss_pct"] or 0.0)
+                stop_atr_mult = float(ord_row["stop_atr_mult"] or 0.0)
+                trailing_stop = bool(ord_row["trailing_stop"])
+
+                entry_atr = float(pos["entry_atr"] or 0.0) if pos is not None else 0.0
+                if entry_atr <= 0.0 and stop_atr_mult > 0.0:
+                    sym_df = bars_by_symbol.get(sym)
+                    if sym_df is not None and not sym_df.empty:
+                        entry_atr = _compute_latest_atr(sym_df)
+
+                stop_px: float | None = None
+                if stop_loss_pct > 0.0 or stop_atr_mult > 0.0:
+                    raw_stop = _compute_stop_price(fill_px, entry_atr, stop_loss_pct, stop_atr_mult)
+                    if raw_stop is None and ord_row["stop_price"] is not None:
+                        raw_stop = float(ord_row["stop_price"])
+                    stop_px = _clamp_stop(raw_stop, fill_px)
+
+                filled_et = _to_et_datetime(getattr(alpaca_order, "filled_at", None))
+                entry_date_val = (
+                    str(pos["entry_date"])
+                    if pos is not None
+                    else (
+                        filled_et.date().isoformat()
+                        if filled_et is not None
+                        else str(ord_row["target_exec_date"] or eval_date_str)
+                    )
+                )
+                existing_stop_id = (
+                    str(pos["stop_order_id"] or "").strip() or None
+                    if pos is not None
+                    else (str(ord_row["stop_order_id"] or "").strip() or None)
+                )
+                existing_stop_px = _safe_float(pos["current_stop"]) if pos is not None else None
+                prev_shares = int(pos["shares"]) if pos is not None else 0
+                force_replace = (filled_qty > prev_shares) and bool(existing_stop_id)
+
+                new_stop_id, final_stop_px, stop_warn = _ensure_position_gtc_stop(
+                    trading_client=trading_client,
+                    symbol=sym,
+                    order_id=order_id,
+                    total_shares=filled_qty,
+                    existing_stop_id=existing_stop_id,
+                    existing_stop_px=existing_stop_px,
+                    stop_price=stop_px,
+                    today_compact=today_compact,
+                    orders_by_id=orders_by_id,
+                    force_replace=force_replace,
+                )
+                if stop_warn:
+                    warnings.append(stop_warn)
+
+                pos_id = upsert_position_open(
+                    conn,
+                    symbol=sym,
+                    entry_date=entry_date_val,
+                    shares=filled_qty,
+                    entry_avg_price=fill_px,
+                    entry_cost_total=total_cost,
+                    entry_atr=entry_atr or None,
+                    peak_close=fill_px,
+                    stop_order_id=new_stop_id,
+                    current_stop=final_stop_px,
+                    stop_loss_pct=stop_loss_pct,
+                    stop_atr_mult=stop_atr_mult,
+                    trailing_stop=trailing_stop,
+                    days_held=int(pos["days_held"] or 0) if pos is not None else 0,
+                )
+                if new_stop_id is None:
+                    conn.execute(
+                        "UPDATE positions SET stop_order_id = NULL, current_stop = NULL, updated_at = ? WHERE id = ?",
+                        (_now_iso(), pos_id),
+                    )
+                next_status = "FILLED" if is_terminal else "SUBMITTED"
+                detail = f"Reconciled {next_status} Buy {sym} x{filled_qty} @ ${fill_px:.2f}"
+                _update_submitted_order_row(
+                    conn,
+                    order_id,
+                    next_status,
+                    detail,
+                    filled_shares=filled_qty,
+                    fill_price=fill_px,
+                    stop_price=stop_px,
+                    stop_order_id=new_stop_id,
+                )
+            elif is_terminal_unfilled:
+                next_status = "ERROR" if alp_status in _TERMINAL_ERROR_STATUSES else "EXPIRED"
+                _update_submitted_order_row(
+                    conn,
+                    order_id,
+                    next_status,
+                    f"Reconciled {next_status} Buy {sym} (alpaca_status={alp_status}, filled=0)",
+                    filled_shares=0,
+                )
+            continue
+
+        if action == "TopUp":
+            if pos is None:
+                warnings.append(f"SUBMITTED TopUp {sym} (order_id={order_id}) has no OPEN position in SQLite.")
+                if is_terminal:
+                    next_status = "ERROR" if (alp_status in _TERMINAL_ERROR_STATUSES or filled_qty > 0) else "EXPIRED"
+                    _update_submitted_order_row(
+                        conn,
+                        order_id,
+                        next_status,
+                        f"Reconciled {next_status} TopUp {sym} without OPEN position",
+                        filled_shares=filled_qty,
+                        fill_price=fill_px,
+                    )
+                continue
+
+            old_shares = int(pos["shares"])
+            old_avg = float(pos["entry_avg_price"])
+            old_cost = _safe_float(pos["entry_cost_total"])
+            if old_cost is None:
+                old_cost = old_shares * old_avg
+            pos_stop_pct = float(pos["stop_loss_pct"] or 0.0)
+            pos_stop_atr = float(pos["stop_atr_mult"] or 0.0)
+            pos_trailing = bool(pos["trailing_stop"])
+            pos_entry_atr = float(pos["entry_atr"] or 0.0)
+
+            if delta_filled > 0:
+                if fill_px is None or fill_px <= 0.0:
+                    sym_df = bars_by_symbol.get(sym)
+                    if sym_df is not None and not sym_df.empty:
+                        fill_px = float(sym_df["close"].iloc[-1])
+                if fill_px is None or fill_px <= 0.0:
+                    warnings.append(f"Missing fill price for SUBMITTED TopUp {sym} (order_id={order_id}).")
+                    continue
+                total_shares = old_shares + delta_filled
+                total_cost = round(old_cost + delta_filled * fill_px * (1.0 + fee_rate), 6)
+                new_avg_px = (old_shares * old_avg + delta_filled * fill_px) / total_shares
+                peak_val = max(float(pos["peak_close"] or fill_px), fill_px)
+            else:
+                total_shares = old_shares
+                total_cost = old_cost
+                new_avg_px = old_avg
+                peak_val = float(pos["peak_close"] or old_avg)
+
+            stop_px = None
+            if pos_stop_pct > 0.0 or pos_stop_atr > 0.0:
+                ref_px = max(new_avg_px, peak_val) if pos_trailing else new_avg_px
+                raw_stop = _compute_stop_price(ref_px, pos_entry_atr, pos_stop_pct, pos_stop_atr)
+                ceiling_px = fill_px if (fill_px is not None and fill_px > 0.0) else peak_val
+                stop_px = _clamp_stop(raw_stop, ceiling_px)
+
+            existing_stop_id = str(pos["stop_order_id"] or "").strip() or None
+            existing_stop_px = _safe_float(pos["current_stop"])
+            if delta_filled > 0 or (existing_stop_id is None and stop_px is not None):
+                new_stop_id, final_stop_px, stop_warn = _ensure_position_gtc_stop(
+                    trading_client=trading_client,
+                    symbol=sym,
+                    order_id=order_id,
+                    total_shares=total_shares,
+                    existing_stop_id=existing_stop_id,
+                    existing_stop_px=existing_stop_px,
+                    stop_price=stop_px,
+                    today_compact=today_compact,
+                    orders_by_id=orders_by_id,
+                    force_replace=(delta_filled > 0 and bool(existing_stop_id)),
+                )
+                if stop_warn:
+                    warnings.append(stop_warn)
+            else:
+                new_stop_id, final_stop_px = existing_stop_id, existing_stop_px
+
+            pos_id = upsert_position_open(
+                conn,
+                symbol=sym,
+                entry_date=str(pos["entry_date"]),
+                shares=total_shares,
+                entry_avg_price=new_avg_px,
+                entry_cost_total=total_cost,
+                entry_atr=pos_entry_atr or None,
+                peak_close=peak_val,
+                stop_order_id=new_stop_id,
+                current_stop=final_stop_px,
+                stop_loss_pct=pos_stop_pct,
+                stop_atr_mult=pos_stop_atr,
+                trailing_stop=pos_trailing,
+                days_held=int(pos["days_held"] or 0),
+            )
+            if new_stop_id is None:
+                conn.execute(
+                    "UPDATE positions SET stop_order_id = NULL, current_stop = NULL, updated_at = ? WHERE id = ?",
+                    (_now_iso(), pos_id),
+                )
+
+            if filled_qty > 0:
+                next_status = "FILLED" if is_terminal else "SUBMITTED"
+            elif is_terminal_unfilled:
+                next_status = "ERROR" if alp_status in _TERMINAL_ERROR_STATUSES else "EXPIRED"
+            else:
+                next_status = "SUBMITTED"
+
+            _update_submitted_order_row(
+                conn,
+                order_id,
+                next_status,
+                f"Reconciled {next_status} TopUp {sym} fill={filled_qty} (held={total_shares})",
+                filled_shares=filled_qty,
+                fill_price=fill_px,
+                stop_price=stop_px,
+                stop_order_id=new_stop_id,
+            )
+            continue
+
+        if action == "Sell":
+            if pos is None:
+                if is_terminal:
+                    next_status = (
+                        "FILLED"
+                        if (is_terminal_filled or filled_qty > 0)
+                        else ("ERROR" if alp_status in _TERMINAL_ERROR_STATUSES else "EXPIRED")
+                    )
+                    _update_submitted_order_row(
+                        conn,
+                        order_id,
+                        next_status,
+                        f"Reconciled {next_status} Sell {sym} (position already closed)",
+                        filled_shares=filled_qty,
+                        fill_price=fill_px,
+                    )
+                continue
+
+            pos_id = int(pos["id"])
+            pos_shares = int(pos["shares"])
+            pos_avg = float(pos["entry_avg_price"])
+            pos_cost = _safe_float(pos["entry_cost_total"])
+            if pos_cost is None:
+                pos_cost = pos_shares * pos_avg
+            entry_date = _to_date(pos["entry_date"])
+            alpaca_pos = alpaca_by_symbol.get(sym)
+            alpaca_qty = int(float(getattr(alpaca_pos, "qty", 0) or 0)) if alpaca_pos is not None else 0
+
+            if is_terminal_filled or delta_filled >= pos_shares or (filled_qty > 0 and alpaca_qty == 0):
+                eff_px = fill_px
+                if eff_px is None or eff_px <= 0.0:
+                    sym_df = bars_by_symbol.get(sym)
+                    eff_px = float(sym_df["close"].iloc[-1]) if (sym_df is not None and not sym_df.empty) else pos_avg
+                raw_detail = str(ord_row["detail"] or "").strip()
+                exit_reason = (
+                    raw_detail
+                    if (raw_detail and not raw_detail.startswith("SUBMITTED "))
+                    else "reconciled_sell"
+                )
+                filled_et = _to_et_datetime(getattr(alpaca_order, "filled_at", None))
+                exit_date_str = filled_et.date().isoformat() if filled_et is not None else eval_date_str
+                exit_d = _to_date(exit_date_str)
+                holding_days = sum(1 for d in spy_dates if entry_date <= d <= exit_d)
+                proceeds = (eff_px * pos_shares) * (1.0 - fee_rate)
+                net_pnl = round(proceeds - pos_cost, 6)
+                close_position(
+                    conn,
+                    position_id=pos_id,
+                    exit_date=exit_date_str,
+                    exit_price=eff_px,
+                    exit_reason=exit_reason,
+                    net_pnl=net_pnl,
+                    days_held=holding_days,
+                )
+                closures.append(
+                    {
+                        "position_id": pos_id,
+                        "symbol": sym,
+                        "exit_date": exit_date_str,
+                        "exit_price": eff_px,
+                        "exit_reason": exit_reason,
+                        "net_pnl": net_pnl,
+                    }
+                )
+                _update_submitted_order_row(
+                    conn,
+                    order_id,
+                    "FILLED",
+                    f"Reconciled FILLED Sell {sym} x{filled_qty or pos_shares} @ ${eff_px:.2f} pnl=${net_pnl:+.2f}",
+                    filled_shares=filled_qty or pos_shares,
+                    fill_price=eff_px,
+                )
+            else:
+                remaining_shares = pos_shares
+                if 0 < delta_filled < pos_shares:
+                    remaining_shares = pos_shares - delta_filled
+                    remaining_cost = round(pos_cost * (remaining_shares / pos_shares), 6)
+                    conn.execute(
+                        "UPDATE positions SET shares = ?, entry_cost_total = ?, updated_at = ? WHERE id = ?",
+                        (remaining_shares, remaining_cost, _now_iso(), pos_id),
+                    )
+                if is_terminal_unfilled and alpaca_qty > 0:
+                    existing_stop_id = str(pos["stop_order_id"] or "").strip() or None
+                    pos_stop_pct = float(pos["stop_loss_pct"] or 0.0)
+                    pos_stop_atr = float(pos["stop_atr_mult"] or 0.0)
+                    if existing_stop_id is None and (pos_stop_pct > 0.0 or pos_stop_atr > 0.0):
+                        ref_px = (
+                            max(pos_avg, float(pos["peak_close"] or pos_avg))
+                            if bool(pos["trailing_stop"])
+                            else pos_avg
+                        )
+                        raw_stop = _compute_stop_price(
+                            ref_px, float(pos["entry_atr"] or 0.0), pos_stop_pct, pos_stop_atr
+                        )
+                        ceiling_px = float(pos["peak_close"] or pos_avg)
+                        stop_px = _clamp_stop(raw_stop, ceiling_px)
+                        new_stop_id, final_stop_px, stop_warn = _ensure_position_gtc_stop(
+                            trading_client=trading_client,
+                            symbol=sym,
+                            order_id=order_id,
+                            total_shares=remaining_shares,
+                            existing_stop_id=None,
+                            existing_stop_px=None,
+                            stop_price=stop_px,
+                            today_compact=today_compact,
+                            orders_by_id=orders_by_id,
+                        )
+                        if stop_warn:
+                            warnings.append(stop_warn)
+                        elif new_stop_id is not None:
+                            conn.execute(
+                                "UPDATE positions SET stop_order_id = ?, current_stop = ?, updated_at = ? WHERE id = ?",
+                                (new_stop_id, final_stop_px, _now_iso(), pos_id),
+                            )
+
+                next_status = (
+                    ("ERROR" if alp_status in _TERMINAL_ERROR_STATUSES else "EXPIRED")
+                    if is_terminal_unfilled
+                    else "SUBMITTED"
+                )
+                _update_submitted_order_row(
+                    conn,
+                    order_id,
+                    next_status,
+                    f"Reconciled {next_status} Sell {sym} (alpaca_status={alp_status}, filled={filled_qty})",
+                    filled_shares=filled_qty,
+                    fill_price=fill_px,
+                )
+
+
 def reconcile_positions(
     conn: sqlite3.Connection,
     trading_client,
@@ -286,8 +823,18 @@ def reconcile_positions(
     eval_date: date,
     fee_bps: float,
 ) -> tuple[list[sqlite3.Row], set[str], list[dict[str, Any]], list[str]]:
-    """Reconcile OPEN SQLite FBPA positions against Alpaca without touching external tickers."""
+    """Reconcile SUBMITTED orders and OPEN SQLite FBPA positions against Alpaca."""
     open_rows = fetch_open_positions(conn)
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    submitted_orders = cur.execute(
+        """
+        SELECT * FROM orders
+        WHERE status = 'SUBMITTED'
+        ORDER BY CASE WHEN action = 'Sell' THEN 0 ELSE 1 END ASC, id ASC
+        """
+    ).fetchall()
+
     alpaca_raw = trading_client.get_all_positions() or []
     alpaca_by_symbol: dict[str, Any] = {}
     for pos in alpaca_raw:
@@ -295,21 +842,23 @@ def reconcile_positions(
         if sym:
             alpaca_by_symbol[sym] = pos
 
-    open_fbpa_symbols = {str(row["symbol"]).strip().upper() for row in open_rows}
-    external_held_symbols = {sym for sym in alpaca_by_symbol if sym not in open_fbpa_symbols}
-    if not open_rows:
+    if not open_rows and not submitted_orders:
+        external_held_symbols = set(alpaca_by_symbol.keys())
         return [], external_held_symbols, [], []
 
     raw_orders = trading_client.get_orders(
         GetOrdersRequest(status=QueryOrderStatus.CLOSED, limit=500)
     ) or []
     orders_by_id: dict[str, Any] = {}
+    orders_by_coid: dict[str, Any] = {}
     fbpa_sells_by_symbol: dict[str, list[Any]] = {}
     for order in raw_orders:
         oid = str(getattr(order, "id", "") or "").strip()
         if oid:
             orders_by_id[oid] = order
-        coid = str(getattr(order, "client_order_id", "") or "")
+        coid = str(getattr(order, "client_order_id", "") or "").strip()
+        if coid:
+            orders_by_coid[coid] = order
         side = _enum_str(getattr(order, "side", None))
         status = _enum_str(getattr(order, "status", None))
         sym = str(getattr(order, "symbol", "") or "").strip().upper()
@@ -327,6 +876,28 @@ def reconcile_positions(
     active_rows: list[sqlite3.Row] = []
     closures: list[dict[str, Any]] = []
     warnings: list[str] = []
+
+    if submitted_orders:
+        _reconcile_submitted_orders(
+            conn=conn,
+            trading_client=trading_client,
+            submitted_orders=submitted_orders,
+            alpaca_by_symbol=alpaca_by_symbol,
+            orders_by_id=orders_by_id,
+            orders_by_coid=orders_by_coid,
+            bars_by_symbol=bars_by_symbol,
+            spy_dates=spy_dates,
+            eval_date=eval_date,
+            fee_rate=fee_rate,
+            closures=closures,
+            warnings=warnings,
+        )
+        open_rows = fetch_open_positions(conn)
+
+    open_fbpa_symbols = {str(row["symbol"]).strip().upper() for row in open_rows}
+    external_held_symbols = {sym for sym in alpaca_by_symbol if sym not in open_fbpa_symbols}
+    if not open_rows:
+        return [], external_held_symbols, closures, warnings
 
     for row in open_rows:
         sym = str(row["symbol"]).strip().upper()
@@ -714,10 +1285,18 @@ def run_daily_evaluation(
         initial_open_symbols = [
             str(r["symbol"]).strip().upper() for r in fetch_open_positions(conn)
         ]
+        submitted_rows = conn.execute(
+            "SELECT DISTINCT symbol FROM orders WHERE status = 'SUBMITTED'"
+        ).fetchall()
+        initial_submitted_symbols = [
+            str(r["symbol"]).strip().upper() for r in submitted_rows if r["symbol"]
+        ]
     finally:
         conn.close()
 
-    bar_symbols = list(dict.fromkeys([*universe_symbols, *initial_open_symbols]))
+    bar_symbols = list(
+        dict.fromkeys([*universe_symbols, *initial_open_symbols, *initial_submitted_symbols])
+    )
     fetch_syms = [s for s in bar_symbols if s != "SPY"]
     raw_bars = (
         fetch_daily_bars_batched(data_client, fetch_syms, bars_start, eff_eval_date, feed)
