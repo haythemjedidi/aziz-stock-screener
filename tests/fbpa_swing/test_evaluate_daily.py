@@ -1045,6 +1045,8 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertEqual(stop_req.time_in_force, TimeInForce.GTC)
         self.assertAlmostEqual(stop_req.stop_price, 170.0, places=2)
         self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+        self.assertIn("_rec_", stop_req.client_order_id)
+        self.assertNotIn("_stop_", stop_req.client_order_id)
 
         conn = init_db(self.db_path)
         try:
@@ -1154,6 +1156,8 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertIsInstance(stop_req, StopOrderRequest)
         self.assertEqual(stop_req.qty, 10)
         self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+        self.assertIn("_rec_", stop_req.client_order_id)
+        self.assertNotIn("_stop_", stop_req.client_order_id)
 
         conn = init_db(self.db_path)
         try:
@@ -1251,6 +1255,8 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertIsInstance(stop_req, StopOrderRequest)
         self.assertEqual(stop_req.qty, 15)
         self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+        self.assertIn("_rec_", stop_req.client_order_id)
+        self.assertNotIn("_stop_", stop_req.client_order_id)
 
         conn = init_db(self.db_path)
         try:
@@ -1454,6 +1460,8 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertEqual(stop_req.qty, 10)
         self.assertAlmostEqual(stop_req.stop_price, 85.0, places=2)
         self.assertTrue(stop_req.client_order_id.startswith("fbpa_"))
+        self.assertIn("_rec_", stop_req.client_order_id)
+        self.assertNotIn("_stop_", stop_req.client_order_id)
 
         conn = init_db(self.db_path)
         try:

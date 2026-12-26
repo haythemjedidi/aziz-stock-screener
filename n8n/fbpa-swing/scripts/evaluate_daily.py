@@ -281,7 +281,7 @@ def _pick_reconcile_order(
             continue
         order_type = _enum_str(getattr(order, "type", None) or getattr(order, "order_type", None))
         coid = str(getattr(order, "client_order_id", "") or "").lower()
-        reason = "stop_loss" if ("stop" in order_type or "_stop_" in coid) else "reconciled_close"
+        reason = "stop_loss" if ("stop" in order_type or "_stop_" in coid or "_rec_" in coid) else "reconciled_close"
         return order, reason
 
     return None, ("stop_loss" if stop_order_id else "reconciled_close")
@@ -372,7 +372,7 @@ def _ensure_position_gtc_stop(
                     f"Failed to cancel undersized GTC stop {existing_stop_id} for {symbol}: {exc}",
                 )
 
-    stop_coid = f"{CLIENT_ORDER_PREFIX}{today_compact}_{symbol}_stop_{order_id}"[:48]
+    stop_coid = f"{CLIENT_ORDER_PREFIX}{today_compact}_{symbol}_rec_{order_id}"[:48]
     stop_req = StopOrderRequest(
         symbol=symbol,
         qty=int(total_shares),
