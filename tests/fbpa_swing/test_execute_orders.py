@@ -988,7 +988,73 @@ class TestExecuteOrders(unittest.TestCase):
         self.assertIsNone(pos["stop_order_id"])
         self.assertIsNone(pos["current_stop"])
 
-    def test_buy_partial_fill_timeout_protects_full_working_qty_and_warns(self):
+    def test_buy_partial_fill_timeout_protects_actual_filled_only_and_warns(self):
+        conn = init_db(self.db_path)
+        buy_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=10,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = []
+        trading.get_account.return_value = _make_account(effective_bp=10_000.0, non_marginable_bp=10_000.0)
+        submitted: list = []
+        held_qty = 0
+
+        def _submit(order_data):
+            nonlocal held_qty
+            submitted.append(order_data)
+            if isinstance(order_data, MarketOrderRequest):
+                held_qty = 3
+                return _make_order_resp("alp-buy-partial", "partially_filled", 3, 200.0)
+            if isinstance(order_data, StopOrderRequest) and order_data.qty > held_qty:
+                raise RuntimeError(f"insufficient qty available: requested {order_data.qty}, held {held_qty}")
+            return _make_order_resp("alp-stop-msft-1", "new", 0, None)
+
+        trading.submit_order.side_effect = _submit
+        data = MagicMock()
+        data.get_stock_latest_trade.return_value = _make_trade_map({"MSFT": 200.0})
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(res["executed_count"], 1)
+        self.assertEqual(res["errors"], [])
+        ord_row = self._query_order(buy_id)
+        self.assertEqual(ord_row["status"], "SUBMITTED")
+        self.assertEqual(ord_row["filled_shares"], 3)
+        self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
+
+        stop_req = [o for o in submitted if isinstance(o, StopOrderRequest)][0]
+        self.assertEqual(stop_req.qty, 3)
+        self.assertAlmostEqual(stop_req.stop_price, 170.0, places=2)
+
+        pos = self._query_positions("MSFT")[0]
+        self.assertEqual(pos["state"], "OPEN")
+        self.assertEqual(pos["shares"], 3)
+        self.assertAlmostEqual(pos["entry_cost_total"], 600.6, places=4)
+        self.assertEqual(pos["stop_order_id"], "alp-stop-msft-1")
+        self.assertAlmostEqual(pos["current_stop"], 170.0, places=2)
+
+    def test_buy_zero_fill_timeout_skips_position_and_stop(self):
         conn = init_db(self.db_path)
         buy_id = insert_pending_order(
             conn,
@@ -1012,9 +1078,9 @@ class TestExecuteOrders(unittest.TestCase):
 
         def _submit(order_data):
             submitted.append(order_data)
-            if isinstance(order_data, MarketOrderRequest):
-                return _make_order_resp("alp-buy-partial", "partially_filled", 3, 200.0)
-            return _make_order_resp("alp-stop-msft-1", "new", 0, None)
+            if isinstance(order_data, StopOrderRequest):
+                raise AssertionError("Must not submit SELL stop when 0 shares filled")
+            return _make_order_resp("alp-buy-zero", "accepted", 0, None)
 
         trading.submit_order.side_effect = _submit
         data = MagicMock()
@@ -1033,23 +1099,78 @@ class TestExecuteOrders(unittest.TestCase):
 
         self.assertEqual(res["executed_count"], 1)
         self.assertEqual(res["errors"], [])
+        self.assertEqual(len(submitted), 1)
+        self.assertIsInstance(submitted[0], MarketOrderRequest)
+
         ord_row = self._query_order(buy_id)
         self.assertEqual(ord_row["status"], "SUBMITTED")
-        self.assertEqual(ord_row["filled_shares"], 3)
-        self.assertIn("provisional", ord_row["detail"])
+        self.assertEqual(ord_row["filled_shares"], 0)
+        self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
+        self.assertEqual(self._query_positions("MSFT"), [])
+
+    def test_sell_zero_fill_timeout_leaves_position_open_with_full_shares(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date="2026-12-22",
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-aapl-1",
+            current_stop=85.0,
+            stop_loss_pct=15.0,
+            days_held=4,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="AAPL",
+            action="Sell",
+            side="sell",
+            planned_shares=10,
+            rank=0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = [SimpleNamespace(symbol="AAPL", qty="10")]
+        trading.get_order_by_id.return_value = _make_order_resp("stop-aapl-1", "canceled", 0, None)
+        trading.submit_order.return_value = _make_order_resp("alp-sell-zero", "accepted", 0, None)
+        data = MagicMock()
+        data.get_stock_latest_trade.return_value = _make_trade_map({"AAPL": 120.0})
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(res["executed_count"], 1)
+        self.assertEqual(res["errors"], [])
+        ord_row = self._query_order(sell_id)
+        self.assertEqual(ord_row["status"], "SUBMITTED")
+        self.assertEqual(ord_row["filled_shares"], 0)
         self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
 
-        stop_req = [o for o in submitted if isinstance(o, StopOrderRequest)][0]
-        self.assertEqual(stop_req.qty, 10)
-        self.assertAlmostEqual(stop_req.stop_price, 170.0, places=2)
-
-        pos = self._query_positions("MSFT")[0]
+        pos = self._query_positions("AAPL")[0]
         self.assertEqual(pos["state"], "OPEN")
         self.assertEqual(pos["shares"], 10)
-        self.assertEqual(pos["stop_order_id"], "alp-stop-msft-1")
-        self.assertAlmostEqual(pos["current_stop"], 170.0, places=2)
+        self.assertAlmostEqual(pos["entry_cost_total"], 1001.0, places=4)
+        self.assertIsNone(pos["exit_date"])
+        self.assertIsNone(pos["net_pnl"])
+        self.assertIsNone(pos["stop_order_id"])
+        self.assertIsNone(pos["current_stop"])
 
-    def test_topup_partial_fill_timeout_protects_full_working_qty_and_anchors_entry(self):
+    def test_topup_partial_fill_timeout_protects_held_now_and_anchors_entry(self):
         conn = init_db(self.db_path)
         upsert_position_open(
             conn,
@@ -1084,11 +1205,16 @@ class TestExecuteOrders(unittest.TestCase):
         trading.get_account.return_value = _make_account(effective_bp=10_000.0, non_marginable_bp=10_000.0)
         trading.get_order_by_id.return_value = _make_order_resp("stop-nvda-old", "canceled", 0, None)
         submitted: list = []
+        held_qty = 10
 
         def _submit(order_data):
+            nonlocal held_qty
             submitted.append(order_data)
             if isinstance(order_data, MarketOrderRequest):
+                held_qty = 12
                 return _make_order_resp("alp-topup-partial", "partially_filled", 2, 130.0)
+            if isinstance(order_data, StopOrderRequest) and order_data.qty > held_qty:
+                raise RuntimeError(f"insufficient qty available: requested {order_data.qty}, held {held_qty}")
             return _make_order_resp("alp-stop-nvda-new", "new", 0, None)
 
         trading.submit_order.side_effect = _submit
@@ -1107,18 +1233,22 @@ class TestExecuteOrders(unittest.TestCase):
         )
 
         self.assertEqual(res["executed_count"], 1)
+        self.assertEqual(res["errors"], [])
         ord_row = self._query_order(topup_id)
         self.assertEqual(ord_row["status"], "SUBMITTED")
         self.assertEqual(ord_row["filled_shares"], 2)
-        self.assertIn("provisional", ord_row["detail"])
+        self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
 
         stop_req = [o for o in submitted if isinstance(o, StopOrderRequest)][0]
-        self.assertEqual(stop_req.qty, 15)
+        self.assertEqual(stop_req.qty, 12)
 
         pos = self._query_positions("NVDA")[0]
         self.assertEqual(pos["entry_date"], "2026-12-22")
         self.assertEqual(pos["days_held"], 4)
-        self.assertEqual(pos["shares"], 15)
+        self.assertEqual(pos["shares"], 12)
+        # 1001.0 + 2*130*1.001 = 1261.26
+        self.assertAlmostEqual(pos["entry_cost_total"], 1261.26, places=4)
+        self.assertEqual(pos["stop_order_id"], "alp-stop-nvda-new")
 
     def test_failed_sell_and_topup_skip_trailing_stop_replacement(self):
         conn = init_db(self.db_path)

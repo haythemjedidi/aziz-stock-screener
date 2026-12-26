@@ -583,25 +583,21 @@ def _execute_sell(
         )
 
     eff_px = filled_px if filled_px is not None else live_px
-    is_partial_fill = fill_status == "partially_filled" or (
-        fill_status != "filled" and filled_qty is not None and filled_qty < actual_qty
-    )
     pos_cost = _parse_optional_float(pos.get("entry_cost_total"))
     if pos_cost is None:
         pos_cost = pos_shares * float(pos["entry_avg_price"])
 
-    if is_partial_fill:
+    if fill_status != "filled":
         ord_status = "SUBMITTED"
-        reported_qty = filled_qty
-        if filled_qty is not None and 0 < filled_qty < pos_shares:
-            remaining_shares = pos_shares - filled_qty
+        actual_filled = int(filled_qty or 0)
+        if 0 < actual_filled < pos_shares:
+            remaining_shares = pos_shares - actual_filled
             remaining_cost = round(pos_cost * (remaining_shares / pos_shares), 6)
         else:
             remaining_shares = pos_shares
             remaining_cost = pos_cost
-        filled_txt = str(filled_qty) if filled_qty is not None else "?"
         detail = (
-            f"SUBMITTED Sell {sym} partial fill {filled_txt}/{actual_qty} @ ${eff_px:.2f} "
+            f"SUBMITTED Sell {sym} fill {actual_filled}/{actual_qty} @ ${eff_px:.2f} "
             f"(remaining={remaining_shares}); awaiting EOD reconciliation"
         )
         conn = init_db(db_path)
@@ -632,7 +628,7 @@ def _execute_sell(
                     alpaca_order_id = ?, detail = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (ord_status, reported_qty, eff_px, coid, alpaca_oid, detail, _now_iso(), order_id),
+                (ord_status, actual_filled, eff_px, coid, alpaca_oid, detail, _now_iso(), order_id),
             )
             conn.commit()
         finally:
@@ -643,7 +639,7 @@ def _execute_sell(
                 order_row,
                 ord_status,
                 detail,
-                filled_shares=reported_qty,
+                filled_shares=actual_filled,
                 fill_price=eff_px,
                 client_order_id=coid,
                 alpaca_order_id=alpaca_oid,
@@ -652,7 +648,7 @@ def _execute_sell(
         )
 
     eff_qty = filled_qty if filled_qty is not None else actual_qty
-    ord_status = "FILLED" if fill_status == "filled" else "SUBMITTED"
+    ord_status = "FILLED"
     exit_reason = str(order_row.get("detail") or "").strip() or "signal_sell"
 
     alloc_cost = pos_cost * (eff_qty / pos_shares) if pos_shares > 0 else pos_cost
@@ -841,15 +837,46 @@ def _execute_buy_or_topup(
             detail,
         )
 
-    is_partial_fill = fill_status == "partially_filled" or (
-        fill_status != "filled" and filled_qty is not None and filled_qty < qty
+    is_non_terminal = fill_status != "filled"
+    actual_filled = int(filled_qty or 0) if is_non_terminal else (
+        int(filled_qty) if filled_qty is not None else qty
     )
-    eff_qty = qty if is_partial_fill else (filled_qty if filled_qty is not None else qty)
-    reported_filled_qty = filled_qty if is_partial_fill else eff_qty
     eff_px = filled_px if filled_px is not None else live_px
-    add_cost = eff_qty * eff_px * (1.0 + fee_rate)
-    next_bp = max(0.0, available_bp - add_cost)
-    ord_status = "FILLED" if fill_status == "filled" else "SUBMITTED"
+    reserved_qty = qty if is_non_terminal else actual_filled
+    next_bp = max(0.0, available_bp - (reserved_qty * eff_px * (1.0 + fee_rate)))
+    add_cost = actual_filled * eff_px * (1.0 + fee_rate)
+    ord_status = "SUBMITTED" if is_non_terminal else "FILLED"
+
+    # Non-terminal Buy with 0 fills: do not insert a phantom OPEN position or SELL stop.
+    if is_non_terminal and not is_topup and actual_filled == 0:
+        detail = (
+            f"SUBMITTED Buy {sym} fill 0/{qty} @ ${eff_px:.2f} "
+            "(no position/stop opened); awaiting EOD reconciliation"
+        )
+        _persist_order_update(
+            db_path,
+            order_id,
+            ord_status,
+            detail,
+            filled_shares=0,
+            fill_price=eff_px,
+            client_order_id=coid,
+            alpaca_order_id=alpaca_oid,
+        )
+        return (
+            _build_order_summary(
+                order_row,
+                ord_status,
+                detail,
+                filled_shares=0,
+                fill_price=eff_px,
+                client_order_id=coid,
+                alpaca_order_id=alpaca_oid,
+            ),
+            next_bp,
+            False,
+            None,
+        )
 
     if is_topup and pos is not None:
         old_shares = int(pos["shares"])
@@ -857,9 +884,13 @@ def _execute_buy_or_topup(
         old_cost = _parse_optional_float(pos.get("entry_cost_total"))
         if old_cost is None:
             old_cost = old_shares * old_avg
-        total_shares = old_shares + eff_qty
-        total_cost = old_cost + add_cost
-        new_avg_px = (old_shares * old_avg + eff_qty * eff_px) / total_shares
+        total_shares = old_shares + actual_filled
+        if actual_filled > 0:
+            total_cost = old_cost + add_cost
+            new_avg_px = (old_shares * old_avg + actual_filled * eff_px) / total_shares
+        else:
+            total_cost = old_cost
+            new_avg_px = old_avg
         pos_stop_pct = float(pos.get("stop_loss_pct") or 0.0)
         pos_stop_atr = float(pos.get("stop_atr_mult") or 0.0)
         pos_trailing = bool(pos.get("trailing_stop"))
@@ -875,7 +906,7 @@ def _execute_buy_or_topup(
         save_stop_atr = pos_stop_atr
         save_trailing = pos_trailing
     else:
-        total_shares = eff_qty
+        total_shares = actual_filled
         total_cost = add_cost
         new_avg_px = eff_px
         stop_px, entry_atr = _compute_buy_stop(order_row, eff_px, eval_closes)
@@ -889,7 +920,7 @@ def _execute_buy_or_topup(
 
     new_stop_id: str | None = None
     stop_err = ""
-    if (save_stop_pct > 0.0 or save_stop_atr > 0.0) and stop_px is not None:
+    if (save_stop_pct > 0.0 or save_stop_atr > 0.0) and stop_px is not None and total_shares > 0:
         stop_coid = _build_client_order_id(today_compact, sym, "stop", order_id)
         stop_req = StopOrderRequest(
             symbol=sym,
@@ -905,14 +936,13 @@ def _execute_buy_or_topup(
         except Exception as exc:
             stop_err = f"GTC stop placement failed for {sym}: {exc}"
 
-    if is_partial_fill:
-        filled_txt = str(filled_qty) if filled_qty is not None else "?"
+    if is_non_terminal:
         detail = (
-            f"{ord_status} {action} {sym} partial fill {filled_txt}/{qty} @ ${eff_px:.2f} "
-            f"(provisional committed={eff_qty}); awaiting EOD reconciliation"
+            f"{ord_status} {action} {sym} fill {actual_filled}/{qty} @ ${eff_px:.2f} "
+            f"(held_now={total_shares}); awaiting EOD reconciliation"
         )
     else:
-        detail = f"{ord_status} {action} {sym} x{eff_qty} @ ${eff_px:.2f}"
+        detail = f"{ord_status} {action} {sym} x{actual_filled} @ ${eff_px:.2f}"
     if stop_px is not None and new_stop_id:
         detail = f"{detail} | stop=${stop_px:.2f} ({new_stop_id})"
     elif stop_err:
@@ -951,7 +981,7 @@ def _execute_buy_or_topup(
             """,
             (
                 ord_status,
-                reported_filled_qty,
+                actual_filled,
                 eff_px,
                 stop_px,
                 coid,
@@ -971,7 +1001,7 @@ def _execute_buy_or_topup(
             order_row,
             ord_status,
             detail,
-            filled_shares=reported_filled_qty,
+            filled_shares=actual_filled,
             fill_price=eff_px,
             stop_price=stop_px,
             client_order_id=coid,
