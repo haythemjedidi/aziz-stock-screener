@@ -209,6 +209,9 @@ starting_equity = 100000.0  #@param {{type:"number"}}
 horizon = 5  #@param {{type:"integer"}}
 max_positions = 5  #@param {{type:"integer"}}
 fee_bps = 10.0  #@param {{type:"number"}}
+stop_loss_pct = 0.0  #@param {{type:"number"}}
+stop_atr_mult = 0.0  #@param {{type:"number"}}
+trailing_stop = False  #@param {{type:"boolean"}}
 compound = True  #@param {{type:"boolean"}}
 deidentify = False  #@param {{type:"boolean"}}
 finbert_model = "ProsusAI/finbert"  #@param {{type:"string"}}
@@ -252,6 +255,9 @@ def validate_notebook_params(
     finbert_model_val: str,
     finbert_device_val: str,
     deepseek_key_val: str,
+    stop_loss_pct_val: float = 0.0,
+    trailing_stop_val: bool = False,
+    stop_atr_mult_val: float = 0.0,
 ) -> tuple[date, date, list[str] | None]:
     """Validates form parameters before issuing any Alpaca, HuggingFace, or DeepSeek requests."""
     preset_key = (universe_preset_val or "").strip().lower()
@@ -287,6 +293,18 @@ def validate_notebook_params(
         raise ValueError(f"max_positions must be >= 1, got {{max_positions_val}}.")
     if not math.isfinite(float(fee_bps_val)) or float(fee_bps_val) < 0:
         raise ValueError("fee_bps must be a finite number >= 0.0.")
+    if (
+        not math.isfinite(float(stop_loss_pct_val))
+        or float(stop_loss_pct_val) < 0.0
+        or float(stop_loss_pct_val) >= 100.0
+    ):
+        raise ValueError("stop_loss_pct must be a finite number in [0, 100).")
+    if not math.isfinite(float(stop_atr_mult_val)) or float(stop_atr_mult_val) < 0.0:
+        raise ValueError("stop_atr_mult must be a finite number >= 0.0.")
+    if float(stop_loss_pct_val) > 0.0 and float(stop_atr_mult_val) > 0.0:
+        raise ValueError("Cannot specify both stop_loss_pct and stop_atr_mult.")
+    if bool(trailing_stop_val) and float(stop_loss_pct_val) <= 0.0 and float(stop_atr_mult_val) <= 0.0:
+        raise ValueError("trailing_stop requires stop_loss_pct > 0 or stop_atr_mult > 0.")
 
     if mode_key == "finbert":
         if not (finbert_model_val or "").strip():
@@ -336,6 +354,9 @@ start_dt, end_dt, parsed_tickers = validate_notebook_params(
     finbert_model,
     finbert_device,
     deepseek_key_env,
+    stop_loss_pct,
+    trailing_stop,
+    stop_atr_mult,
 )
 
 alpaca_key_env = (os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID") or "").strip()
@@ -407,6 +428,9 @@ report = fbpa_backtest.run_backtest(
     deepseek_model=(deepseek_model or "").strip() or fbpa_backtest.DEFAULT_DEEPSEEK_MODEL,
     finbert_model=(finbert_model or "").strip() or fbpa_engine.DEFAULT_FINBERT_MODEL,
     finbert_device=(finbert_device or "auto").strip().lower(),
+    stop_loss_pct=float(stop_loss_pct),
+    trailing_stop=bool(trailing_stop),
+    stop_atr_mult=float(stop_atr_mult),
     news_client=news_client,
     log=fbpa_backtest.logger,
 )

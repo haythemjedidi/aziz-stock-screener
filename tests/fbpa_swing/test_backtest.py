@@ -1105,3 +1105,414 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertIn("[INFO] Pre-fetching Alpaca news", log_text)
         self.assertIn(f"[1/5] {eval_days[0].isoformat()}", log_text)
         self.assertIn(f"[5/5] {eval_days[-1].isoformat()}", log_text)
+
+    def test_validate_args_and_run_backtest_reject_invalid_stop_loss(self):
+        parser = build_arg_parser()
+        base = ["--check", "spus", "--start", "2026-06-01", "--end", "2026-06-10", "--mode", "rules-only"]
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-loss-pct", "-1.0"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-loss-pct", "100.0"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-loss-pct", "nan"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--trailing-stop"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-atr-mult", "-0.5"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-atr-mult", "nan"]))
+        with self.assertRaises(ValueError):
+            validate_args(parser.parse_args(base + ["--stop-loss-pct", "5.0", "--stop-atr-mult", "1.5"]))
+        validate_args(parser.parse_args(base + ["--stop-atr-mult", "1.5", "--trailing-stop"]))
+
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        with self.assertRaises(ValueError):
+            run_backtest(
+                symbols=["AAA"],
+                trading_days=eval_days,
+                bars_by_symbol={"AAA": spy_df},
+                spy_bars=spy_df,
+                mode="rules-only",
+                stop_loss_pct=100.0,
+            )
+        with self.assertRaises(ValueError):
+            run_backtest(
+                symbols=["AAA"],
+                trading_days=eval_days,
+                bars_by_symbol={"AAA": spy_df},
+                spy_bars=spy_df,
+                mode="rules-only",
+                stop_loss_pct=0.0,
+                trailing_stop=True,
+            )
+        with self.assertRaises(ValueError):
+            run_backtest(
+                symbols=["AAA"],
+                trading_days=eval_days,
+                bars_by_symbol={"AAA": spy_df},
+                spy_bars=spy_df,
+                mode="rules-only",
+                stop_loss_pct=5.0,
+                stop_atr_mult=1.5,
+            )
+
+    def test_run_backtest_fixed_stop_loss_intraday_and_open_gap_fill(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=5)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        # AAA buys at D1 open=100, survives D1 (low=99, close=101), hits intraday low=94 (<95) on D2 while open=99, close=98
+        aaa_closes = [100.0] * len(hist_days) + [105.0, 101.0, 98.0, 98.0, 98.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = [100.0] * len(hist_days) + [100.0, 100.0, 99.0, 98.0, 98.0]
+        aaa_df["low"] = [99.0] * len(hist_days) + [99.0, 99.0, 94.0, 97.0, 97.0]
+
+        # BBB buys at D1 open=100, gaps down D2 open=90 (<95) -> fills at 90.0 (not 95.0)
+        bbb_closes = [100.0] * len(hist_days) + [104.0, 100.0, 92.0, 92.0, 92.0]
+        bbb_df = _make_daily_df(all_days, bbb_closes)
+        bbb_df["open"] = [100.0] * len(hist_days) + [100.0, 100.0, 90.0, 92.0, 92.0]
+        bbb_df["low"] = [99.0] * len(hist_days) + [99.0, 99.0, 89.0, 91.0, 91.0]
+
+        d0 = eval_days[0]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA launches enterprise suite",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    ),
+                    SimpleNamespace(
+                        symbols=["BBB"],
+                        headline="BBB announces earnings growth",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 30, tzinfo=ET_TZ),
+                        source="reuters",
+                    ),
+                ]
+            }
+        )
+
+        def buy_llm(system_prompt, user_payload, model, temperature, api_key):
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Launch"],
+                    "rationale": "Strong",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.50, "rationale": "Fresh"})
+            payload = json.loads(user_payload)
+            if float(payload.get("current_weight", 0.0)) > 0.0:
+                return json.dumps({"u": 0.50, "e_pct": 0.10, "needs_audit": False, "rationale": "Hold"})
+            return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+
+        cfg = PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        report = run_backtest(
+            symbols=["AAA", "BBB"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df, "BBB": bbb_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=buy_llm,
+            stop_loss_pct=5.0,
+            trailing_stop=False,
+        )
+
+        by_sym = {t["symbol"]: t for t in report["trades"]}
+        self.assertEqual(by_sym["AAA"]["exit_reason"], "stop_loss")
+        self.assertEqual(by_sym["AAA"]["exit_date"], eval_days[2].isoformat())
+        self.assertAlmostEqual(by_sym["AAA"]["exit_price"], 95.0, places=6)
+
+        self.assertEqual(by_sym["BBB"]["exit_reason"], "stop_loss")
+        self.assertEqual(by_sym["BBB"]["exit_date"], eval_days[2].isoformat())
+        self.assertAlmostEqual(by_sym["BBB"]["exit_price"], 90.0, places=6)
+        self.assertEqual(report["episodes"]["exit_reasons"]["stop_loss"], 2)
+
+        total_pnl = sum(t["net_pnl"] for t in report["trades"])
+        self.assertTrue(
+            math.isclose(
+                report["portfolio"]["ending_equity"] - report["portfolio"]["starting_equity"],
+                total_pnl,
+                abs_tol=1e-6,
+            )
+        )
+
+    def test_run_backtest_trailing_stop_moves_up_with_peak_close(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=4)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        # AAA buys D1 open=100, rallies to D1 close=120 -> 5% trailing stop becomes 114.0
+        # On D2 open=119, low=113 (hits 114 trailing stop, NOT 95 fixed stop), close=116
+        aaa_closes = [100.0] * len(hist_days) + [105.0, 120.0, 116.0, 118.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = [100.0] * len(hist_days) + [100.0, 100.0, 119.0, 116.0]
+        aaa_df["high"] = [101.0] * len(hist_days) + [105.0, 120.0, 120.0, 118.0]
+        aaa_df["low"] = [99.0] * len(hist_days) + [99.0, 100.0, 113.0, 115.0]
+
+        d0 = eval_days[0]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA launches flagship product",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ]
+            }
+        )
+
+        def hold_llm(system_prompt, user_payload, model, temperature, api_key):
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Launch"],
+                    "rationale": "Strong",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.50, "rationale": "Fresh"})
+            return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Hold"})
+
+        cfg = PolicyConfig(horizon=5, max_positions=1, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        trailing_report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=hold_llm,
+            stop_loss_pct=5.0,
+            trailing_stop=True,
+        )
+        self.assertEqual(len(trailing_report["trades"]), 1)
+        tr = trailing_report["trades"][0]
+        self.assertEqual(tr["exit_reason"], "stop_loss")
+        self.assertEqual(tr["exit_date"], eval_days[2].isoformat())
+        self.assertAlmostEqual(tr["exit_price"], 114.0, places=6)
+        self.assertGreater(tr["net_pnl"], 0.0)
+
+        # Control: fixed stop=5% stays open past D2 and exits at window_end on D3 close=118
+        fixed_report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=hold_llm,
+            stop_loss_pct=5.0,
+            trailing_stop=False,
+        )
+        self.assertEqual(fixed_report["trades"][0]["exit_reason"], "window_end")
+        self.assertAlmostEqual(fixed_report["trades"][0]["exit_price"], 118.0, places=6)
+
+    def test_main_forwards_stop_loss_flags_to_run_backtest(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]
+        all_days = hist_days + eval_days
+        fake_bars = {
+            "SPY": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 100.0, 101.0, 99.0, 100.0, 1e6)
+                for d in all_days
+            ],
+            "AAA": [
+                _make_bar(datetime(d.year, d.month, d.day, 16, 0, tzinfo=ET_TZ), 50.0, 51.0, 49.0, 50.0, 1e6)
+                for d in all_days
+            ],
+        }
+        fake_dc = MagicMock()
+        fake_dc.get_stock_bars.return_value = SimpleNamespace(data=fake_bars)
+        fake_tc = MagicMock()
+        fake_tc.get_all_assets.return_value = [
+            SimpleNamespace(symbol="AAA", tradable=True, status="active", asset_class="us_equity", exchange="NASDAQ"),
+        ]
+        empty_report = {
+            "portfolio": {"total_trades": 0, "mode": "rules-only"},
+            "episodes": {},
+            "benchmarks": {},
+            "trades": [],
+            "equity_curve": [],
+        }
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=False),
+            patch("scripts.backtest.TradingClient", return_value=fake_tc),
+            patch("scripts.backtest.StockHistoricalDataClient", return_value=fake_dc),
+            patch("scripts.backtest.NewsClient", return_value=_make_news_client({})),
+            patch("scripts.backtest.run_backtest", return_value=empty_report) as mock_run,
+            patch("builtins.print"),
+        ):
+            rc = main(
+                [
+                    "AAA",
+                    "--start",
+                    eval_days[0].isoformat(),
+                    "--end",
+                    eval_days[-1].isoformat(),
+                    "--mode",
+                    "rules-only",
+                    "--stop-loss-pct",
+                    "5.0",
+                    "--trailing-stop",
+                    "--json",
+                    "--no-log-file",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        kwargs = mock_run.call_args.kwargs
+        self.assertEqual(kwargs["stop_loss_pct"], 5.0)
+        self.assertEqual(kwargs["stop_atr_mult"], 0.0)
+        self.assertTrue(kwargs["trailing_stop"])
+
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=False),
+            patch("scripts.backtest.TradingClient", return_value=fake_tc),
+            patch("scripts.backtest.StockHistoricalDataClient", return_value=fake_dc),
+            patch("scripts.backtest.NewsClient", return_value=_make_news_client({})),
+            patch("scripts.backtest.run_backtest", return_value=empty_report) as mock_run2,
+            patch("builtins.print"),
+        ):
+            rc2 = main(
+                [
+                    "AAA",
+                    "--start",
+                    eval_days[0].isoformat(),
+                    "--end",
+                    eval_days[-1].isoformat(),
+                    "--mode",
+                    "rules-only",
+                    "--stop-atr-mult",
+                    "1.5",
+                    "--trailing-stop",
+                    "--json",
+                    "--no-log-file",
+                ]
+            )
+        self.assertEqual(rc2, 0)
+        kwargs2 = mock_run2.call_args.kwargs
+        self.assertEqual(kwargs2["stop_loss_pct"], 0.0)
+        self.assertEqual(kwargs2["stop_atr_mult"], 1.5)
+        self.assertTrue(kwargs2["trailing_stop"])
+
+    def test_run_backtest_atr_stop_loss_fixed_at_entry_and_trailing(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=4)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        # Build exact prior ATR14 = 2.0 before D1 opens (every prior bar has close=100, high=101, low=99 -> TR=2.0).
+        # On D0: close=100 -> prior TR=2.0 remains exact; on D1 (entry day): open=100, high=110, low=100, close=110 (big spike, TR=10).
+        # Entry-locked ATR14 (1.5x * 2.0 = 3.0) stops fixed at 97.0, NOT recalibrated to D1's spike.
+        # On D2: open=109, low=106, close=108. With trailing_stop=True: ref=110 -> stop=107 -> exits at 107.0!
+        aaa_df = _make_daily_df(all_days, [100.0] * len(hist_days) + [100.0, 110.0, 108.0, 108.0])
+        aaa_df["open"] = [100.0] * len(hist_days) + [100.0, 100.0, 109.0, 108.0]
+        aaa_df["high"] = [101.0] * len(hist_days) + [101.0, 110.0, 110.0, 109.0]
+        aaa_df["low"] = [99.0] * len(hist_days) + [99.0, 100.0, 106.0, 96.0]
+        # Make AAA move vs SPY on D0 via 1-day return? Use 102.0 on D0 close (high=102, low=100 -> TR=2.0 exact!)
+        aaa_df.loc[len(hist_days), "close"] = 102.0
+        aaa_df.loc[len(hist_days), "high"] = 102.0
+        aaa_df.loc[len(hist_days), "low"] = 100.0
+
+        d0 = eval_days[0]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA wins multiyear contract",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ]
+            }
+        )
+
+        def hold_llm(system_prompt, user_payload, model, temperature, api_key):
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Contract"],
+                    "rationale": "Strong",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.50, "rationale": "Fresh"})
+            payload = json.loads(user_payload)
+            if float(payload.get("current_weight", 0.0)) > 0.0:
+                return json.dumps({"u": 0.50, "e_pct": 0.10, "needs_audit": False, "rationale": "Hold"})
+            return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+
+        cfg = PolicyConfig(horizon=5, max_positions=1, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        fixed_atr_report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=hold_llm,
+            stop_atr_mult=1.5,
+            trailing_stop=False,
+        )
+        # Fixed entry ATR14=2.0 -> stop_px = 100 - 1.5*2.0 = 97.0; survives D2 (low=106), hits D3 low=96 -> exits at 97.0!
+        tr_fixed = fixed_atr_report["trades"][0]
+        self.assertEqual(tr_fixed["exit_reason"], "stop_loss")
+        self.assertEqual(tr_fixed["exit_date"], eval_days[3].isoformat())
+        self.assertAlmostEqual(tr_fixed["exit_price"], 97.0, places=6)
+
+        trailing_atr_report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=hold_llm,
+            stop_atr_mult=1.5,
+            trailing_stop=True,
+        )
+        # Trailing entry ATR14=2.0 with D1 peak_close=110 -> stop_px = 110 - 3.0 = 107.0; hits D2 low=106 -> exits at 107.0!
+        tr_trail = trailing_atr_report["trades"][0]
+        self.assertEqual(tr_trail["exit_reason"], "stop_loss")
+        self.assertEqual(tr_trail["exit_date"], eval_days[2].isoformat())
+        self.assertAlmostEqual(tr_trail["exit_price"], 107.0, places=6)
+        self.assertGreater(tr_trail["net_pnl"], 0.0)

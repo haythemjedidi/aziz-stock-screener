@@ -98,6 +98,9 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | `--no-compound` | off | Size positions from starting equity instead of MTM equity |
 | `--max-positions` | `5` | Maximum concurrent open positions |
 | `--fee-bps` | `10.0` | One-sided proportional transaction fee in basis points |
+| `--stop-loss-pct` | `0.0` | Optional protective stop-loss % in `(0, 100)` (`0` disables); checks daily bar open (gap) and low |
+| `--stop-atr-mult` | `0.0` | Optional entry-locked 14-day ATR stop multiplier (`> 0`, mutually exclusive with `--stop-loss-pct`) |
+| `--trailing-stop` | off | Trail stop from highest prior close since entry instead of average entry price |
 | `--max-candidates-per-day` | `10` | Maximum fresh-news candidates evaluated per day |
 | `--max-news-symbols` | `3` | Exclude broad multi-symbol articles exceeding this count |
 | `--k-samples` / `--temperature` | `3` / `0.3` | Portfolio Manager sampling count and temperature |

@@ -252,6 +252,9 @@ class TestBuildColabNotebook(unittest.TestCase):
 
         self.assertEqual(ns["mode"], "finbert")
         self.assertEqual(ns["finbert_model"], "ProsusAI/finbert")
+        self.assertEqual(ns["stop_loss_pct"], 0.0)
+        self.assertEqual(ns["stop_atr_mult"], 0.0)
+        self.assertFalse(ns["trailing_stop"])
         self.assertIsNone(ns["parse_tickers_input"](""))
         self.assertIsNone(ns["parse_tickers_input"](" , ;  "))
         self.assertEqual(
@@ -312,10 +315,27 @@ class TestBuildColabNotebook(unittest.TestCase):
             # Empty finbert model / invalid device
             ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "  ", "auto", ""),
             ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "tpu", ""),
+            # Invalid stop_loss_pct / trailing_stop without positive stop_loss_pct
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", -1.0, False),
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 100.0, False),
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 0.0, True),
+            # Invalid stop_atr_mult or mutually exclusive pct + atr conflict
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 0.0, False, -1.0),
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 0.0, False, float("nan")),
+            ("spus", "", "2026-11-01", "2026-11-30", "finbert", "sip", 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 5.0, False, 1.5),
         ]
         for args in invalid_cases:
             with self.assertRaises(ValueError, msg=f"Expected ValueError for {args}"):
                 ns["validate_notebook_params"](*args)
+
+        ns["validate_notebook_params"](
+            "spus", "", "2026-11-01", "2026-11-30", "finbert", "sip",
+            100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 5.0, True, 0.0,
+        )
+        ns["validate_notebook_params"](
+            "spus", "", "2026-11-01", "2026-11-30", "finbert", "sip",
+            100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "", 0.0, True, 1.5,
+        )
 
         # Cell 4 must fail fast before creating Alpaca clients or invoking universe/backtest.
         mock_universe = MagicMock()

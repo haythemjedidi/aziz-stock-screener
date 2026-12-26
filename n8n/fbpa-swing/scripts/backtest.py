@@ -50,10 +50,11 @@ _BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 _MIN_RVOL = 0.1
 _MAX_RVOL = 20.0
 _PRIOR_VOL_WINDOW = 20
+_ATR_PERIOD = 14
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
 _VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "rules-only"})
-_EXIT_REASON_KEYS = ("hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
+_EXIT_REASON_KEYS = ("stop_loss", "hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
 TRADE_CSV_COLUMNS = [
     "entry_date",
     "exit_date",
@@ -620,6 +621,7 @@ class _Position:
     peak_close: float
     max_drawdown_pct: float
     card: DecisionCard
+    entry_atr: float = 0.0
 
 
 @dataclass
@@ -632,11 +634,51 @@ class _PendingOrder:
     exit_reason: str = ""
 
 
-def _build_price_lookup(df: pd.DataFrame) -> dict[date, tuple[float, float]]:
+def _build_price_lookup(df: pd.DataFrame) -> dict[date, tuple[float, float, float, float]]:
     return {
-        row["date"]: (float(row["open"]), float(row["close"]))
+        row["date"]: (
+            float(row["open"]),
+            float(row["high"]),
+            float(row["low"]),
+            float(row["close"]),
+        )
         for _, row in df.iterrows()
     }
+
+
+def _compute_prior_atr_lookup(df: pd.DataFrame, period: int = _ATR_PERIOD) -> dict[date, float]:
+    """Map each date D to the simple ATR(period) computed strictly from prior bars (< D)."""
+    if df.empty or len(df) < period + 2:
+        return {}
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+        axis=1,
+    ).max(axis=1)
+    atr_series = tr.rolling(period).mean()
+    dates = df["date"].tolist()
+    result: dict[date, float] = {}
+    for idx in range(period + 1, len(dates)):
+        val = float(atr_series.iloc[idx - 1])
+        if math.isfinite(val) and val > 0.0:
+            result[dates[idx]] = val
+    return result
+
+
+def _compute_stop_price(
+    ref_px: float,
+    entry_atr: float,
+    stop_loss_pct: float,
+    stop_atr_mult: float,
+) -> float | None:
+    if stop_loss_pct > 0.0:
+        return ref_px * (1.0 - (float(stop_loss_pct) / 100.0))
+    if stop_atr_mult > 0.0 and entry_atr > 0.0:
+        return max(0.0, ref_px - (float(stop_atr_mult) * entry_atr))
+    return None
 
 
 def _classify_exit_reason(card: DecisionCard, days_held: int, config: PolicyConfig) -> str:
@@ -780,6 +822,9 @@ def run_backtest(
     finbert_model: str = DEFAULT_FINBERT_MODEL,
     finbert_device: str = "auto",
     finbert_scorer: FinbertScorer | None = None,
+    stop_loss_pct: float = 0.0,
+    trailing_stop: bool = False,
+    stop_atr_mult: float = 0.0,
 ) -> dict[str, Any]:
     """Simulate a point-in-time FBPA swing portfolio with next-open execution."""
     mode_key = mode.strip().lower()
@@ -797,6 +842,14 @@ def run_backtest(
         raise ValueError("max_positions must be >= 1.")
     if cfg.fee_bps < 0.0 or not math.isfinite(cfg.fee_bps):
         raise ValueError("fee_bps must be a non-negative finite number.")
+    if not math.isfinite(stop_loss_pct) or stop_loss_pct < 0.0 or stop_loss_pct >= 100.0:
+        raise ValueError("stop_loss_pct must be in [0, 100).")
+    if not math.isfinite(stop_atr_mult) or stop_atr_mult < 0.0:
+        raise ValueError("stop_atr_mult must be a non-negative finite number.")
+    if stop_loss_pct > 0.0 and stop_atr_mult > 0.0:
+        raise ValueError("Cannot specify both stop_loss_pct and stop_atr_mult.")
+    if trailing_stop and stop_loss_pct <= 0.0 and stop_atr_mult <= 0.0:
+        raise ValueError("trailing_stop requires stop_loss_pct > 0 or stop_atr_mult > 0.")
 
     active_finbert_scorer: FinbertScorer | None = None
     if mode_key == "finbert":
@@ -812,12 +865,15 @@ def run_backtest(
     universe_symbols = _clean_symbols(symbols)
 
     norm_bars: dict[str, pd.DataFrame] = {}
-    price_lookup: dict[str, dict[date, tuple[float, float]]] = {}
+    price_lookup: dict[str, dict[date, tuple[float, float, float, float]]] = {}
+    atr_lookup: dict[str, dict[date, float]] = {}
     for sym in universe_symbols:
         df = _normalize_bar_frame(bars_by_symbol.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)))
         if not df.empty:
             norm_bars[sym] = df
             price_lookup[sym] = _build_price_lookup(df)
+            if stop_atr_mult > 0.0:
+                atr_lookup[sym] = _compute_prior_atr_lookup(df)
     spy_df = _normalize_bar_frame(spy_bars)
 
     cash = float(starting_equity)
@@ -940,6 +996,7 @@ def run_backtest(
                         peak_close=0.0,
                         max_drawdown_pct=0.0,
                         card=card,
+                        entry_atr=atr_lookup.get(order.symbol, {}).get(day_d, 0.0),
                     )
                     active_log.debug("%s BUY %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
                 else:
@@ -961,14 +1018,67 @@ def run_backtest(
                     pos.entry_notional_total += notional
                     pos.entry_cost_total += notional + fee
                     pos.fees_paid += fee
+                    if stop_atr_mult > 0.0:
+                        new_atr = atr_lookup.get(order.symbol, {}).get(day_d, 0.0)
+                        if new_atr > 0.0:
+                            pos.entry_atr = new_atr
                     active_log.debug("%s TOPUP %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
+
+        # Intraday D protective stop-loss check against daily Open (gap fill) and Low.
+        if (stop_loss_pct > 0.0 or stop_atr_mult > 0.0) and positions:
+            for sym in sorted(list(positions.keys())):
+                pos = positions[sym]
+                bar_tuple = price_lookup.get(sym, {}).get(day_d)
+                if bar_tuple is None:
+                    continue
+                open_px, _, low_px, _ = bar_tuple
+                if open_px <= 0.0 or low_px <= 0.0:
+                    continue
+                entry_avg = pos.entry_notional_total / pos.shares if pos.shares > 0 else open_px
+                ref_px = max(entry_avg, pos.peak_close) if trailing_stop else entry_avg
+                stop_px = _compute_stop_price(ref_px, pos.entry_atr, stop_loss_pct, stop_atr_mult)
+                if stop_px is None or stop_px <= 0.0:
+                    continue
+                if open_px <= stop_px:
+                    fill_px = open_px
+                elif low_px <= stop_px:
+                    fill_px = stop_px
+                else:
+                    continue
+
+                dd_ref = pos.peak_close if pos.peak_close > 0.0 else entry_avg
+                if dd_ref > 0.0 and fill_px < dd_ref:
+                    pos.max_drawdown_pct = max(pos.max_drawdown_pct, ((dd_ref - fill_px) / dd_ref) * 100.0)
+
+                trade, proceeds, exit_fee, notional = _record_closed_trade(
+                    pos=pos,
+                    exit_date=day_d,
+                    exit_price=fill_px,
+                    holding_days=idx - pos.entry_day_idx + 1,
+                    exit_reason="stop_loss",
+                    fee_rate=fee_rate,
+                )
+                cash += proceeds
+                total_fees += exit_fee
+                total_traded_notional += notional
+                trades.append(trade)
+                del positions[sym]
+                active_log.debug(
+                    "%s STOP %s qty=%d px=%.4f pnl=%.2f stop=%.4f",
+                    day_d,
+                    sym,
+                    trade["shares"],
+                    fill_px,
+                    trade["net_pnl"],
+                    stop_px,
+                )
 
         # Close D mark-to-market and intra-trade drawdown tracking.
         invested_d = 0.0
         close_prices_d: dict[str, float] = {}
         for sym, pos in positions.items():
-            bar_pair = price_lookup.get(sym, {}).get(day_d)
-            close_px = bar_pair[1] if bar_pair is not None else (
+            bar_tuple = price_lookup.get(sym, {}).get(day_d)
+            close_px = bar_tuple[3] if bar_tuple is not None else (
                 pos.peak_close if pos.peak_close > 0.0 else pos.entry_notional_total / pos.shares
             )
             close_prices_d[sym] = close_px
@@ -1136,10 +1246,10 @@ def run_backtest(
         projected_open = len(positions) - pending_sells_count
 
         for rank_idx, sym in enumerate(ranked_candidates):
-            bar_pair = price_lookup.get(sym, {}).get(day_d)
-            if bar_pair is None or bar_pair[1] <= 0.0:
+            bar_tuple = price_lookup.get(sym, {}).get(day_d)
+            if bar_tuple is None or bar_tuple[3] <= 0.0:
                 continue
-            close_px = bar_pair[1]
+            close_px = bar_tuple[3]
             evaluated_candidates += 1
             if include_news:
                 day_fact_evals += 1
@@ -1293,6 +1403,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-compound", action="store_true", help="Size positions off starting equity instead of MTM equity.")
     parser.add_argument("--max-positions", type=int, default=5, help="Maximum concurrent open positions.")
     parser.add_argument("--fee-bps", type=float, default=DEFAULT_FEE_BPS, help="One-sided transaction fee in bps.")
+    parser.add_argument("--stop-loss-pct", type=float, default=0.0, help="Optional protective stop-loss %% in (0, 100); 0 disables.")
+    parser.add_argument("--stop-atr-mult", type=float, default=0.0, help="Optional 14-day ATR stop multiplier (> 0; mutually exclusive with --stop-loss-pct).")
+    parser.add_argument("--trailing-stop", action="store_true", help="Trail stop from highest prior close instead of average entry price.")
     parser.add_argument("--max-candidates-per-day", type=int, default=DEFAULT_MAX_CANDIDATES_PER_DAY, help="Max fresh-news candidates evaluated per day.")
     parser.add_argument("--max-news-symbols", type=int, default=DEFAULT_MAX_NEWS_SYMBOLS, help="Max tagged symbols allowed per news article.")
     parser.add_argument("--k-samples", type=int, default=3, help="Number of Portfolio Manager samples per evaluation.")
@@ -1345,6 +1458,14 @@ def validate_args(args: argparse.Namespace) -> None:
         raise ValueError("max_positions must be >= 1.")
     if args.fee_bps < 0.0 or not math.isfinite(args.fee_bps):
         raise ValueError("fee_bps must be a non-negative finite number.")
+    if not math.isfinite(args.stop_loss_pct) or args.stop_loss_pct < 0.0 or args.stop_loss_pct >= 100.0:
+        raise ValueError("stop_loss_pct must be in [0, 100).")
+    if not math.isfinite(args.stop_atr_mult) or args.stop_atr_mult < 0.0:
+        raise ValueError("stop_atr_mult must be a non-negative finite number.")
+    if args.stop_loss_pct > 0.0 and args.stop_atr_mult > 0.0:
+        raise ValueError("Cannot specify both --stop-loss-pct and --stop-atr-mult.")
+    if args.trailing_stop and args.stop_loss_pct <= 0.0 and args.stop_atr_mult <= 0.0:
+        raise ValueError("trailing_stop requires --stop-loss-pct > 0 or --stop-atr-mult > 0.")
     if args.max_candidates_per_day < 1:
         raise ValueError("max_candidates_per_day must be >= 1.")
     if args.max_news_symbols < 1:
@@ -1570,6 +1691,9 @@ def main(argv: list[str] | None = None) -> int:
         deepseek_model=args.deepseek_model,
         finbert_model=args.finbert_model,
         finbert_device=args.finbert_device,
+        stop_loss_pct=args.stop_loss_pct,
+        trailing_stop=args.trailing_stop,
+        stop_atr_mult=args.stop_atr_mult,
         news_client=news_client,
         log=logger,
     )
