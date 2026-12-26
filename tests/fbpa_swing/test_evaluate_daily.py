@@ -1,0 +1,734 @@
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+_WORKTREE_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+_FBPA_SWING_DIR = os.path.join(_WORKTREE_ROOT, "n8n", "fbpa-swing")
+if _FBPA_SWING_DIR not in sys.path:
+    sys.path.insert(0, _FBPA_SWING_DIR)
+
+from alpaca.data.enums import DataFeed
+
+from scripts.evaluate_daily import (
+    DEFAULT_STOP_LOSS_PCT,
+    build_arg_parser,
+    main,
+    run_daily_evaluation,
+    validate_args,
+)
+from scripts.fbpa_engine import DecisionCard, PolicyConfig
+from scripts.log_run import init_db, insert_pending_order, upsert_position_open
+
+ET_TZ = ZoneInfo("America/New_York")
+
+
+def _make_bar(day_d: date, o: float, h: float, low: float, c: float, v: float) -> SimpleNamespace:
+    ts = datetime(day_d.year, day_d.month, day_d.day, 5, 0, tzinfo=timezone.utc)
+    return SimpleNamespace(timestamp=ts, open=o, high=h, low=low, close=c, volume=v)
+
+
+def _make_bars_response(symbol_series: dict[str, list[SimpleNamespace]]) -> SimpleNamespace:
+    return SimpleNamespace(data=symbol_series)
+
+
+def _make_series_bars(
+    days: list[date],
+    closes: list[float],
+    volumes: list[float] | None = None,
+) -> list[SimpleNamespace]:
+    vols = volumes or [1_000_000.0] * len(days)
+    return [
+        _make_bar(d, c * 0.99, c * 1.01, c * 0.98, c, v)
+        for d, c, v in zip(days, closes, vols)
+    ]
+
+
+def _make_article(symbol: str, created_et: datetime, headline: str, summary: str = "Filing details") -> SimpleNamespace:
+    return SimpleNamespace(
+        symbols=[symbol],
+        created_at=created_et.astimezone(timezone.utc),
+        headline=headline,
+        summary=summary,
+        source="benzinga",
+    )
+
+
+def _build_fake_llm(responses_by_entity_or_role):
+    """Build a deterministic LLM caller dispatching on system prompt and call order."""
+    calls: list[dict[str, object]] = []
+
+    def _caller(system_prompt: str, user_payload: str, model: str, temperature: float, api_key: str) -> str:
+        payload = json.loads(user_payload)
+        if "News Analyst" in system_prompt:
+            role = "fact"
+        elif "Market Strategist" in system_prompt:
+            role = "price"
+        elif "Targeted Audit" in system_prompt:
+            role = "audit"
+        else:
+            role = "manager"
+        calls.append({"role": role, "payload": payload, "model": model, "temperature": temperature})
+        return responses_by_entity_or_role(role, payload, calls)
+
+    _caller.calls = calls  # type: ignore[attr-defined]
+    return _caller
+
+
+def _make_asset(symbol: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        symbol=symbol,
+        tradable=True,
+        status=SimpleNamespace(value="active"),
+        asset_class=SimpleNamespace(value="us_equity"),
+        exchange=SimpleNamespace(value="NASDAQ"),
+    )
+
+
+def _mock_trading_client(
+    calendar_dates: list[date],
+    equity: float = 50_000.0,
+    positions: list | None = None,
+    orders: list | None = None,
+    tradable_symbols: list[str] | None = None,
+) -> MagicMock:
+    tc = MagicMock()
+    tc.get_calendar.return_value = [SimpleNamespace(date=d) for d in calendar_dates]
+    tc.get_account.return_value = SimpleNamespace(equity=str(equity))
+    tc.get_all_positions.return_value = list(positions or [])
+    tc.get_orders.return_value = list(orders or [])
+    default_syms = tradable_symbols if tradable_symbols is not None else ["AAPL", "NVDA", "MSFT", "AAA", "BBB", "CCC", "DDD"]
+    tc.get_all_assets.return_value = [_make_asset(s) for s in default_syms]
+    return tc
+
+
+def _mock_data_client(bars_by_symbol: dict[str, list[SimpleNamespace]]) -> MagicMock:
+    dc = MagicMock()
+
+    def _get_stock_bars(req):
+        data = {
+            sym: bars_by_symbol[sym]
+            for sym in req.symbol_or_symbols
+            if sym in bars_by_symbol
+        }
+        return _make_bars_response(data)
+
+    dc.get_stock_bars.side_effect = _get_stock_bars
+    return dc
+
+
+def _mock_news_client(articles: list[SimpleNamespace]) -> MagicMock:
+    nc = MagicMock()
+    nc.get_news.return_value = SimpleNamespace(data={"news": articles}, next_page_token=None)
+    return nc
+
+
+class TestEvaluateDaily(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmp.name, "fbpa_logs.db")
+        self.eval_date = date(2026, 6, 10)
+        self.next_trade_date = date(2026, 6, 11)
+        self.hist_days = [
+            date(2026, 5, 13) + timedelta(days=i)
+            for i in range(29)
+            if (date(2026, 5, 13) + timedelta(days=i)).weekday() < 5
+        ]
+        # Ensure eval_date is the last historical day.
+        self.hist_days = [d for d in self.hist_days if d <= self.eval_date]
+        if self.hist_days[-1] != self.eval_date:
+            self.hist_days.append(self.eval_date)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rejects_rules_only_and_no_compound_without_equity(self):
+        parser = build_arg_parser()
+        defaults = parser.parse_args([])
+        self.assertEqual(defaults.mode, "fbpa")
+        self.assertEqual(defaults.feed, "iex")
+        self.assertEqual(defaults.stop_loss_pct, DEFAULT_STOP_LOSS_PCT)
+        self.assertEqual(defaults.stop_loss_pct, 15.0)
+        self.assertIsNone(defaults.equity)
+        validate_args(defaults)
+
+        bad_mode = parser.parse_args([])
+        bad_mode.mode = "rules-only"
+        with self.assertRaises(ValueError):
+            validate_args(bad_mode)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--mode", "rules-only"])
+
+        bad_no_compound = parser.parse_args(["--no-compound"])
+        with self.assertRaises(ValueError):
+            validate_args(bad_no_compound)
+
+        valid_no_compound = parser.parse_args(["--no-compound", "--equity", "25000"])
+        validate_args(valid_no_compound)
+
+        mut_excl = parser.parse_args(["--stop-loss-pct", "10", "--stop-atr-mult", "2"])
+        with self.assertRaises(ValueError):
+            validate_args(mut_excl)
+
+        bad_trail = parser.parse_args(["--stop-loss-pct", "0", "--trailing-stop"])
+        with self.assertRaises(ValueError):
+            validate_args(bad_trail)
+
+        bad_conflict = parser.parse_args(["--check", "spus", "AAPL"])
+        with self.assertRaises(ValueError):
+            validate_args(bad_conflict)
+
+    def test_market_closed_skips_cleanly_without_llm_calls(self):
+        holiday = date(2026, 6, 19)
+        tc = _mock_trading_client(calendar_dates=[date(2026, 6, 22)])
+        dc = _mock_data_client({})
+        nc = _mock_news_client([])
+        llm = _build_fake_llm(lambda role, payload, calls: "{}")
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=dc,
+            news_client=nc,
+            eval_date=holiday,
+            tickers=["AAPL"],
+            mode="fbpa",
+            feed=DataFeed.IEX,
+            llm_caller=llm,
+        )
+
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["reason"], "market_closed")
+        self.assertEqual(result["run_date"], "2026-06-19")
+        self.assertIsNone(result["target_exec_date"])
+        self.assertEqual(result["rows"], [])
+        self.assertEqual(result["pending_orders"], [])
+        self.assertFalse(result["has_pending_orders"])
+        self.assertEqual(llm.calls, [])
+        dc.get_stock_bars.assert_not_called()
+
+    def test_no_spy_bar_skips_cleanly_without_mutating_db(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date=self.hist_days[-3].isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-1",
+            current_stop=95.0,
+            stop_loss_pct=15.0,
+        )
+        conn.commit()
+        conn.close()
+
+        tc = _mock_trading_client(calendar_dates=[self.eval_date, self.next_trade_date])
+        # Only bars strictly before eval_date.
+        dc = _mock_data_client({"SPY": _make_series_bars(self.hist_days[:-1], [500.0] * (len(self.hist_days) - 1))})
+        llm = _build_fake_llm(lambda role, payload, calls: "{}")
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=dc,
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAPL"],
+            mode="fbpa",
+            feed=DataFeed.IEX,
+            llm_caller=llm,
+        )
+
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["reason"], "market_closed")
+        self.assertEqual(llm.calls, [])
+        conn = init_db(self.db_path)
+        try:
+            row = conn.execute("SELECT state FROM positions WHERE symbol = 'AAPL'").fetchone()
+            self.assertEqual(row["state"], "OPEN")
+        finally:
+            conn.close()
+
+    def test_reconciles_intraday_gtc_stop_fill_and_isolates_external_positions(self):
+        conn = init_db(self.db_path)
+        entry_d = self.hist_days[-3]
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date=entry_d.isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-1",
+            current_stop=95.0,
+            stop_loss_pct=5.0,
+            days_held=1,
+        )
+        conn.commit()
+        conn.close()
+
+        nvda_pos = SimpleNamespace(symbol="NVDA", qty="25")
+        filled_stop = SimpleNamespace(
+            id="stop-1",
+            client_order_id="fbpa_2026-06-08_AAPL_stop_1",
+            symbol="AAPL",
+            side="sell",
+            type="stop",
+            status="filled",
+            filled_avg_price="95.0",
+            filled_qty="10",
+            filled_at=datetime(2026, 6, 10, 14, 30, tzinfo=timezone.utc),
+        )
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[nvda_pos],
+            orders=[filled_stop],
+        )
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAPL": _make_series_bars(self.hist_days, [100.0] * n),
+            "NVDA": _make_series_bars(self.hist_days, [120.0] * (n - 1) + [150.0], [1_000_000.0] * (n - 1) + [5_000_000.0]),
+            "MSFT": _make_series_bars(self.hist_days, [200.0] * (n - 1) + [210.0], [1_000_000.0] * (n - 1) + [2_000_000.0]),
+        }
+        dc = _mock_data_client(bars)
+
+        news_time = datetime(2026, 6, 10, 13, 0, tzinfo=ET_TZ)
+        nc = _mock_news_client(
+            [
+                _make_article("NVDA", news_time, "NVDA announces major chip launch"),
+                _make_article("MSFT", news_time, "MSFT raises FY guidance by 12%"),
+            ]
+        )
+
+        open_positions_seen: list[int] = []
+
+        def _respond(role, payload, calls):
+            if role == "fact":
+                return json.dumps({
+                    "q_t": 0.85,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Guidance raised 12%"],
+                    "rationale": "Strong release",
+                })
+            if role == "price":
+                return json.dumps({"p_mkt": 0.45, "rationale": "Moderate move"})
+            if role == "audit":
+                return json.dumps({"audit_note": "Consistent"})
+            return json.dumps({"u": 0.72, "e_pct": 0.85, "needs_audit": False, "rationale": "Strong edge"})
+
+        llm = _build_fake_llm(_respond)
+        orig_eval_snapshot = __import__("scripts.evaluate_daily", fromlist=["evaluate_snapshot"]).evaluate_snapshot
+
+        def _spy_eval_snapshot(*args, **kwargs):
+            open_positions_seen.append(kwargs["open_positions"])
+            return orig_eval_snapshot(*args, **kwargs)
+
+        with patch("scripts.evaluate_daily.evaluate_snapshot", side_effect=_spy_eval_snapshot):
+            result = run_daily_evaluation(
+                db_path=self.db_path,
+                trading_client=tc,
+                data_client=dc,
+                news_client=nc,
+                eval_date=self.eval_date,
+                tickers=["AAPL", "NVDA", "MSFT"],
+                mode="fbpa",
+                feed=DataFeed.IEX,
+                config=PolicyConfig(max_positions=1, fee_bps=10.0),
+                llm_caller=llm,
+            )
+
+        self.assertFalse(result["skipped"])
+        # External NVDA must never be evaluated or counted toward FBPA max_positions.
+        evaluated_symbols = [r["symbol"] for r in result["rows"]]
+        self.assertNotIn("NVDA", evaluated_symbols)
+        self.assertEqual(evaluated_symbols, ["MSFT"])
+        self.assertEqual(open_positions_seen, [0])
+
+        # MSFT gets Buy because AAPL stop filled and NVDA is isolated.
+        self.assertEqual(len(result["pending_orders"]), 1)
+        self.assertEqual(result["pending_orders"][0]["symbol"], "MSFT")
+        self.assertEqual(result["pending_orders"][0]["action"], "Buy")
+
+        # SQLite shows AAPL closed as stop_loss at 95.0 with fee-adjusted net P&L.
+        conn = init_db(self.db_path)
+        try:
+            aapl = conn.execute("SELECT * FROM positions WHERE symbol = 'AAPL'").fetchone()
+            self.assertEqual(aapl["state"], "CLOSED")
+            self.assertEqual(aapl["exit_reason"], "stop_loss")
+            self.assertAlmostEqual(aapl["exit_price"], 95.0, places=4)
+            self.assertEqual(aapl["exit_date"], "2026-06-10")
+            # proceeds = 10 * 95.0 * (1 - 0.001) = 949.05; entry_cost = 1001.0 -> -51.95
+            self.assertAlmostEqual(aapl["net_pnl"], 949.05 - 1001.0, places=4)
+            nvda = conn.execute("SELECT * FROM positions WHERE symbol = 'NVDA'").fetchone()
+            self.assertIsNone(nvda)
+        finally:
+            conn.close()
+
+        self.assertEqual(len(result["reconciled_closures"]), 1)
+        self.assertEqual(result["reconciled_closures"][0]["symbol"], "AAPL")
+        self.assertEqual(result["reconciled_closures"][0]["exit_reason"], "stop_loss")
+
+    def test_evaluates_held_first_then_ranked_candidates_and_queues_pending_orders(self):
+        conn = init_db(self.db_path)
+        entry_sell = self.hist_days[-4]
+        entry_topup = self.hist_days[-2]
+
+        prior_sell_card = {
+            "symbol": "AAA",
+            "as_of_date": self.hist_days[-2].isoformat(),
+            "entry_date": entry_sell.isoformat(),
+            "days_held": 2,
+            "q_t": 0.50,
+            "p_mkt_t": 0.55,
+            "delta_misprice": -0.05,
+            "u_tilde": 0.48,
+            "e_hat": 0.05,
+            "target_weight": 0.4,
+            "action": "Hold",
+            "rationale": "Prior hold",
+        }
+        prior_topup_card = {
+            "symbol": "BBB",
+            "as_of_date": self.hist_days[-2].isoformat(),
+            "entry_date": entry_topup.isoformat(),
+            "days_held": 0,
+            "q_t": 0.70,
+            "p_mkt_t": 0.50,
+            "delta_misprice": 0.20,
+            "u_tilde": 0.54,
+            "e_hat": 0.40,
+            "target_weight": 0.4,
+            "action": "Hold",
+            "rationale": "Prior entry",
+        }
+
+        upsert_position_open(
+            conn,
+            symbol="AAA",
+            entry_date=entry_sell.isoformat(),
+            shares=50,
+            entry_avg_price=100.0,
+            entry_cost_total=5005.0,
+            peak_close=102.0,
+            stop_loss_pct=15.0,
+            days_held=2,
+            last_card_json=prior_sell_card,
+        )
+        upsert_position_open(
+            conn,
+            symbol="BBB",
+            entry_date=entry_topup.isoformat(),
+            shares=20,
+            entry_avg_price=100.0,
+            entry_cost_total=2002.0,
+            peak_close=101.0,
+            stop_loss_pct=10.0,
+            trailing_stop=True,
+            days_held=0,
+            last_card_json=prior_topup_card,
+        )
+        # Seed a stale PENDING order from a prior run date that must be expired.
+        stale_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-3].isoformat(),
+            target_exec_date=self.hist_days[-2].isoformat(),
+            symbol="OLD",
+            action="Buy",
+            side="buy",
+            planned_shares=5,
+            rank=100,
+        )
+        conn.commit()
+        conn.close()
+
+        # Holiday-aware next trading day (skips 2026-06-11 if not in calendar).
+        target_d = date(2026, 6, 12)
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, target_d],
+            equity=40_000.0,
+            positions=[
+                SimpleNamespace(symbol="AAA", qty="50"),
+                SimpleNamespace(symbol="BBB", qty="20"),
+            ],
+            orders=[],
+        )
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAA": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [98.0]),
+            "BBB": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [105.0]),
+            "CCC": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [110.0], [1_000_000.0] * (n - 1) + [3_000_000.0]),
+            "DDD": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [101.0], [1_000_000.0] * (n - 1) + [1_000_000.0]),
+        }
+        dc = _mock_data_client(bars)
+
+        old_news_time = datetime(2026, 6, 8, 12, 0, tzinfo=ET_TZ)
+        news_time = datetime(2026, 6, 10, 12, 0, tzinfo=ET_TZ)
+        nc = _mock_news_client(
+            [
+                _make_article("AAA", old_news_time, "AAA prior earnings update"),
+                _make_article("BBB", old_news_time, "BBB prior product launch"),
+                _make_article("CCC", news_time, "CCC beats quarterly revenue by 15%"),
+                _make_article("DDD", news_time, "DDD announces routine conference appearance"),
+            ]
+        )
+
+        # Call sequence tracks which symbol is being evaluated because news/price payloads are deidentified.
+        # Held sorted: AAA (Sell), BBB (TopUp). Candidates ranked: CCC (Buy), DDD (Wait).
+        symbol_outcomes = [
+            {"u": 0.30, "e_pct": -0.40, "q_t": 0.25, "p_mkt": 0.70},  # AAA -> Sell
+            {"u": 0.75, "e_pct": 0.90, "q_t": 0.85, "p_mkt": 0.45},   # BBB -> TopUp
+            {"u": 0.78, "e_pct": 0.95, "q_t": 0.88, "p_mkt": 0.42},   # CCC -> Buy
+            {"u": 0.40, "e_pct": 0.05, "q_t": 0.45, "p_mkt": 0.50},   # DDD -> Wait
+        ]
+        eval_idx = {"i": -1}
+        saw_date_entry_dates: list[object] = []
+
+        def _respond(role, payload, calls):
+            if role == "fact":
+                eval_idx["i"] += 1
+                cfg = symbol_outcomes[eval_idx["i"]]
+                return json.dumps({
+                    "q_t": cfg["q_t"],
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["claim"],
+                    "rationale": "fact",
+                })
+            cfg = symbol_outcomes[eval_idx["i"]]
+            if role == "price":
+                return json.dumps({"p_mkt": cfg["p_mkt"], "rationale": "price"})
+            if role == "audit":
+                return json.dumps({"audit_note": "checked"})
+            if payload.get("prior_card") is not None:
+                saw_date_entry_dates.append(payload["prior_card"]["entry_date"])
+            return json.dumps({
+                "u": cfg["u"],
+                "e_pct": cfg["e_pct"],
+                "needs_audit": False,
+                "rationale": f"mgr-{eval_idx['i']}",
+            })
+
+        llm = _build_fake_llm(_respond)
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=dc,
+            news_client=nc,
+            eval_date=self.eval_date,
+            tickers=["AAA", "BBB", "CCC", "DDD"],
+            mode="fbpa",
+            feed=DataFeed.IEX,
+            config=PolicyConfig(max_positions=2, fee_bps=10.0),
+            equity=None,  # 100% live Alpaca equity ($40,000)
+            stop_loss_pct=15.0,
+            llm_caller=llm,
+        )
+
+        self.assertFalse(result["skipped"])
+        self.assertEqual(result["target_exec_date"], "2026-06-12")
+        self.assertEqual(result["universe_count"], 4)
+        self.assertEqual(result["held_count"], 2)
+        self.assertEqual(result["candidates_evaluated"], 2)
+        self.assertTrue(result["has_pending_orders"])
+        self.assertEqual(result["expired_stale_orders"], 1)
+        self.assertEqual(result["sizing_equity"], 40_000.0)
+
+        # Held positions evaluated before ranked candidates.
+        self.assertEqual([r["symbol"] for r in result["rows"]], ["AAA", "BBB", "CCC", "DDD"])
+        self.assertEqual([r["role"] for r in result["rows"]], ["held", "held", "candidate", "candidate"])
+        self.assertEqual([r["action"] for r in result["rows"]], ["Sell", "TopUp", "Buy", "Wait"])
+
+        # Prior card entry dates were deserialized cleanly (not raw dicts/errors).
+        self.assertEqual(saw_date_entry_dates[0], entry_sell.isoformat())
+        self.assertEqual(saw_date_entry_dates[3], entry_topup.isoformat())
+
+        # Pending orders: AAA Sell (rank 0), BBB TopUp (anchored stop 10% trailing), CCC Buy (15% stop).
+        orders = result["pending_orders"]
+        self.assertEqual(len(orders), 3)
+        by_sym = {o["symbol"]: o for o in orders}
+
+        self.assertEqual(by_sym["AAA"]["action"], "Sell")
+        self.assertEqual(by_sym["AAA"]["side"], "sell")
+        self.assertEqual(by_sym["AAA"]["planned_shares"], 50)
+        self.assertEqual(by_sym["AAA"]["rank"], 0)
+        self.assertEqual(by_sym["AAA"]["target_exec_date"], "2026-06-12")
+
+        # BBB target_weight = 0.5 (1 / 2 * 1.0), sizing_equity = 40000 -> 20000 / 105 = 190 -> shortfall = 170
+        self.assertEqual(by_sym["BBB"]["action"], "TopUp")
+        self.assertEqual(by_sym["BBB"]["side"], "buy")
+        self.assertEqual(by_sym["BBB"]["planned_shares"], 170)
+        self.assertAlmostEqual(by_sym["BBB"]["stop_loss_pct"], 10.0)
+        self.assertTrue(by_sym["BBB"]["trailing_stop"])
+        self.assertAlmostEqual(by_sym["BBB"]["stop_price"], 105.0 * 0.90, places=2)
+
+        # CCC target_weight = 0.5, 40000 * 0.5 / 110 = 181 shares; AAA Sell freed 1 slot out of max_positions=2.
+        self.assertEqual(by_sym["CCC"]["action"], "Buy")
+        self.assertEqual(by_sym["CCC"]["side"], "buy")
+        self.assertEqual(by_sym["CCC"]["planned_shares"], 181)
+        self.assertAlmostEqual(by_sym["CCC"]["stop_loss_pct"], 15.0)
+        self.assertFalse(by_sym["CCC"]["trailing_stop"])
+        self.assertAlmostEqual(by_sym["CCC"]["stop_price"], 110.0 * 0.85, places=2)
+
+        # Verify SQLite state: stale order expired, BBB entry_date & days_held anchored, peak_close updated.
+        conn = init_db(self.db_path)
+        try:
+            stale = conn.execute("SELECT status FROM orders WHERE id = ?", (stale_id,)).fetchone()
+            self.assertEqual(stale["status"], "EXPIRED")
+
+            bbb = conn.execute("SELECT * FROM positions WHERE symbol = 'BBB'").fetchone()
+            self.assertEqual(bbb["entry_date"], entry_topup.isoformat())
+            self.assertEqual(bbb["days_held"], 1)
+            self.assertAlmostEqual(bbb["peak_close"], 105.0, places=4)
+            saved_card = json.loads(bbb["last_card_json"])
+            self.assertEqual(saved_card["entry_date"], entry_topup.isoformat())
+            self.assertEqual(saved_card["days_held"], 1)
+
+            aaa = conn.execute("SELECT * FROM positions WHERE symbol = 'AAA'").fetchone()
+            self.assertEqual(aaa["days_held"], 3)
+            self.assertAlmostEqual(aaa["peak_close"], 102.0, places=4)
+        finally:
+            conn.close()
+
+        # Verify telegram_text and summary are non-empty ASCII (no emojis).
+        self.assertTrue(result["telegram_text"].isascii())
+        self.assertTrue(result["summary"].isascii())
+
+    def test_equity_cap_and_no_compound_sizing(self):
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(self.hist_days, [100.0] * n, [1_000_000.0] * (n - 1) + [2_000_000.0]),
+        }
+        news_time = datetime(2026, 6, 10, 12, 0, tzinfo=ET_TZ)
+        articles = [_make_article("MSFT", news_time, "MSFT expands cloud contracts")]
+
+        def _buy_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.85, "source_role": "official_release", "specificity": "hard_numbers_or_filing", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.45, "rationale": "ok"})
+            if role == "audit":
+                return json.dumps({"audit_note": "ok"})
+            return json.dumps({"u": 0.78, "e_pct": 0.90, "needs_audit": False, "rationale": "ok"})
+
+        # Cap mode: alpaca=100k, equity=30k, compound=True -> sizing_equity=30k
+        tc_cap = _mock_trading_client([self.eval_date, self.next_trade_date], equity=100_000.0)
+        res_cap = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc_cap,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client(articles),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            config=PolicyConfig(max_positions=1),
+            equity=30_000.0,
+            compound=True,
+            llm_caller=_build_fake_llm(_buy_llm),
+        )
+        self.assertEqual(res_cap["sizing_equity"], 30_000.0)
+        self.assertEqual(res_cap["pending_orders"][0]["planned_shares"], 300)
+
+        # No-compound mode: alpaca=10k, equity=20k, compound=False -> sizing_equity=20k
+        tc_nc = _mock_trading_client([self.eval_date, self.next_trade_date], equity=10_000.0)
+        res_nc = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc_nc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client(articles),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            config=PolicyConfig(max_positions=1),
+            equity=20_000.0,
+            compound=False,
+            llm_caller=_build_fake_llm(_buy_llm),
+        )
+        self.assertEqual(res_nc["sizing_equity"], 20_000.0)
+        self.assertEqual(res_nc["pending_orders"][0]["planned_shares"], 200)
+
+    def test_finbert_and_no_news_modes(self):
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [105.0], [1_000_000.0] * (n - 1) + [3_000_000.0]),
+        }
+        news_time = datetime(2026, 6, 10, 12, 0, tzinfo=ET_TZ)
+        articles = [_make_article("MSFT", news_time, "MSFT posts 20% earnings beat")]
+        tc = _mock_trading_client([self.eval_date, self.next_trade_date], equity=50_000.0)
+
+        finbert_scorer = MagicMock(
+            return_value=[{"positive": 0.90, "negative": 0.05, "neutral": 0.05}]
+        )
+        res_fb = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client(articles),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            mode="finbert",
+            finbert_scorer=finbert_scorer,
+        )
+        self.assertEqual(res_fb["mode"], "finbert")
+        self.assertEqual(len(res_fb["rows"]), 1)
+        self.assertIsNotNone(res_fb["rows"][0]["q_t"])
+        finbert_scorer.assert_called_once()
+
+        def _no_news_llm(role, payload, calls):
+            if role == "fact":
+                raise AssertionError("Fact layer must not be called in no-news mode")
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "price"})
+            return json.dumps({"u": 0.50, "e_pct": 0.0, "needs_audit": False, "rationale": "wait"})
+
+        res_nn = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client(articles),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            mode="no-news",
+            llm_caller=_build_fake_llm(_no_news_llm),
+        )
+        self.assertEqual(res_nn["mode"], "no-news")
+        self.assertEqual(len(res_nn["rows"]), 1)
+        self.assertIsNone(res_nn["rows"][0]["q_t"])
+        self.assertEqual(res_nn["rows"][0]["action"], "Wait")
+
+    def test_cli_json_outputs_strict_json_on_market_closed(self):
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=False),
+            patch("scripts.evaluate_daily.TradingClient") as mock_tc_cls,
+            patch("scripts.evaluate_daily.StockHistoricalDataClient"),
+            patch("scripts.evaluate_daily.NewsClient"),
+            patch("sys.stdout") as mock_stdout,
+        ):
+            mock_tc_cls.return_value = _mock_trading_client(calendar_dates=[date(2026, 6, 22)])
+            chunks: list[str] = []
+            mock_stdout.write.side_effect = chunks.append
+            rc = main(["--date", "2026-06-19", "--db", self.db_path, "--json", "AAPL"])
+
+        self.assertEqual(rc, 0)
+        parsed = json.loads("".join(chunks))
+        self.assertTrue(parsed["skipped"])
+        self.assertEqual(parsed["run_date"], "2026-06-19")
+
+
+if __name__ == "__main__":
+    unittest.main()
