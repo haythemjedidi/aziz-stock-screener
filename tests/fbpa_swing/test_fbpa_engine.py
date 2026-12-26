@@ -699,3 +699,76 @@ class TestFbpaEngine(unittest.TestCase):
                 resolve_finbert_device("cuda")
             with self.assertRaises(ValueError):
                 resolve_finbert_device("tpu")
+
+    def test_evaluate_snapshot_caches_identical_headlines_across_fbpa_and_finbert(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 100.0)
+        as_of_d0 = stock_bars["date"].iloc[-3]
+        as_of_d1 = stock_bars["date"].iloc[-2]
+        raw_news = [
+            {
+                "headline": "Corp raises full-year revenue guidance by $100M",
+                "summary": "Management cited enterprise demand.",
+                "created_at": datetime(as_of_d0.year, as_of_d0.month, as_of_d0.day, 11, 0, tzinfo=ET_TZ).isoformat(),
+                "source": "prnewswire",
+            }
+        ]
+        snap_d0 = build_causal_snapshot("AAA", as_of_d0, stock_bars, spy_bars, raw_news, current_weight=0.0, days_held=0)
+        snap_d1 = build_causal_snapshot("AAA", as_of_d1, stock_bars, spy_bars, raw_news, current_weight=0.16, days_held=1)
+        snap_repeat_diff = build_causal_snapshot(
+            "AAA",
+            as_of_d1,
+            stock_bars,
+            spy_bars,
+            raw_news + [dict(raw_news[0]), dict(raw_news[0]), dict(raw_news[0])],
+            current_weight=0.16,
+            days_held=1,
+        )
+
+        # 1. DeepSeek FBPA mode caches News Analyst calls for identical headline/repeats
+        llm_roles: list[str] = []
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            if "News Analyst" in system_prompt:
+                llm_roles.append("fact")
+                return json.dumps({
+                    "q_t": 0.85,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Raised guidance"],
+                    "rationale": "Official release",
+                })
+            if "Market Strategist" in system_prompt:
+                llm_roles.append("price")
+                return json.dumps({"p_mkt": 0.50, "rationale": "Unpriced"})
+            llm_roles.append("action")
+            return json.dumps({"u": 0.65, "e_pct": 0.70, "needs_audit": False, "rationale": "Hold edge"})
+
+        fbpa_cache: dict = {}
+        cfg = PolicyConfig(k_samples=1)
+        evaluate_snapshot(snap_d0, "sk-test", "deepseek-chat", "fbpa", cfg, 0, llm_caller=fake_llm, fact_cache=fbpa_cache)
+        evaluate_snapshot(snap_d1, "sk-test", "deepseek-chat", "fbpa", cfg, 1, llm_caller=fake_llm, fact_cache=fbpa_cache)
+        self.assertEqual(llm_roles.count("fact"), 1)
+        self.assertEqual(llm_roles.count("price"), 2)
+
+        # Different attention_repeats misses cache and re-evaluates fact layer
+        evaluate_snapshot(snap_repeat_diff, "sk-test", "deepseek-chat", "fbpa", cfg, 1, llm_caller=fake_llm, fact_cache=fbpa_cache)
+        self.assertEqual(llm_roles.count("fact"), 2)
+
+        # 2. Local FinBERT mode skips redundant scorer forward passes on identical headlines
+        scorer_calls = 0
+
+        def counting_scorer(texts: list[str]) -> list[dict[str, float]]:
+            nonlocal scorer_calls
+            scorer_calls += 1
+            return [{"positive": 0.90, "negative": 0.05, "neutral": 0.05} for _ in texts]
+
+        finbert_cache: dict = {}
+        _, _, c0, _ = evaluate_snapshot(
+            snap_d0, "", "ProsusAI/finbert", "finbert", cfg, 0, finbert_scorer=counting_scorer, fact_cache=finbert_cache
+        )
+        _, _, c1, _ = evaluate_snapshot(
+            snap_d1, "", "ProsusAI/finbert", "finbert", cfg, 1, finbert_scorer=counting_scorer, fact_cache=finbert_cache
+        )
+        self.assertEqual(scorer_calls, 1)
+        self.assertAlmostEqual(c0.q_t, c1.q_t, places=6)

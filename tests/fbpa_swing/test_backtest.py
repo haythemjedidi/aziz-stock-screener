@@ -380,8 +380,13 @@ def _make_news_client(articles_by_day: dict[date, list[SimpleNamespace]]) -> Mag
     mock_nc = MagicMock()
 
     def fake_get_news(req):
-        end_date = req.end.astimezone(ET_TZ).date()
-        return SimpleNamespace(data={"news": articles_by_day.get(end_date, [])}, next_page_token=None)
+        start_d = req.start.astimezone(ET_TZ).date()
+        end_d = req.end.astimezone(ET_TZ).date()
+        matched: list[SimpleNamespace] = []
+        for day_key, arts in sorted(articles_by_day.items()):
+            if start_d <= day_key <= end_d:
+                matched.extend(arts)
+        return SimpleNamespace(data={"news": matched}, next_page_token=None)
 
     mock_nc.get_news.side_effect = fake_get_news
     return mock_nc
@@ -958,3 +963,145 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertEqual(kwargs["mode"], "finbert")
         self.assertEqual(kwargs["finbert_model"], "ProsusAI/finbert")
         self.assertEqual(kwargs["finbert_device"], "cpu")
+
+    def test_fetch_bounded_news_retries_transient_429_errors(self):
+        start_dt = datetime(2026, 6, 9, 16, 0, tzinfo=ET_TZ)
+        end_dt = datetime(2026, 6, 10, 16, 0, tzinfo=ET_TZ)
+        ok_resp = SimpleNamespace(
+            data={
+                "news": [
+                    SimpleNamespace(
+                        symbols=["AAPL"],
+                        headline="Apple beats estimates",
+                        summary="Quarterly results exceeded consensus.",
+                        created_at=datetime(2026, 6, 10, 10, 0, tzinfo=ET_TZ),
+                        source="reuters",
+                    )
+                ]
+            },
+            next_page_token=None,
+        )
+        transient_nc = MagicMock()
+        transient_nc.get_news.side_effect = [
+            RuntimeError("HTTP 429 Too Many Requests"),
+            TimeoutError("read timed out"),
+            ok_resp,
+        ]
+        with patch("scripts.backtest.time_mod.sleep") as mock_sleep:
+            res = fetch_bounded_news(transient_nc, ["AAPL"], start_dt, end_dt, max_news_symbols=3)
+        self.assertEqual(transient_nc.get_news.call_count, 3)
+        self.assertEqual(mock_sleep.call_count, 2)
+        self.assertEqual(len(res["AAPL"]), 1)
+
+        bad_nc = MagicMock()
+        bad_nc.get_news.side_effect = ValueError("invalid symbol")
+        with patch("scripts.backtest.time_mod.sleep") as mock_sleep:
+            with self.assertRaises(ValueError):
+                fetch_bounded_news(bad_nc, ["AAPL"], start_dt, end_dt, max_news_symbols=3)
+        mock_sleep.assert_not_called()
+
+    def test_run_backtest_prefetches_news_once_caches_headlines_and_emits_info_logs(self):
+        import io
+        import logging
+
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=5)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+
+        aaa_closes = [100.0] * len(hist_days) + [105.0, 105.0, 105.0, 105.0, 105.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = [100.0] * len(all_days)
+
+        bbb_closes = [100.0] * len(hist_days) + [100.0, 100.0, 100.0, 106.0, 106.0]
+        bbb_df = _make_daily_df(all_days, bbb_closes)
+        bbb_df["open"] = [100.0] * len(all_days)
+
+        d0 = eval_days[0]
+        d3 = eval_days[3]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA wins multi-year federal cloud contract",
+                        summary="Official award.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ],
+                d3: [
+                    SimpleNamespace(
+                        symbols=["BBB"],
+                        headline="BBB announces future D3 catalyst",
+                        summary="Released on D3.",
+                        created_at=datetime(d3.year, d3.month, d3.day, 12, 0, tzinfo=ET_TZ),
+                        source="reuters",
+                    )
+                ],
+            }
+        )
+
+        fact_calls: list[tuple[date, str]] = []
+        price_calls: list[tuple[date, str]] = []
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            payload = json.loads(user_payload)
+            as_of = date.fromisoformat(payload["as_of_date"])
+            if "News Analyst" in system_prompt:
+                headlines = [item["headline"] for item in payload.get("news_items", [])]
+                fact_calls.append((as_of, "|".join(headlines)))
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Contract"],
+                    "rationale": "Confirmed",
+                })
+            if "Market Strategist" in system_prompt:
+                price_calls.append((as_of, f"{len(payload.get('price_rows', []))}"))
+                return json.dumps({"p_mkt": 0.50, "rationale": "Moderate"})
+            return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+
+        stream = io.StringIO()
+        test_logger = logging.getLogger("test_fbpa_progress_logs")
+        test_logger.handlers.clear()
+        test_logger.setLevel(logging.INFO)
+        test_logger.propagate = False
+        handler = logging.StreamHandler(stream)
+        handler.setFormatter(logging.Formatter("[%(levelname)s] %(message)s"))
+        test_logger.addHandler(handler)
+
+        cfg = PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        run_backtest(
+            symbols=["AAA", "BBB"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df, "BBB": bbb_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=fake_llm,
+            log=test_logger,
+        )
+
+        # Single pre-fetch call across entire window (1 batch for 2 symbols), not 4 daily calls
+        self.assertEqual(mock_nc.get_news.call_count, 1)
+        # AAA D0 news is re-evaluated as held on D1, D2, D3, yet News Analyst only ran once for AAA's headline
+        aaa_fact_calls = [c for c in fact_calls if "AAA wins" in c[1]]
+        bbb_fact_calls = [c for c in fact_calls if "BBB announces" in c[1]]
+        self.assertEqual(len(aaa_fact_calls), 1)
+        self.assertEqual(len(bbb_fact_calls), 1)
+        # Strictly causal: BBB D3 news was NOT seen before D3
+        self.assertEqual(bbb_fact_calls[0][0], d3)
+        # Market Strategist still runs each day (D0 + D1 held + D2 held + D3 held + D3 BBB = 5)
+        self.assertEqual(len(price_calls), 5)
+
+        log_text = stream.getvalue()
+        self.assertIn("[INFO] Pre-fetching Alpaca news", log_text)
+        self.assertIn(f"[1/5] {eval_days[0].isoformat()}", log_text)
+        self.assertIn(f"[5/5] {eval_days[-1].isoformat()}", log_text)

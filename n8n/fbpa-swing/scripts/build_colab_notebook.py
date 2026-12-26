@@ -351,6 +351,13 @@ data_client = StockHistoricalDataClient(alpaca_key_env, alpaca_secret_env)
 news_client = NewsClient(alpaca_key_env, alpaca_secret_env)
 
 _preset = universe_preset.strip().lower()
+fbpa_backtest.logger.info(
+    "Resolving universe and trading days (%s to %s | mode=%s | feed=%s)...",
+    start_dt.isoformat(),
+    end_dt.isoformat(),
+    mode.strip().lower(),
+    feed.strip().lower(),
+)
 universe = fbpa_universe.resolve_universe(
     check=None if _preset == "custom_tickers" else _preset,
     tickers=parsed_tickers if _preset == "custom_tickers" else None,
@@ -359,8 +366,20 @@ universe = fbpa_universe.resolve_universe(
 selected_feed = DataFeed.SIP if feed.strip().lower() == "sip" else DataFeed.IEX
 trading_days = fbpa_backtest.get_trading_days(data_client, start_dt, end_dt, selected_feed)
 bars_start = start_dt - timedelta(days=fbpa_backtest.DEFAULT_WARMUP_DAYS)
+fbpa_backtest.logger.info(
+    "Fetching daily bars for %d symbol(s) (%s to %s)...",
+    len(universe),
+    bars_start.isoformat(),
+    end_dt.isoformat(),
+)
 all_bars = fbpa_backtest.fetch_daily_bars_batched(
     data_client, universe + ["SPY"], bars_start, end_dt, selected_feed
+)
+fbpa_backtest.logger.info(
+    "Loaded bars for %d/%d universe symbol(s) across %d trading day(s).",
+    sum(1 for sym in universe if sym in all_bars),
+    len(universe),
+    len(trading_days),
 )
 spy_bars = (
     all_bars.get("SPY", pd.DataFrame(columns=fbpa_backtest._BAR_COLUMNS))

@@ -861,6 +861,18 @@ def decide_action(
     return "Wait", 0.0, u_tilde
 
 
+def _fact_cache_key(mode_key: str, model_key: str, snapshot: CausalSnapshot) -> tuple[Any, ...]:
+    items_key = tuple(
+        (
+            str(item.get("headline") or "").strip(),
+            str(item.get("summary") or "").strip(),
+            str(item.get("source") or "").strip(),
+        )
+        for item in snapshot.news_items
+    )
+    return (mode_key, model_key, items_key, int(snapshot.attention_repeats))
+
+
 def evaluate_snapshot(
     snapshot: CausalSnapshot,
     api_key: str,
@@ -870,6 +882,7 @@ def evaluate_snapshot(
     open_positions: int,
     llm_caller: LLMCaller | None = None,
     finbert_scorer: FinbertScorer | None = None,
+    fact_cache: dict[tuple[Any, ...], NewsAssessment] | None = None,
 ) -> tuple[str, float, DecisionCard, bool]:
     """Run the FBPA, no-news, or local FinBERT pipeline with safe inference fallback."""
     mode_key = mode.strip().lower()
@@ -897,7 +910,14 @@ def evaluate_snapshot(
     try:
         if mode_key == "finbert":
             assert scorer is not None
-            news_assessment: NewsAssessment | None = evaluate_fact_layer_finbert(snapshot, scorer)
+            model_key = (model or DEFAULT_FINBERT_MODEL).strip() or DEFAULT_FINBERT_MODEL
+            cache_key = _fact_cache_key("finbert", model_key, snapshot) if fact_cache is not None else None
+            if cache_key is not None and cache_key in fact_cache:
+                news_assessment: NewsAssessment | None = fact_cache[cache_key]
+            else:
+                news_assessment = evaluate_fact_layer_finbert(snapshot, scorer)
+                if cache_key is not None:
+                    fact_cache[cache_key] = news_assessment
             p_mkt_t, _ = evaluate_price_layer_deterministic(snapshot)
             q_t: float | None = news_assessment.q_t
             delta_misprice: float | None = q_t - p_mkt_t
@@ -912,7 +932,13 @@ def evaluate_snapshot(
             if mode_key == "no-news":
                 news_assessment = None
             else:
-                news_assessment = evaluate_fact_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+                cache_key = _fact_cache_key("fbpa", model.strip(), snapshot) if fact_cache is not None else None
+                if cache_key is not None and cache_key in fact_cache:
+                    news_assessment = fact_cache[cache_key]
+                else:
+                    news_assessment = evaluate_fact_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
+                    if cache_key is not None:
+                        fact_cache[cache_key] = news_assessment
 
             p_mkt_t, _ = evaluate_price_layer(snapshot, api_key, model, config, llm_caller=llm_caller)
             q_t = news_assessment.q_t if news_assessment is not None else None

@@ -10,6 +10,7 @@ import math
 import os
 import statistics
 import sys
+import time as time_mod
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
@@ -220,6 +221,51 @@ def _extract_news_page(news_set: Any) -> tuple[list[Any], str | None]:
     return list(articles), (str(next_token) if next_token else None)
 
 
+_RETRY_MAX_ATTEMPTS = 3
+_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_ERR_MARKERS = ("429", "too many requests", "rate limit", "timed out", "timeout", "502", "503", "504", "connection reset")
+
+
+def _is_transient_news_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if getattr(exc, "status_code", None) in _RETRY_STATUS_CODES:
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_ERR_MARKERS)
+
+
+def _fetch_news_page_with_retry(news_client, req: NewsRequest) -> Any:
+    for attempt in range(_RETRY_MAX_ATTEMPTS):
+        try:
+            return news_client.get_news(req)
+        except Exception as exc:
+            if attempt >= _RETRY_MAX_ATTEMPTS - 1 or not _is_transient_news_error(exc):
+                raise
+            delay_s = float(2**attempt)
+            logger.warning("Transient Alpaca news error (%s); retrying in %.1fs...", exc, delay_s)
+            time_mod.sleep(delay_s)
+
+
+def _slice_news_window(
+    prefetched_news: dict[str, list[dict]],
+    window_start_et: datetime,
+    window_end_et: datetime,
+) -> dict[str, list[dict]]:
+    sliced: dict[str, list[dict]] = {}
+    for sym, items in prefetched_news.items():
+        if not items:
+            continue
+        window_items = []
+        for item in items:
+            created_et = _to_et_datetime(item.get("created_at"))
+            if created_et is not None and window_start_et <= created_et <= window_end_et:
+                window_items.append(item)
+        if window_items:
+            sliced[sym] = window_items
+    return sliced
+
+
 def fetch_bounded_news(
     news_client,
     symbols: list[str],
@@ -255,7 +301,7 @@ def fetch_bounded_news(
                 sort="desc",
                 page_token=page_token,
             )
-            articles, next_token = _extract_news_page(news_client.get_news(req))
+            articles, next_token = _extract_news_page(_fetch_news_page_with_retry(news_client, req))
 
             for article in articles:
                 art_symbols = _clean_symbols(list(getattr(article, "symbols", None) or []))
@@ -790,6 +836,37 @@ def run_backtest(
     top_ups_count = 0
     skipped_slot_or_cash_cap = 0
     fallback_count = 0
+    fact_cache: dict[tuple[Any, ...], Any] = {}
+
+    prefetched_news: dict[str, list[dict]] = {}
+    if mode_key != "rules-only" and len(eval_days) >= 2:
+        news_start_et = (
+            datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 16, 0, tzinfo=ET_TZ)
+            - timedelta(days=3)
+        )
+        news_end_et = datetime(
+            eval_days[-2].year, eval_days[-2].month, eval_days[-2].day, 16, 0, tzinfo=ET_TZ
+        )
+        active_log.info(
+            "Pre-fetching Alpaca news for %d symbol(s) (%s to %s)...",
+            len(universe_symbols),
+            news_start_et.date().isoformat(),
+            news_end_et.date().isoformat(),
+        )
+        prefetched_news = fetch_bounded_news(
+            news_client,
+            universe_symbols,
+            news_start_et,
+            news_end_et,
+            max_news_symbols=max_news_symbols,
+        )
+        total_articles = sum(len(items) for items in prefetched_news.values())
+        active_sym_count = sum(1 for items in prefetched_news.values() if items)
+        active_log.info(
+            "Pre-fetched %d news item(s) across %d symbol(s).",
+            total_articles,
+            active_sym_count,
+        )
 
     last_idx = len(eval_days) - 1
     for idx, day_d in enumerate(eval_days):
@@ -941,27 +1018,41 @@ def run_backtest(
                 equity_curve[-1]["cash"] = cash
                 equity_curve[-1]["invested"] = 0.0
                 equity_curve[-1]["positions"] = 0
+            active_log.info(
+                "[%d/%d] %s | equity=$%s | open=0 | settled final day",
+                idx + 1,
+                len(eval_days),
+                day_d.isoformat(),
+                f"{equity_curve[-1]['equity']:,.2f}",
+            )
             continue
 
         if mode_key == "rules-only":
+            active_log.info(
+                "[%d/%d] %s | equity=$%s | open=%d | rules-only",
+                idx + 1,
+                len(eval_days),
+                day_d.isoformat(),
+                f"{equity_d:,.2f}",
+                len(positions),
+            )
             continue
 
         # Post-close D decisions strictly bounded to D 16:00 ET.
         window_end_et = datetime(day_d.year, day_d.month, day_d.day, 16, 0, tzinfo=ET_TZ)
         window_start_et = window_end_et - timedelta(days=3)
         fresh_start_et = window_end_et - timedelta(days=1)
-        query_symbols = _clean_symbols(universe_symbols + list(positions.keys()))
-        bounded_news = fetch_bounded_news(
-            news_client,
-            query_symbols,
-            window_start_et,
-            window_end_et,
-            max_news_symbols=max_news_symbols,
-        )
+        bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
         include_news = mode_key in ("fbpa", "finbert")
         sizing_equity = equity_d if compound else float(starting_equity)
         next_orders: list[_PendingOrder] = []
         pending_sells_count = 0
+        held_eval_count = 0
+        queued_buys_count = 0
+        day_fallbacks = 0
+        first_fallback_msg = ""
+        day_fact_evals = 0
+        cache_size_start = len(fact_cache)
 
         # 1. Re-evaluate all held symbols first so sells free slots for new entries.
         for sym in sorted(positions.keys()):
@@ -981,6 +1072,9 @@ def run_backtest(
                 include_news=include_news,
                 days_held=days_held,
             )
+            held_eval_count += 1
+            if include_news:
+                day_fact_evals += 1
             action, target_weight, card, used_fallback = evaluate_snapshot(
                 snapshot=snap,
                 api_key=deepseek_api_key,
@@ -990,9 +1084,13 @@ def run_backtest(
                 open_positions=len(positions) - pending_sells_count,
                 llm_caller=llm_caller,
                 finbert_scorer=active_finbert_scorer,
+                fact_cache=fact_cache,
             )
             if used_fallback:
                 fallback_count += 1
+                day_fallbacks += 1
+                if not first_fallback_msg:
+                    first_fallback_msg = card.rationale
             if action == "Sell":
                 reason = _classify_exit_reason(card, days_held, cfg)
                 pending_sells_count += 1
@@ -1043,6 +1141,8 @@ def run_backtest(
                 continue
             close_px = bar_pair[1]
             evaluated_candidates += 1
+            if include_news:
+                day_fact_evals += 1
             snap = build_causal_snapshot(
                 symbol=sym,
                 as_of_date=day_d,
@@ -1064,13 +1164,18 @@ def run_backtest(
                 open_positions=projected_open,
                 llm_caller=llm_caller,
                 finbert_scorer=active_finbert_scorer,
+                fact_cache=fact_cache,
             )
             if used_fallback:
                 fallback_count += 1
+                day_fallbacks += 1
+                if not first_fallback_msg:
+                    first_fallback_msg = card.rationale
             if action == "Buy":
                 planned_shares = math.floor((target_weight * sizing_equity) / close_px)
                 if planned_shares >= 1:
                     projected_open += 1
+                    queued_buys_count += 1
                     next_orders.append(
                         _PendingOrder(
                             symbol=sym,
@@ -1083,6 +1188,31 @@ def run_backtest(
                 else:
                     skipped_slot_or_cash_cap += 1
 
+        day_cache_misses = len(fact_cache) - cache_size_start
+        day_cache_hits = max(0, (day_fact_evals - day_fallbacks) - day_cache_misses)
+        if day_fallbacks > 0:
+            active_log.warning(
+                "[%d/%d] %s | %d evaluation fallback(s) (first: %s)",
+                idx + 1,
+                len(eval_days),
+                day_d.isoformat(),
+                day_fallbacks,
+                first_fallback_msg,
+            )
+        active_log.info(
+            "[%d/%d] %s | equity=$%s | open=%d | held=%d | cand=%d | buys=%d | sells=%d | cache_hits=%d | fallbacks=%d",
+            idx + 1,
+            len(eval_days),
+            day_d.isoformat(),
+            f"{equity_d:,.2f}",
+            len(positions),
+            held_eval_count,
+            len(ranked_candidates),
+            queued_buys_count,
+            pending_sells_count,
+            day_cache_hits,
+            day_fallbacks,
+        )
         pending_orders = next_orders
 
     trade_pnls = [float(t["net_pnl"]) for t in trades]
@@ -1380,9 +1510,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     start_date = _parse_cli_date(args.start)
     end_date = _parse_cli_date(args.end)
+    logger.info(
+        "Resolving universe and trading days (%s to %s | mode=%s | feed=%s)...",
+        start_date.isoformat(),
+        end_date.isoformat(),
+        args.mode,
+        args.feed,
+    )
     trading_days = get_trading_days(data_client, start_date, end_date, feed)
     bars_start = start_date - timedelta(days=DEFAULT_WARMUP_DAYS)
+    logger.info(
+        "Fetching daily bars for %d symbol(s) (%s to %s)...",
+        len(universe),
+        bars_start.isoformat(),
+        end_date.isoformat(),
+    )
     all_bars = fetch_daily_bars_batched(data_client, universe + ["SPY"], bars_start, end_date, feed)
+    logger.info(
+        "Loaded bars for %d/%d universe symbol(s) across %d trading day(s).",
+        sum(1 for sym in universe if sym in all_bars),
+        len(universe),
+        len(trading_days),
+    )
     spy_bars = (
         all_bars.get("SPY", pd.DataFrame(columns=_BAR_COLUMNS))
         if "SPY" in universe
