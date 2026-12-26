@@ -926,6 +926,297 @@ class TestExecuteOrders(unittest.TestCase):
         self.assertAlmostEqual(pos["current_stop"], 94.0, places=2)
         self.assertEqual(self._query_order(buy_id)["status"], "FILLED")
 
+    def test_sell_partial_fill_timeout_keeps_position_open_with_remaining_shares(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAPL",
+            entry_date="2026-12-22",
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            stop_order_id="stop-aapl-1",
+            current_stop=85.0,
+            stop_loss_pct=15.0,
+            days_held=4,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="AAPL",
+            action="Sell",
+            side="sell",
+            planned_shares=10,
+            rank=0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = [SimpleNamespace(symbol="AAPL", qty="10")]
+        trading.get_order_by_id.return_value = _make_order_resp("stop-aapl-1", "canceled", 0, None)
+        trading.submit_order.return_value = _make_order_resp("alp-sell-partial", "partially_filled", 3, 120.0)
+        data = MagicMock()
+        data.get_stock_latest_trade.return_value = _make_trade_map({"AAPL": 120.0})
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(res["executed_count"], 1)
+        self.assertEqual(res["errors"], [])
+        ord_row = self._query_order(sell_id)
+        self.assertEqual(ord_row["status"], "SUBMITTED")
+        self.assertEqual(ord_row["filled_shares"], 3)
+        self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
+
+        pos = self._query_positions("AAPL")[0]
+        self.assertEqual(pos["state"], "OPEN")
+        self.assertEqual(pos["shares"], 7)
+        self.assertAlmostEqual(pos["entry_cost_total"], 700.7, places=4)
+        self.assertIsNone(pos["exit_date"])
+        self.assertIsNone(pos["net_pnl"])
+        self.assertIsNone(pos["stop_order_id"])
+        self.assertIsNone(pos["current_stop"])
+
+    def test_buy_partial_fill_timeout_protects_full_working_qty_and_warns(self):
+        conn = init_db(self.db_path)
+        buy_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=10,
+            rank=100,
+            stop_loss_pct=15.0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = []
+        trading.get_account.return_value = _make_account(effective_bp=10_000.0, non_marginable_bp=10_000.0)
+        submitted: list = []
+
+        def _submit(order_data):
+            submitted.append(order_data)
+            if isinstance(order_data, MarketOrderRequest):
+                return _make_order_resp("alp-buy-partial", "partially_filled", 3, 200.0)
+            return _make_order_resp("alp-stop-msft-1", "new", 0, None)
+
+        trading.submit_order.side_effect = _submit
+        data = MagicMock()
+        data.get_stock_latest_trade.return_value = _make_trade_map({"MSFT": 200.0})
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(res["executed_count"], 1)
+        self.assertEqual(res["errors"], [])
+        ord_row = self._query_order(buy_id)
+        self.assertEqual(ord_row["status"], "SUBMITTED")
+        self.assertEqual(ord_row["filled_shares"], 3)
+        self.assertIn("provisional", ord_row["detail"])
+        self.assertIn("awaiting EOD reconciliation", ord_row["detail"])
+
+        stop_req = [o for o in submitted if isinstance(o, StopOrderRequest)][0]
+        self.assertEqual(stop_req.qty, 10)
+        self.assertAlmostEqual(stop_req.stop_price, 170.0, places=2)
+
+        pos = self._query_positions("MSFT")[0]
+        self.assertEqual(pos["state"], "OPEN")
+        self.assertEqual(pos["shares"], 10)
+        self.assertEqual(pos["stop_order_id"], "alp-stop-msft-1")
+        self.assertAlmostEqual(pos["current_stop"], 170.0, places=2)
+
+    def test_topup_partial_fill_timeout_protects_full_working_qty_and_anchors_entry(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="NVDA",
+            entry_date="2026-12-22",
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            peak_close=115.0,
+            stop_order_id="stop-nvda-old",
+            current_stop=85.0,
+            stop_loss_pct=15.0,
+            days_held=4,
+        )
+        topup_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="NVDA",
+            action="TopUp",
+            side="buy",
+            planned_shares=5,
+            rank=1,
+            stop_loss_pct=15.0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = [SimpleNamespace(symbol="NVDA", qty="10")]
+        trading.get_account.return_value = _make_account(effective_bp=10_000.0, non_marginable_bp=10_000.0)
+        trading.get_order_by_id.return_value = _make_order_resp("stop-nvda-old", "canceled", 0, None)
+        submitted: list = []
+
+        def _submit(order_data):
+            submitted.append(order_data)
+            if isinstance(order_data, MarketOrderRequest):
+                return _make_order_resp("alp-topup-partial", "partially_filled", 2, 130.0)
+            return _make_order_resp("alp-stop-nvda-new", "new", 0, None)
+
+        trading.submit_order.side_effect = _submit
+        data = MagicMock()
+        data.get_stock_latest_trade.return_value = _make_trade_map({"NVDA": 130.0})
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            fee_bps=10.0,
+            fill_timeout_sec=1.0,
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(res["executed_count"], 1)
+        ord_row = self._query_order(topup_id)
+        self.assertEqual(ord_row["status"], "SUBMITTED")
+        self.assertEqual(ord_row["filled_shares"], 2)
+        self.assertIn("provisional", ord_row["detail"])
+
+        stop_req = [o for o in submitted if isinstance(o, StopOrderRequest)][0]
+        self.assertEqual(stop_req.qty, 15)
+
+        pos = self._query_positions("NVDA")[0]
+        self.assertEqual(pos["entry_date"], "2026-12-22")
+        self.assertEqual(pos["days_held"], 4)
+        self.assertEqual(pos["shares"], 15)
+
+    def test_failed_sell_and_topup_skip_trailing_stop_replacement(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="TSLA",
+            entry_date="2026-12-20",
+            shares=5,
+            entry_avg_price=200.0,
+            entry_cost_total=1001.0,
+            peak_close=250.0,
+            stop_order_id="stop-tsla-dead",
+            current_stop=170.0,
+            stop_loss_pct=15.0,
+            trailing_stop=True,
+            days_held=5,
+        )
+        upsert_position_open(
+            conn,
+            symbol="AMD",
+            entry_date="2026-12-20",
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            peak_close=150.0,
+            stop_order_id="stop-amd-old",
+            current_stop=100.0,
+            stop_loss_pct=10.0,
+            trailing_stop=True,
+            days_held=5,
+        )
+        sell_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="TSLA",
+            action="Sell",
+            side="sell",
+            planned_shares=5,
+            rank=0,
+        )
+        topup_id = insert_pending_order(
+            conn,
+            run_date="2026-12-28",
+            target_exec_date="2026-12-29",
+            symbol="AMD",
+            action="TopUp",
+            side="buy",
+            planned_shares=5,
+            rank=1,
+            stop_loss_pct=10.0,
+        )
+        conn.commit()
+        conn.close()
+
+        trading = MagicMock()
+        trading.get_clock.return_value = SimpleNamespace(is_open=True)
+        trading.get_all_positions.return_value = [
+            SimpleNamespace(symbol="TSLA", qty="5"),
+            SimpleNamespace(symbol="AMD", qty="10"),
+        ]
+        trading.get_account.return_value = _make_account(effective_bp=10_000.0, non_marginable_bp=10_000.0)
+
+        def _cancel(oid):
+            if oid == "stop-tsla-dead":
+                raise RuntimeError("already filled")
+
+        def _get_order(oid):
+            if oid == "stop-tsla-dead":
+                return _make_order_resp(oid, "filled", 5, 170.0)
+            return _make_order_resp(oid, "canceled", 0, None)
+
+        trading.cancel_order_by_id.side_effect = _cancel
+        trading.get_order_by_id.side_effect = _get_order
+        trading.submit_order.side_effect = [
+            RuntimeError("topup rejected"),
+            _make_order_resp("stop-amd-restored", "new", 0, None),
+        ]
+        data = MagicMock()
+        data.get_stock_latest_trade.side_effect = lambda req: _make_trade_map(
+            {req.symbol_or_symbols: 240.0 if req.symbol_or_symbols == "TSLA" else 145.0}
+        )
+
+        res = execute_pending_orders(
+            db_path=self.db_path,
+            trading_client=trading,
+            data_client=data,
+            today_et="2026-12-29",
+            execute=True,
+            poll_interval_sec=0.0,
+        )
+
+        self.assertEqual(self._query_order(sell_id)["status"], "ERROR")
+        self.assertEqual(self._query_order(topup_id)["status"], "ERROR")
+        self.assertEqual(len(res["errors"]), 2)
+        self.assertEqual(res["trailing_updates"], [])
+        trading.replace_order_by_id.assert_not_called()
+
     def test_cli_defaults_to_dry_run_and_enforces_paper_true(self):
         parser = build_arg_parser()
         args = parser.parse_args([])
