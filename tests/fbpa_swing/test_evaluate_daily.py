@@ -729,6 +729,238 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertTrue(parsed["skipped"])
         self.assertEqual(parsed["run_date"], "2026-06-19")
 
+    def test_expires_missed_eval_date_order_and_preserves_d_plus_1_on_failed_retry(self):
+        conn = init_db(self.db_path)
+        missed_id = insert_pending_order(
+            conn,
+            run_date=self.hist_days[-2].isoformat(),
+            target_exec_date=self.eval_date.isoformat(),
+            symbol="MISSED",
+            action="Buy",
+            side="buy",
+            planned_shares=5,
+            rank=100,
+        )
+        prior_d1_id = insert_pending_order(
+            conn,
+            run_date=self.eval_date.isoformat(),
+            target_exec_date=self.next_trade_date.isoformat(),
+            symbol="MSFT",
+            action="Buy",
+            side="buy",
+            planned_shares=3,
+            rank=100,
+        )
+        conn.commit()
+        conn.close()
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "MSFT": _make_series_bars(
+                self.hist_days,
+                [100.0] * (n - 1) + [105.0],
+                [1_000_000.0] * (n - 1) + [3_000_000.0],
+            ),
+        }
+        news_time = datetime(2026, 6, 10, 12, 0, tzinfo=ET_TZ)
+        articles = [_make_article("MSFT", news_time, "MSFT posts strong revenue")]
+
+        # Failed retry: missed order (target_exec_date == eval_date) expires,
+        # while prior D+1 PENDING order survives intact.
+        tc_fail = _mock_trading_client([self.eval_date, self.next_trade_date], equity=50_000.0)
+        tc_fail.get_account.side_effect = RuntimeError("transient outage")
+        with self.assertRaises(RuntimeError):
+            run_daily_evaluation(
+                db_path=self.db_path,
+                trading_client=tc_fail,
+                data_client=_mock_data_client(bars),
+                news_client=_mock_news_client(articles),
+                eval_date=self.eval_date,
+                tickers=["MSFT"],
+                llm_caller=_build_fake_llm(lambda role, payload, calls: "{}"),
+            )
+
+        conn = init_db(self.db_path)
+        try:
+            missed_row = conn.execute("SELECT status FROM orders WHERE id = ?", (missed_id,)).fetchone()
+            prior_d1_row = conn.execute("SELECT status FROM orders WHERE id = ?", (prior_d1_id,)).fetchone()
+            self.assertEqual(missed_row["status"], "EXPIRED")
+            self.assertEqual(prior_d1_row["status"], "PENDING")
+        finally:
+            conn.close()
+
+        # Successful retry: prior D+1 order is superseded atomically and replaced.
+        def _buy_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.85, "source_role": "official_release", "specificity": "hard_numbers_or_filing", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.45, "rationale": "ok"})
+            if role == "audit":
+                return json.dumps({"audit_note": "ok"})
+            return json.dumps({"u": 0.78, "e_pct": 0.90, "needs_audit": False, "rationale": "ok"})
+
+        tc_ok = _mock_trading_client([self.eval_date, self.next_trade_date], equity=50_000.0)
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc_ok,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client(articles),
+            eval_date=self.eval_date,
+            tickers=["MSFT"],
+            config=PolicyConfig(max_positions=1),
+            llm_caller=_build_fake_llm(_buy_llm),
+        )
+        self.assertEqual(result["expired_stale_orders"], 1)
+        self.assertEqual(len(result["pending_orders"]), 1)
+        new_id = result["pending_orders"][0]["order_id"]
+        self.assertNotEqual(new_id, prior_d1_id)
+
+        conn = init_db(self.db_path)
+        try:
+            old_row = conn.execute("SELECT status, detail FROM orders WHERE id = ?", (prior_d1_id,)).fetchone()
+            pending_rows = conn.execute("SELECT id, status FROM orders WHERE status = 'PENDING'").fetchall()
+            self.assertEqual(old_row["status"], "EXPIRED")
+            self.assertIn("superseded", old_row["detail"].lower())
+            self.assertEqual([r["id"] for r in pending_rows], [new_id])
+        finally:
+            conn.close()
+
+    def test_held_position_current_weight_uses_sizing_equity(self):
+        conn = init_db(self.db_path)
+        upsert_position_open(
+            conn,
+            symbol="AAA",
+            entry_date=self.hist_days[-3].isoformat(),
+            shares=50,
+            entry_avg_price=100.0,
+            entry_cost_total=5005.0,
+            days_held=1,
+        )
+        conn.commit()
+        conn.close()
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAA": _make_series_bars(self.hist_days, [100.0] * n),
+        }
+
+        def _hold_llm(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        # Cap mode: alpaca=100k, equity=20k -> sizing_equity=20k -> current_weight = 5000/20000 = 0.25
+        llm_cap = _build_fake_llm(_hold_llm)
+        tc_cap = _mock_trading_client(
+            [self.eval_date, self.next_trade_date],
+            equity=100_000.0,
+            positions=[SimpleNamespace(symbol="AAA", qty="50")],
+        )
+        run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc_cap,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAA"],
+            equity=20_000.0,
+            compound=True,
+            llm_caller=llm_cap,
+        )
+        price_call_cap = next(c for c in llm_cap.calls if c["role"] == "price")
+        self.assertAlmostEqual(price_call_cap["payload"]["current_weight"], 0.25, places=6)
+
+        # No-compound mode: alpaca=10k, equity=25k -> sizing_equity=25k -> current_weight = 5000/25000 = 0.20
+        llm_nc = _build_fake_llm(_hold_llm)
+        tc_nc = _mock_trading_client(
+            [self.eval_date, self.next_trade_date],
+            equity=10_000.0,
+            positions=[SimpleNamespace(symbol="AAA", qty="50")],
+        )
+        run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc_nc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAA"],
+            equity=25_000.0,
+            compound=False,
+            llm_caller=llm_nc,
+        )
+        price_call_nc = next(c for c in llm_nc.calls if c["role"] == "price")
+        self.assertAlmostEqual(price_call_nc["payload"]["current_weight"], 0.20, places=6)
+
+    def test_no_sqlite_write_lock_held_during_llm_evaluation(self):
+        conn = init_db(self.db_path)
+        entry_d = self.hist_days[-3]
+        upsert_position_open(
+            conn,
+            symbol="AAA",
+            entry_date=entry_d.isoformat(),
+            shares=10,
+            entry_avg_price=100.0,
+            entry_cost_total=1001.0,
+            peak_close=100.0,
+            days_held=1,
+        )
+        conn.commit()
+        conn.close()
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "AAA": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [108.0]),
+        }
+        tc = _mock_trading_client(
+            [self.eval_date, self.next_trade_date],
+            equity=50_000.0,
+            positions=[SimpleNamespace(symbol="AAA", qty="10")],
+        )
+
+        lock_probes_ok: list[bool] = []
+
+        def _probe_and_respond(role, payload, calls):
+            probe = sqlite3.connect(self.db_path, timeout=0.2)
+            try:
+                probe.execute("BEGIN IMMEDIATE")
+                probe.execute("UPDATE positions SET days_held = days_held WHERE 0")
+                probe.rollback()
+                lock_probes_ok.append(True)
+            finally:
+                probe.close()
+            if role == "fact":
+                return json.dumps({"q_t": 0.55, "source_role": "original_reporting", "specificity": "named_parties", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.50, "rationale": "ok"})
+            return json.dumps({"u": 0.52, "e_pct": 0.10, "needs_audit": False, "rationale": "hold"})
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=_mock_data_client(bars),
+            news_client=_mock_news_client([]),
+            eval_date=self.eval_date,
+            tickers=["AAA"],
+            llm_caller=_build_fake_llm(_probe_and_respond),
+        )
+        self.assertGreaterEqual(len(lock_probes_ok), 5)
+        self.assertTrue(all(lock_probes_ok))
+        self.assertEqual(result["rows"][0]["action"], "Hold")
+
+        conn = init_db(self.db_path)
+        try:
+            row = conn.execute("SELECT peak_close, days_held, last_card_json FROM positions WHERE symbol = 'AAA'").fetchone()
+            self.assertAlmostEqual(row["peak_close"], 108.0, places=4)
+            self.assertEqual(row["days_held"], 2)
+            self.assertIsNotNone(row["last_card_json"])
+        finally:
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

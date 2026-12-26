@@ -68,7 +68,6 @@ from scripts.log_run import (
     CLIENT_ORDER_PREFIX,
     DEFAULT_DB_PATH,
     close_position,
-    expire_stale_orders,
     fetch_open_positions,
     init_db,
     insert_pending_order,
@@ -501,6 +500,46 @@ def _format_row(
     }
 
 
+def _expire_missed_orders(conn: sqlite3.Connection, eval_date_str: str) -> int:
+    reason = f"Expired: missed target_exec_date (eval_date={eval_date_str})"
+    cur = conn.execute(
+        """
+        UPDATE orders
+        SET status = 'EXPIRED',
+            detail = CASE
+                WHEN detail IS NULL OR detail = '' THEN ?
+                ELSE detail || ' | ' || ?
+            END,
+            updated_at = ?
+        WHERE status = 'PENDING'
+          AND (target_exec_date IS NULL OR target_exec_date <= ?)
+        """,
+        (reason, reason, _now_iso(), eval_date_str),
+    )
+    return int(cur.rowcount)
+
+
+def _expire_superseded_orders(
+    conn: sqlite3.Connection, eval_date_str: str, target_exec_str: str
+) -> int:
+    reason = f"Expired: superseded by re-evaluation on {eval_date_str}"
+    cur = conn.execute(
+        """
+        UPDATE orders
+        SET status = 'EXPIRED',
+            detail = CASE
+                WHEN detail IS NULL OR detail = '' THEN ?
+                ELSE detail || ' | ' || ?
+            END,
+            updated_at = ?
+        WHERE status = 'PENDING'
+          AND target_exec_date = ?
+        """,
+        (reason, reason, _now_iso(), target_exec_str),
+    )
+    return int(cur.rowcount)
+
+
 def _queue_pending_order(
     conn: sqlite3.Connection,
     run_date: str,
@@ -675,21 +714,27 @@ def run_daily_evaluation(
         initial_open_symbols = [
             str(r["symbol"]).strip().upper() for r in fetch_open_positions(conn)
         ]
-        bar_symbols = list(dict.fromkeys([*universe_symbols, *initial_open_symbols]))
-        fetch_syms = [s for s in bar_symbols if s != "SPY"]
-        raw_bars = (
-            fetch_daily_bars_batched(data_client, fetch_syms, bars_start, eff_eval_date, feed)
-            if fetch_syms
-            else {}
-        )
-        norm_bars: dict[str, pd.DataFrame] = {}
-        for sym in bar_symbols:
-            src_df = spy_df if sym == "SPY" else raw_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS))
-            df = _normalize_bar_frame(src_df, max_date=eff_eval_date)
-            if not df.empty:
-                norm_bars[sym] = df
+    finally:
+        conn.close()
 
-        active_open_rows, external_held_symbols, reconciled_closures, recon_warnings = (
+    bar_symbols = list(dict.fromkeys([*universe_symbols, *initial_open_symbols]))
+    fetch_syms = [s for s in bar_symbols if s != "SPY"]
+    raw_bars = (
+        fetch_daily_bars_batched(data_client, fetch_syms, bars_start, eff_eval_date, feed)
+        if fetch_syms
+        else {}
+    )
+    norm_bars: dict[str, pd.DataFrame] = {}
+    for sym in bar_symbols:
+        src_df = spy_df if sym == "SPY" else raw_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS))
+        df = _normalize_bar_frame(src_df, max_date=eff_eval_date)
+        if not df.empty:
+            norm_bars[sym] = df
+
+    # Commit Alpaca ground-truth reconciliations and past/missed order expiry before inference.
+    conn = init_db(db_path)
+    try:
+        active_open_rows_raw, external_held_symbols, reconciled_closures, recon_warnings = (
             reconcile_positions(
                 conn=conn,
                 trading_client=trading_client,
@@ -699,265 +744,281 @@ def run_daily_evaluation(
                 fee_bps=cfg.fee_bps,
             )
         )
-        expired_count = expire_stale_orders(conn, eval_date_str, strict=True)
-        conn.commit()
-
-        active_open_symbols = {str(r["symbol"]).strip().upper() for r in active_open_rows}
-        news_symbols = list(dict.fromkeys([*universe_symbols, *sorted(active_open_symbols)]))
-        window_end_et = datetime(
-            eff_eval_date.year, eff_eval_date.month, eff_eval_date.day, 16, 0, tzinfo=ET_TZ
-        )
-        window_start_et = window_end_et - timedelta(days=3)
-        fresh_start_et = window_end_et - timedelta(days=1)
-        prefetched_news = fetch_bounded_news(
-            news_client,
-            news_symbols,
-            window_start_et,
-            window_end_et,
-            max_news_symbols=max_news_symbols,
-        )
-        bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
-        include_news = mode_key in ("fbpa", "finbert")
-
-        account = trading_client.get_account()
-        alpaca_equity = float(getattr(account, "equity"))
-        if not math.isfinite(alpaca_equity) or alpaca_equity <= 0.0:
-            raise ValueError(f"Invalid Alpaca account equity: {alpaca_equity!r}")
-        if equity is None:
-            sizing_equity = alpaca_equity
-        elif not compound:
-            sizing_equity = float(equity)
-        else:
-            sizing_equity = min(alpaca_equity, float(equity))
-
-        rows: list[dict[str, Any]] = []
-        pending_orders: list[dict[str, Any]] = []
-        pending_sells_count = 0
-        fact_cache: dict[tuple[Any, ...], Any] = {}
-
-        # Step A: Evaluate held FBPA positions first so Sells free slots for new entries.
-        sorted_open = sorted(active_open_rows, key=lambda r: str(r["symbol"]).strip().upper())
-        for pos_row in sorted_open:
-            pos_id = int(pos_row["id"])
-            sym = str(pos_row["symbol"]).strip().upper()
-            shares = int(pos_row["shares"])
-            entry_date = _to_date(pos_row["entry_date"])
-            entry_avg = float(pos_row["entry_avg_price"])
-            pos_df = norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS))
-            close_d, r_1d_pct, r_spy_1d_pct, rvol = _compute_bar_stats(pos_df, spy_df, eff_eval_date)
-            if close_d is None or close_d <= 0.0:
-                close_d = float(pos_row["peak_close"] or entry_avg)
-            prev_peak = float(pos_row["peak_close"]) if pos_row["peak_close"] is not None else entry_avg
-            next_peak = max(prev_peak, close_d)
-            days_held = sum(1 for d in spy_dates if entry_date < d <= eff_eval_date)
-
-            conn.execute(
-                "UPDATE positions SET peak_close = ?, days_held = ?, updated_at = ? WHERE id = ?",
-                (next_peak, days_held, _now_iso(), pos_id),
-            )
-
-            prior_card = _deserialize_decision_card(pos_row["last_card_json"])
-            if prior_card is not None and prior_card.entry_date is None:
-                prior_card = replace(prior_card, entry_date=entry_date)
-            current_weight = (shares * close_d / alpaca_equity) if alpaca_equity > 0.0 else 0.0
-
-            snap = build_causal_snapshot(
-                symbol=sym,
-                as_of_date=eff_eval_date,
-                stock_bars=pos_df,
-                spy_bars=spy_df,
-                raw_news=bounded_news.get(sym, []),
-                prior_card=prior_card,
-                current_weight=current_weight,
-                deidentify=deidentify,
-                include_news=include_news,
-                days_held=days_held,
-            )
-            action, target_weight, card, used_fallback = evaluate_snapshot(
-                snapshot=snap,
-                api_key=deepseek_api_key,
-                model=deepseek_model,
-                mode=mode_key,
-                config=cfg,
-                open_positions=len(sorted_open) - pending_sells_count,
-                llm_caller=llm_caller,
-                finbert_scorer=active_finbert_scorer,
-                fact_cache=fact_cache,
-            )
-            anchored_card = replace(card, entry_date=entry_date, days_held=days_held)
-            conn.execute(
-                "UPDATE positions SET last_card_json = ?, updated_at = ? WHERE id = ?",
-                (_serialize_decision_card(anchored_card), _now_iso(), pos_id),
-            )
-
-            planned_shares = 0
-            order_rank: int | None = None
-            if action == "Sell":
-                exit_reason = _classify_exit_reason(anchored_card, days_held, cfg)
-                pending_sells_count += 1
-                planned_shares = shares
-                order_rank = 0
-                pending_orders.append(
-                    _queue_pending_order(
-                        conn=conn,
-                        run_date=eval_date_str,
-                        target_exec_date=target_exec_str,
-                        symbol=sym,
-                        action="Sell",
-                        side="sell",
-                        planned_shares=shares,
-                        rank=order_rank,
-                        stop_price=None,
-                        stop_loss_pct=float(pos_row["stop_loss_pct"] or 0.0),
-                        stop_atr_mult=float(pos_row["stop_atr_mult"] or 0.0),
-                        trailing_stop=bool(pos_row["trailing_stop"]),
-                        detail=exit_reason,
-                    )
-                )
-            elif action == "TopUp" and close_d > 0.0:
-                target_shares = math.floor((target_weight * sizing_equity) / close_d)
-                shortfall = target_shares - shares
-                if shortfall >= 1:
-                    planned_shares = shortfall
-                    order_rank = len(pending_orders)
-                    pos_stop_pct = float(pos_row["stop_loss_pct"] or 0.0)
-                    pos_stop_atr = float(pos_row["stop_atr_mult"] or 0.0)
-                    pos_trailing = bool(pos_row["trailing_stop"])
-                    ref_px = max(entry_avg, next_peak) if pos_trailing else entry_avg
-                    est_stop = _compute_stop_price(
-                        ref_px, float(pos_row["entry_atr"] or 0.0), pos_stop_pct, pos_stop_atr
-                    )
-                    stop_price = round(est_stop, 2) if est_stop is not None else None
-                    pending_orders.append(
-                        _queue_pending_order(
-                            conn=conn,
-                            run_date=eval_date_str,
-                            target_exec_date=target_exec_str,
-                            symbol=sym,
-                            action="TopUp",
-                            side="buy",
-                            planned_shares=shortfall,
-                            rank=order_rank,
-                            stop_price=stop_price,
-                            stop_loss_pct=pos_stop_pct,
-                            stop_atr_mult=pos_stop_atr,
-                            trailing_stop=pos_trailing,
-                            detail="TopUp anchored to initial entry_date",
-                        )
-                    )
-
-            rows.append(
-                _format_row(
-                    symbol=sym,
-                    role="held",
-                    rank=order_rank,
-                    close_px=close_d,
-                    r_1d_pct=r_1d_pct,
-                    r_spy_1d_pct=r_spy_1d_pct,
-                    rvol=rvol,
-                    r_exc_5d=snap.r_exc_5d,
-                    ar_t=snap.ar_t,
-                    card=anchored_card,
-                    planned_shares=planned_shares,
-                    days_held=days_held,
-                    used_fallback=used_fallback,
-                )
-            )
-
-        # Step B: Evaluate fresh-news unheld candidates (excluding FBPA and external Alpaca holdings).
-        fresh_news = _filter_fresh_news(bounded_news, fresh_start_et)
-        excluded_symbols = active_open_symbols | external_held_symbols
-        ranked_candidates = rank_daily_candidates(
-            day_d=eff_eval_date,
-            bars_by_symbol=norm_bars,
-            spy_bars=spy_df,
-            news_by_symbol=fresh_news,
-            held_symbols=excluded_symbols,
-            max_candidates_per_day=max_candidates_per_day,
-        )
-        projected_open = len(sorted_open) - pending_sells_count
-        candidates_evaluated = 0
-
-        for rank_idx, sym in enumerate(ranked_candidates):
-            cand_df = norm_bars.get(sym)
-            if cand_df is None or cand_df.empty or cand_df["date"].iloc[-1] != eff_eval_date:
-                continue
-            close_d, r_1d_pct, r_spy_1d_pct, rvol = _compute_bar_stats(cand_df, spy_df, eff_eval_date)
-            if close_d is None or close_d <= 0.0:
-                continue
-            candidates_evaluated += 1
-            snap = build_causal_snapshot(
-                symbol=sym,
-                as_of_date=eff_eval_date,
-                stock_bars=cand_df,
-                spy_bars=spy_df,
-                raw_news=bounded_news.get(sym, []),
-                prior_card=None,
-                current_weight=0.0,
-                deidentify=deidentify,
-                include_news=include_news,
-                days_held=0,
-            )
-            action, target_weight, card, used_fallback = evaluate_snapshot(
-                snapshot=snap,
-                api_key=deepseek_api_key,
-                model=deepseek_model,
-                mode=mode_key,
-                config=cfg,
-                open_positions=projected_open,
-                llm_caller=llm_caller,
-                finbert_scorer=active_finbert_scorer,
-                fact_cache=fact_cache,
-            )
-            planned_shares = 0
-            if action == "Buy":
-                qty = math.floor((target_weight * sizing_equity) / close_d)
-                if qty >= 1:
-                    planned_shares = qty
-                    projected_open += 1
-                    order_rank = 100 + rank_idx
-                    entry_atr = _compute_latest_atr(cand_df, _ATR_PERIOD) if stop_atr_mult > 0.0 else 0.0
-                    est_stop = _compute_stop_price(close_d, entry_atr, stop_loss_pct, stop_atr_mult)
-                    stop_price = round(est_stop, 2) if est_stop is not None else None
-                    pending_orders.append(
-                        _queue_pending_order(
-                            conn=conn,
-                            run_date=eval_date_str,
-                            target_exec_date=target_exec_str,
-                            symbol=sym,
-                            action="Buy",
-                            side="buy",
-                            planned_shares=qty,
-                            rank=order_rank,
-                            stop_price=stop_price,
-                            stop_loss_pct=stop_loss_pct,
-                            stop_atr_mult=stop_atr_mult,
-                            trailing_stop=trailing_stop,
-                            detail=f"Rank {rank_idx + 1} candidate",
-                        )
-                    )
-
-            rows.append(
-                _format_row(
-                    symbol=sym,
-                    role="candidate",
-                    rank=100 + rank_idx,
-                    close_px=close_d,
-                    r_1d_pct=r_1d_pct,
-                    r_spy_1d_pct=r_spy_1d_pct,
-                    rvol=rvol,
-                    r_exc_5d=snap.r_exc_5d,
-                    ar_t=snap.ar_t,
-                    card=card,
-                    planned_shares=planned_shares,
-                    days_held=0,
-                    used_fallback=used_fallback,
-                )
-            )
-
+        active_open_rows = [dict(r) for r in active_open_rows_raw]
+        stale_expired = _expire_missed_orders(conn, eval_date_str)
         conn.commit()
     finally:
         conn.close()
+
+    active_open_symbols = {str(r["symbol"]).strip().upper() for r in active_open_rows}
+    news_symbols = list(dict.fromkeys([*universe_symbols, *sorted(active_open_symbols)]))
+    window_end_et = datetime(
+        eff_eval_date.year, eff_eval_date.month, eff_eval_date.day, 16, 0, tzinfo=ET_TZ
+    )
+    window_start_et = window_end_et - timedelta(days=3)
+    fresh_start_et = window_end_et - timedelta(days=1)
+    prefetched_news = fetch_bounded_news(
+        news_client,
+        news_symbols,
+        window_start_et,
+        window_end_et,
+        max_news_symbols=max_news_symbols,
+    )
+    bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
+    include_news = mode_key in ("fbpa", "finbert")
+
+    account = trading_client.get_account()
+    alpaca_equity = float(getattr(account, "equity"))
+    if not math.isfinite(alpaca_equity) or alpaca_equity <= 0.0:
+        raise ValueError(f"Invalid Alpaca account equity: {alpaca_equity!r}")
+    if equity is None:
+        sizing_equity = alpaca_equity
+    elif not compound:
+        sizing_equity = float(equity)
+    else:
+        sizing_equity = min(alpaca_equity, float(equity))
+
+    rows: list[dict[str, Any]] = []
+    position_updates: list[tuple[float, int, str, int]] = []
+    pending_order_specs: list[dict[str, Any]] = []
+    pending_sells_count = 0
+    fact_cache: dict[tuple[Any, ...], Any] = {}
+
+    # Step A: Evaluate held FBPA positions first so Sells free slots for new entries.
+    # All DB writes are buffered in memory so no SQLite write lock is held across LLM/network calls.
+    sorted_open = sorted(active_open_rows, key=lambda r: str(r["symbol"]).strip().upper())
+    for pos_row in sorted_open:
+        pos_id = int(pos_row["id"])
+        sym = str(pos_row["symbol"]).strip().upper()
+        shares = int(pos_row["shares"])
+        entry_date = _to_date(pos_row["entry_date"])
+        entry_avg = float(pos_row["entry_avg_price"])
+        pos_df = norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS))
+        close_d, r_1d_pct, r_spy_1d_pct, rvol = _compute_bar_stats(pos_df, spy_df, eff_eval_date)
+        if close_d is None or close_d <= 0.0:
+            close_d = float(pos_row["peak_close"] or entry_avg)
+        prev_peak = float(pos_row["peak_close"]) if pos_row["peak_close"] is not None else entry_avg
+        next_peak = max(prev_peak, close_d)
+        days_held = sum(1 for d in spy_dates if entry_date < d <= eff_eval_date)
+
+        prior_card = _deserialize_decision_card(pos_row["last_card_json"])
+        if prior_card is not None and prior_card.entry_date is None:
+            prior_card = replace(prior_card, entry_date=entry_date)
+        current_weight = (shares * close_d / sizing_equity) if sizing_equity > 0.0 else 0.0
+
+        snap = build_causal_snapshot(
+            symbol=sym,
+            as_of_date=eff_eval_date,
+            stock_bars=pos_df,
+            spy_bars=spy_df,
+            raw_news=bounded_news.get(sym, []),
+            prior_card=prior_card,
+            current_weight=current_weight,
+            deidentify=deidentify,
+            include_news=include_news,
+            days_held=days_held,
+        )
+        action, target_weight, card, used_fallback = evaluate_snapshot(
+            snapshot=snap,
+            api_key=deepseek_api_key,
+            model=deepseek_model,
+            mode=mode_key,
+            config=cfg,
+            open_positions=len(sorted_open) - pending_sells_count,
+            llm_caller=llm_caller,
+            finbert_scorer=active_finbert_scorer,
+            fact_cache=fact_cache,
+        )
+        anchored_card = replace(card, entry_date=entry_date, days_held=days_held)
+        position_updates.append(
+            (next_peak, days_held, _serialize_decision_card(anchored_card), pos_id)
+        )
+
+        planned_shares = 0
+        order_rank: int | None = None
+        if action == "Sell":
+            exit_reason = _classify_exit_reason(anchored_card, days_held, cfg)
+            pending_sells_count += 1
+            planned_shares = shares
+            order_rank = 0
+            pending_order_specs.append(
+                {
+                    "symbol": sym,
+                    "action": "Sell",
+                    "side": "sell",
+                    "planned_shares": shares,
+                    "rank": order_rank,
+                    "stop_price": None,
+                    "stop_loss_pct": float(pos_row["stop_loss_pct"] or 0.0),
+                    "stop_atr_mult": float(pos_row["stop_atr_mult"] or 0.0),
+                    "trailing_stop": bool(pos_row["trailing_stop"]),
+                    "detail": exit_reason,
+                }
+            )
+        elif action == "TopUp" and close_d > 0.0:
+            target_shares = math.floor((target_weight * sizing_equity) / close_d)
+            shortfall = target_shares - shares
+            if shortfall >= 1:
+                planned_shares = shortfall
+                order_rank = len(pending_order_specs)
+                pos_stop_pct = float(pos_row["stop_loss_pct"] or 0.0)
+                pos_stop_atr = float(pos_row["stop_atr_mult"] or 0.0)
+                pos_trailing = bool(pos_row["trailing_stop"])
+                ref_px = max(entry_avg, next_peak) if pos_trailing else entry_avg
+                est_stop = _compute_stop_price(
+                    ref_px, float(pos_row["entry_atr"] or 0.0), pos_stop_pct, pos_stop_atr
+                )
+                stop_price = round(est_stop, 2) if est_stop is not None else None
+                pending_order_specs.append(
+                    {
+                        "symbol": sym,
+                        "action": "TopUp",
+                        "side": "buy",
+                        "planned_shares": shortfall,
+                        "rank": order_rank,
+                        "stop_price": stop_price,
+                        "stop_loss_pct": pos_stop_pct,
+                        "stop_atr_mult": pos_stop_atr,
+                        "trailing_stop": pos_trailing,
+                        "detail": "TopUp anchored to initial entry_date",
+                    }
+                )
+
+        rows.append(
+            _format_row(
+                symbol=sym,
+                role="held",
+                rank=order_rank,
+                close_px=close_d,
+                r_1d_pct=r_1d_pct,
+                r_spy_1d_pct=r_spy_1d_pct,
+                rvol=rvol,
+                r_exc_5d=snap.r_exc_5d,
+                ar_t=snap.ar_t,
+                card=anchored_card,
+                planned_shares=planned_shares,
+                days_held=days_held,
+                used_fallback=used_fallback,
+            )
+        )
+
+    # Step B: Evaluate fresh-news unheld candidates (excluding FBPA and external Alpaca holdings).
+    fresh_news = _filter_fresh_news(bounded_news, fresh_start_et)
+    excluded_symbols = active_open_symbols | external_held_symbols
+    ranked_candidates = rank_daily_candidates(
+        day_d=eff_eval_date,
+        bars_by_symbol=norm_bars,
+        spy_bars=spy_df,
+        news_by_symbol=fresh_news,
+        held_symbols=excluded_symbols,
+        max_candidates_per_day=max_candidates_per_day,
+    )
+    projected_open = len(sorted_open) - pending_sells_count
+    candidates_evaluated = 0
+
+    for rank_idx, sym in enumerate(ranked_candidates):
+        cand_df = norm_bars.get(sym)
+        if cand_df is None or cand_df.empty or cand_df["date"].iloc[-1] != eff_eval_date:
+            continue
+        close_d, r_1d_pct, r_spy_1d_pct, rvol = _compute_bar_stats(cand_df, spy_df, eff_eval_date)
+        if close_d is None or close_d <= 0.0:
+            continue
+        candidates_evaluated += 1
+        snap = build_causal_snapshot(
+            symbol=sym,
+            as_of_date=eff_eval_date,
+            stock_bars=cand_df,
+            spy_bars=spy_df,
+            raw_news=bounded_news.get(sym, []),
+            prior_card=None,
+            current_weight=0.0,
+            deidentify=deidentify,
+            include_news=include_news,
+            days_held=0,
+        )
+        action, target_weight, card, used_fallback = evaluate_snapshot(
+            snapshot=snap,
+            api_key=deepseek_api_key,
+            model=deepseek_model,
+            mode=mode_key,
+            config=cfg,
+            open_positions=projected_open,
+            llm_caller=llm_caller,
+            finbert_scorer=active_finbert_scorer,
+            fact_cache=fact_cache,
+        )
+        planned_shares = 0
+        if action == "Buy":
+            qty = math.floor((target_weight * sizing_equity) / close_d)
+            if qty >= 1:
+                planned_shares = qty
+                projected_open += 1
+                order_rank = 100 + rank_idx
+                entry_atr = _compute_latest_atr(cand_df, _ATR_PERIOD) if stop_atr_mult > 0.0 else 0.0
+                est_stop = _compute_stop_price(close_d, entry_atr, stop_loss_pct, stop_atr_mult)
+                stop_price = round(est_stop, 2) if est_stop is not None else None
+                pending_order_specs.append(
+                    {
+                        "symbol": sym,
+                        "action": "Buy",
+                        "side": "buy",
+                        "planned_shares": qty,
+                        "rank": order_rank,
+                        "stop_price": stop_price,
+                        "stop_loss_pct": stop_loss_pct,
+                        "stop_atr_mult": stop_atr_mult,
+                        "trailing_stop": trailing_stop,
+                        "detail": f"Rank {rank_idx + 1} candidate",
+                    }
+                )
+
+        rows.append(
+            _format_row(
+                symbol=sym,
+                role="candidate",
+                rank=100 + rank_idx,
+                close_px=close_d,
+                r_1d_pct=r_1d_pct,
+                r_spy_1d_pct=r_spy_1d_pct,
+                rvol=rvol,
+                r_exc_5d=snap.r_exc_5d,
+                ar_t=snap.ar_t,
+                card=card,
+                planned_shares=planned_shares,
+                days_held=0,
+                used_fallback=used_fallback,
+            )
+        )
+
+    # Commit position updates, superseded D+1 order expiry, and new PENDING orders atomically.
+    pending_orders: list[dict[str, Any]] = []
+    conn = init_db(db_path)
+    try:
+        now_iso = _now_iso()
+        for next_peak, days_held, card_json, pos_id in position_updates:
+            conn.execute(
+                """
+                UPDATE positions
+                SET peak_close = ?, days_held = ?, last_card_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_peak, days_held, card_json, now_iso, pos_id),
+            )
+        replaced_expired = _expire_superseded_orders(conn, eval_date_str, target_exec_str)
+        for spec in pending_order_specs:
+            pending_orders.append(
+                _queue_pending_order(
+                    conn=conn,
+                    run_date=eval_date_str,
+                    target_exec_date=target_exec_str,
+                    **spec,
+                )
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    expired_count = stale_expired + replaced_expired
 
     summary = (
         f"Evaluated {len(sorted_open)} held and {candidates_evaluated} candidate(s) "
