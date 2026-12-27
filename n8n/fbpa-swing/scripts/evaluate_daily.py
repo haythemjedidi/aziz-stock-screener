@@ -1427,7 +1427,18 @@ def run_daily_evaluation(
             hf_llm_caller=active_hf_llm_caller,
             hf_llm_model=hf_llm_model,
         )
-        anchored_card = replace(card, entry_date=entry_date, days_held=days_held)
+        if action == "TopUp" and entry_avg > 0.0 and close_d < entry_avg:
+            action = "Hold"
+            target_weight = current_weight
+            anchored_card = replace(
+                card,
+                entry_date=entry_date,
+                days_held=days_held,
+                action="Hold",
+                target_weight=current_weight,
+            )
+        else:
+            anchored_card = replace(card, entry_date=entry_date, days_held=days_held)
         position_updates.append(
             (next_peak, days_held, _serialize_decision_card(anchored_card), pos_id)
         )

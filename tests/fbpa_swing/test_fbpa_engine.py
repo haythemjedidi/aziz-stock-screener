@@ -235,6 +235,11 @@ class TestFbpaEngine(unittest.TestCase):
         self.assertEqual(act, "Hold")
         self.assertAlmostEqual(w, 0.16, places=4)
 
+        # Negative 5d excess momentum blocks TopUp even when qualifying for high tier -> Hold
+        act, w, _ = decide_action(0.65, 0.40, 0.25, -0.02, 0.16, 1, 5, cfg)
+        self.assertEqual(act, "Hold")
+        self.assertAlmostEqual(w, 0.16, places=4)
+
     def test_evaluate_snapshot_no_news_skips_fact_layer_and_malformed_llm_falls_back(self):
         stock_bars = _make_bars(22, 100.0)
         spy_bars = _make_bars(22, 500.0)

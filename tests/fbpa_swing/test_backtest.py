@@ -561,6 +561,69 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertEqual(report["episodes"]["exit_reasons"]["window_end"], 1)
         json.dumps(report, allow_nan=False)
 
+    def test_run_backtest_blocks_topup_when_position_is_underwater(self):
+        hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=4)]
+        all_days = hist_days + eval_days
+
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        spy_df["open"] = 100.0
+        # Enters D1 open at 110.0, drops to 105.0 on D1 close (still >= 100 hist so r_exc_5d > 0, but underwater vs 110!)
+        aaa_closes = [100.0] * len(hist_days) + [105.0, 105.0, 105.0, 105.0]
+        aaa_opens = [100.0] * len(hist_days) + [100.0, 110.0, 105.0, 105.0]
+        aaa_df = _make_daily_df(all_days, aaa_closes)
+        aaa_df["open"] = aaa_opens
+
+        mock_nc = _make_news_client(
+            {
+                eval_days[0]: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA launches new line",
+                        summary="Official release.",
+                        created_at=datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ],
+            }
+        )
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            payload = json.loads(user_payload)
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.70,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Strong catalyst"],
+                    "rationale": "Verified",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.50, "rationale": "Neutral"})
+            if "Portfolio Manager" in system_prompt:
+                cur_w = float(payload.get("current_weight", 0.0))
+                u_val = 0.65 if cur_w > 0.0 else 0.545
+                return json.dumps({"u": u_val, "e_pct": 0.60, "needs_audit": False, "rationale": "Conviction"})
+            return json.dumps({"audit_note": "Consistent"})
+
+        cfg = PolicyConfig(horizon=5, max_positions=1, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        report = run_backtest(
+            symbols=["AAA"],
+            trading_days=eval_days,
+            bars_by_symbol={"AAA": aaa_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            compound=True,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=fake_llm,
+        )
+        self.assertEqual(report["episodes"]["top_ups_count"], 0)
+        self.assertEqual(len(report["trades"]), 1)
+        self.assertEqual(report["trades"][0]["shares"], 761)
+
     def test_run_backtest_gap_up_clamps_shares_without_negative_cash(self):
         hist_days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
         eval_days = [d.date() for d in pd.bdate_range("2026-06-01", periods=3)]

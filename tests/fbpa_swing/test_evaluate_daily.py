@@ -611,6 +611,83 @@ class TestEvaluateDaily(unittest.TestCase):
         self.assertTrue(result["telegram_text"].isascii())
         self.assertTrue(result["summary"].isascii())
 
+    def test_underwater_held_position_blocks_topup_to_hold(self):
+        conn = init_db(self.db_path)
+        entry_d = self.hist_days[-1]
+        prior_card = json.dumps(
+            {
+                "symbol": "BBB",
+                "as_of_date": entry_d.isoformat(),
+                "entry_date": entry_d.isoformat(),
+                "days_held": 0,
+                "q_t": 0.75,
+                "p_mkt_t": 0.50,
+                "delta_misprice": 0.25,
+                "u_tilde": 0.54,
+                "e_hat": 0.45,
+                "target_weight": 0.40,
+                "action": "Buy",
+                "rationale": "Initial entry",
+            }
+        )
+        upsert_position_open(
+            conn,
+            symbol="BBB",
+            entry_date=entry_d.isoformat(),
+            shares=20,
+            entry_avg_price=110.0,
+            entry_cost_total=2202.0,
+            peak_close=110.0,
+            stop_loss_pct=15.0,
+            trailing_stop=False,
+            days_held=0,
+            last_card_json=prior_card,
+        )
+        conn.commit()
+        conn.close()
+
+        target_d = date(2026, 6, 12)
+        tc = _mock_trading_client(
+            calendar_dates=[self.eval_date, target_d],
+            equity=40_000.0,
+            positions=[SimpleNamespace(symbol="BBB", qty="20")],
+            orders=[],
+        )
+        n = len(self.hist_days)
+        # Close 105.0 is above 5d-ago 100.0 (r_exc_5d > 0) but below entry_avg_price=110.0 (underwater).
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "BBB": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [105.0]),
+        }
+        dc = _mock_data_client(bars)
+        nc = _mock_news_client([])
+
+        def _respond(role, payload, calls):
+            if role == "fact":
+                return json.dumps({"q_t": 0.85, "source_role": "official_release", "specificity": "hard_numbers_or_filing", "claims": [], "rationale": "ok"})
+            if role == "price":
+                return json.dumps({"p_mkt": 0.45, "rationale": "price"})
+            if role == "audit":
+                return json.dumps({"audit_note": "ok"})
+            return json.dumps({"u": 0.75, "e_pct": 0.90, "needs_audit": False, "rationale": "high"})
+
+        result = run_daily_evaluation(
+            db_path=self.db_path,
+            trading_client=tc,
+            data_client=dc,
+            news_client=nc,
+            eval_date=self.eval_date,
+            tickers=["BBB"],
+            mode="fbpa",
+            feed=DataFeed.IEX,
+            config=PolicyConfig(max_positions=2, fee_bps=10.0),
+            equity=None,
+            stop_loss_pct=15.0,
+            llm_caller=_build_fake_llm(_respond),
+        )
+        self.assertEqual(result["pending_orders"], [])
+        self.assertEqual(result["rows"][0]["action"], "Hold")
+
     def test_equity_cap_and_no_compound_sizing(self):
         n = len(self.hist_days)
         bars = {

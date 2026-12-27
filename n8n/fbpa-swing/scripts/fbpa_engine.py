@@ -1005,7 +1005,7 @@ def decide_action(
     target_weight = tier_mult * slot_cap
 
     if is_holding:
-        if passes_entry and target_weight > current_weight + _WEIGHT_EPS:
+        if passes_entry and r_exc_5d >= 0.0 and target_weight > current_weight + _WEIGHT_EPS:
             return "TopUp", target_weight, u_tilde
         return "Hold", current_weight, u_tilde
 

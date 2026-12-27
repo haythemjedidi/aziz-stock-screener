@@ -1231,20 +1231,30 @@ def run_backtest(
                     )
                 )
             elif action == "TopUp" and close_px > 0.0:
-                target_shares = math.floor((target_weight * sizing_equity) / close_px)
-                shortfall = target_shares - pos.shares
-                if shortfall >= 1:
-                    next_orders.append(
-                        _PendingOrder(
-                            symbol=sym,
-                            action="TopUp",
-                            planned_shares=shortfall,
-                            rank=len(next_orders),
-                            card=card,
-                        )
+                entry_avg = (pos.entry_notional_total / pos.shares) if pos.shares > 0 else 0.0
+                if entry_avg > 0.0 and close_px < entry_avg:
+                    pos.card = replace(
+                        card,
+                        entry_date=pos.entry_date,
+                        days_held=days_held,
+                        action="Hold",
+                        target_weight=current_weight,
                     )
                 else:
-                    pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
+                    target_shares = math.floor((target_weight * sizing_equity) / close_px)
+                    shortfall = target_shares - pos.shares
+                    if shortfall >= 1:
+                        next_orders.append(
+                            _PendingOrder(
+                                symbol=sym,
+                                action="TopUp",
+                                planned_shares=shortfall,
+                                rank=len(next_orders),
+                                card=card,
+                            )
+                        )
+                    else:
+                        pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
             else:
                 pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
 
