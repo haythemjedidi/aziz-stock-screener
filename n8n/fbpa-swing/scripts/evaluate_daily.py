@@ -55,14 +55,17 @@ from scripts.backtest import (
 )
 from scripts.fbpa_engine import (
     DEFAULT_FINBERT_MODEL,
+    DEFAULT_HF_LLM_MODEL,
     ET_TZ,
     DecisionCard,
     FinbertScorer,
     LLMCaller,
     PolicyConfig,
+    _parse_finbert_model_names,
     build_causal_snapshot,
     evaluate_snapshot,
     load_finbert_scorer,
+    load_hf_llm_caller,
 )
 from scripts.log_run import (
     CLIENT_ORDER_PREFIX,
@@ -76,7 +79,7 @@ from scripts.log_run import (
 from scripts.universe import resolve_universe
 
 DEFAULT_STOP_LOSS_PCT = 15.0
-_VALID_MODES = frozenset({"fbpa", "no-news", "finbert"})
+_VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "hybrid"})
 _CALENDAR_LOOKAHEAD_DAYS = 10
 _STOP_TICK_BUFFER = 0.01
 _TERMINAL_UNFILLED_STATUSES = frozenset(
@@ -994,11 +997,12 @@ def _validate_policy_params(
     max_candidates_per_day: int,
     max_news_symbols: int,
     finbert_model: str,
+    hf_llm_model: str = DEFAULT_HF_LLM_MODEL,
 ) -> str:
     mode_key = str(mode).strip().lower()
     if mode_key not in _VALID_MODES:
         raise ValueError(
-            f"Unsupported mode '{mode}'. Expected one of 'fbpa', 'no-news', or 'finbert'."
+            f"Unsupported mode '{mode}'. Expected one of 'fbpa', 'no-news', 'finbert', or 'hybrid'."
         )
     if not compound and equity is None:
         raise ValueError("--no-compound requires an explicit --equity > 0.")
@@ -1022,8 +1026,9 @@ def _validate_policy_params(
         raise ValueError("max_candidates_per_day must be >= 1.")
     if max_news_symbols < 1:
         raise ValueError("max_news_symbols must be >= 1.")
-    if not isinstance(finbert_model, str) or not finbert_model.strip():
-        raise ValueError("finbert_model must be a non-empty string.")
+    _parse_finbert_model_names(finbert_model)
+    if not isinstance(hf_llm_model, str) or not hf_llm_model.strip():
+        raise ValueError("hf_llm_model must be a non-empty string.")
     return mode_key
 
 
@@ -1223,9 +1228,12 @@ def run_daily_evaluation(
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL,
     finbert_model: str = DEFAULT_FINBERT_MODEL,
     finbert_device: str = "auto",
+    hf_llm_model: str = DEFAULT_HF_LLM_MODEL,
+    hf_llm_device: str = "auto",
     fee_bps: float = DEFAULT_FEE_BPS,
     llm_caller: LLMCaller | None = None,
     finbert_scorer: FinbertScorer | None = None,
+    hf_llm_caller: LLMCaller | None = None,
 ) -> dict[str, Any]:
     """Run Pass 1 post-close evaluation, reconcile positions, and queue PENDING orders."""
     cfg = config if config is not None else PolicyConfig(fee_bps=fee_bps)
@@ -1240,6 +1248,7 @@ def run_daily_evaluation(
         max_candidates_per_day=max_candidates_per_day,
         max_news_symbols=max_news_symbols,
         finbert_model=finbert_model,
+        hf_llm_model=hf_llm_model,
     )
     eff_eval_date = _to_date(eval_date) if eval_date is not None else datetime.now(ET_TZ).date()
     eval_date_str = eff_eval_date.isoformat()
@@ -1263,11 +1272,19 @@ def run_daily_evaluation(
         raise ValueError("DEEPSEEK_API_KEY is required for --mode fbpa and --mode no-news.")
 
     active_finbert_scorer: FinbertScorer | None = None
-    if mode_key == "finbert":
+    if mode_key in ("finbert", "hybrid"):
         active_finbert_scorer = (
             finbert_scorer
             if finbert_scorer is not None
             else load_finbert_scorer(finbert_model, finbert_device)
+        )
+
+    active_hf_llm_caller: LLMCaller | None = None
+    if mode_key == "hybrid":
+        active_hf_llm_caller = (
+            hf_llm_caller
+            if hf_llm_caller is not None
+            else load_hf_llm_caller(hf_llm_model, hf_llm_device)
         )
 
     spy_dates = sorted({d for d in spy_df["date"].tolist() if d <= eff_eval_date})
@@ -1344,7 +1361,7 @@ def run_daily_evaluation(
         max_news_symbols=max_news_symbols,
     )
     bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
-    include_news = mode_key in ("fbpa", "finbert")
+    include_news = mode_key in ("fbpa", "finbert", "hybrid")
 
     account = trading_client.get_account()
     alpaca_equity = float(getattr(account, "equity"))
@@ -1400,13 +1417,15 @@ def run_daily_evaluation(
         action, target_weight, card, used_fallback = evaluate_snapshot(
             snapshot=snap,
             api_key=deepseek_api_key,
-            model=deepseek_model,
+            model=finbert_model if mode_key in ("finbert", "hybrid") else deepseek_model,
             mode=mode_key,
             config=cfg,
             open_positions=len(sorted_open) - pending_sells_count,
             llm_caller=llm_caller,
             finbert_scorer=active_finbert_scorer,
             fact_cache=fact_cache,
+            hf_llm_caller=active_hf_llm_caller,
+            hf_llm_model=hf_llm_model,
         )
         anchored_card = replace(card, entry_date=entry_date, days_held=days_held)
         position_updates.append(
@@ -1518,13 +1537,15 @@ def run_daily_evaluation(
         action, target_weight, card, used_fallback = evaluate_snapshot(
             snapshot=snap,
             api_key=deepseek_api_key,
-            model=deepseek_model,
+            model=finbert_model if mode_key in ("finbert", "hybrid") else deepseek_model,
             mode=mode_key,
             config=cfg,
             open_positions=projected_open,
             llm_caller=llm_caller,
             finbert_scorer=active_finbert_scorer,
             fact_cache=fact_cache,
+            hf_llm_caller=active_hf_llm_caller,
+            hf_llm_model=hf_llm_model,
         )
         planned_shares = 0
         if action == "Buy":
@@ -1650,7 +1671,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--universe-file", default=None, help="Optional CSV file for universe constituents.")
     parser.add_argument(
         "--mode",
-        choices=("fbpa", "no-news", "finbert"),
+        choices=("fbpa", "no-news", "finbert", "hybrid"),
         default="fbpa",
         help="Evaluation mode.",
     )
@@ -1687,12 +1708,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--deidentify", action="store_true", help="Mask ticker symbols in news text.")
     parser.add_argument("--deepseek-model", default=DEFAULT_DEEPSEEK_MODEL, help="DeepSeek model ID.")
-    parser.add_argument("--finbert-model", default=DEFAULT_FINBERT_MODEL, help="FinBERT model ID.")
+    parser.add_argument("--finbert-model", default=DEFAULT_FINBERT_MODEL, help="FinBERT model ID(s), comma-separated.")
     parser.add_argument(
         "--finbert-device",
         choices=("auto", "cpu", "cuda", "mps"),
         default="auto",
         help="Device for local FinBERT inference.",
+    )
+    parser.add_argument("--hf-llm-model", default=DEFAULT_HF_LLM_MODEL, help="HuggingFace causal instruct model ID for --mode hybrid.")
+    parser.add_argument(
+        "--hf-llm-device",
+        choices=("auto", "cpu", "cuda", "mps"),
+        default="auto",
+        help="Device for local HuggingFace LLM inference in --mode hybrid.",
     )
     parser.add_argument("--date", type=date.fromisoformat, default=None, help="Evaluation date (YYYY-MM-DD ET).")
     parser.add_argument(
@@ -1727,6 +1755,7 @@ def validate_args(args: argparse.Namespace) -> None:
         max_candidates_per_day=args.max_candidates_per_day,
         max_news_symbols=args.max_news_symbols,
         finbert_model=args.finbert_model,
+        hf_llm_model=args.hf_llm_model,
     )
 
 
@@ -1781,6 +1810,8 @@ def main(argv: list[str] | None = None) -> int:
             deepseek_model=args.deepseek_model,
             finbert_model=args.finbert_model,
             finbert_device=args.finbert_device,
+            hf_llm_model=args.hf_llm_model,
+            hf_llm_device=args.hf_llm_device,
             fee_bps=args.fee_bps,
         )
     except ValueError as exc:

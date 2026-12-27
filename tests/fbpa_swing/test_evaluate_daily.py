@@ -1547,6 +1547,79 @@ class TestEvaluateDaily(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_hybrid_mode_evaluates_without_deepseek_key_and_forwards_hf_llm_flags(self):
+        from scripts.evaluate_daily import build_arg_parser, main, validate_args
+
+        args = build_arg_parser().parse_args(
+            [
+                "NVDA",
+                "--mode",
+                "hybrid",
+                "--hf-llm-model",
+                "Qwen/Qwen2.5-3B-Instruct",
+                "--hf-llm-device",
+                "cpu",
+            ]
+        )
+        validate_args(args)
+
+        n = len(self.hist_days)
+        bars = {
+            "SPY": _make_series_bars(self.hist_days, [500.0] * n),
+            "NVDA": _make_series_bars(self.hist_days, [100.0] * (n - 1) + [106.0]),
+        }
+        news_item = SimpleNamespace(
+            symbols=["NVDA"],
+            headline="NVDA announces $500M guidance raise",
+            summary="Official filing.",
+            created_at=datetime(2026, 6, 10, 14, 0, tzinfo=timezone.utc),
+            source="prnewswire",
+        )
+        tc = _mock_trading_client(calendar_dates=[self.eval_date, self.next_trade_date], equity=50_000.0)
+        hf_calls: list[str] = []
+
+        def fake_hf_caller(system_prompt, user_payload, model, temperature, api_key):
+            hf_calls.append(model)
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.40, "rationale": "Unpriced"})
+            return json.dumps({"u": 0.65, "e_pct": 0.75, "needs_audit": False, "rationale": "Buy"})
+
+        with patch("scripts.fbpa_engine.call_deepseek_json", side_effect=AssertionError("DeepSeek must not be called")):
+            result = run_daily_evaluation(
+                db_path=self.db_path,
+                trading_client=tc,
+                data_client=_mock_data_client(bars),
+                news_client=_mock_news_client([news_item]),
+                eval_date=self.eval_date,
+                tickers=["NVDA"],
+                mode="hybrid",
+                finbert_scorer=lambda texts: [{"positive": 0.90, "negative": 0.05, "neutral": 0.05} for _ in texts],
+                hf_llm_caller=fake_hf_caller,
+                hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+                hf_llm_device="cpu",
+            )
+
+        self.assertEqual(result["mode"], "hybrid")
+        self.assertTrue(result["has_pending_orders"])
+        self.assertEqual(result["pending_orders"][0]["action"], "Buy")
+        self.assertEqual(result["pending_orders"][0]["symbol"], "NVDA")
+        self.assertTrue(hf_calls)
+        self.assertTrue(all(m == "Qwen/Qwen2.5-3B-Instruct" for m in hf_calls))
+
+        # CLI main() forwards --hf-llm-model and --hf-llm-device without DEEPSEEK_API_KEY
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=True),
+            patch("scripts.evaluate_daily.TradingClient"),
+            patch("scripts.evaluate_daily.StockHistoricalDataClient"),
+            patch("scripts.evaluate_daily.NewsClient"),
+            patch("scripts.evaluate_daily.run_daily_evaluation", return_value={"skipped": True, "telegram_text": "skip"}) as mock_eval,
+        ):
+            rc = main(["NVDA", "--mode", "hybrid", "--hf-llm-model", "Qwen/Qwen2.5-3B-Instruct", "--hf-llm-device", "cpu", "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_eval.call_args.kwargs["mode"], "hybrid")
+        self.assertEqual(mock_eval.call_args.kwargs["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
+        self.assertEqual(mock_eval.call_args.kwargs["hf_llm_device"], "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

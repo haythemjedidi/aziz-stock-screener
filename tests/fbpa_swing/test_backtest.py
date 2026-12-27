@@ -1516,3 +1516,122 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertEqual(tr_trail["exit_date"], eval_days[2].isoformat())
         self.assertAlmostEqual(tr_trail["exit_price"], 107.0, places=6)
         self.assertGreater(tr_trail["net_pnl"], 0.0)
+
+    def test_run_backtest_and_cli_hybrid_mode_without_deepseek_key(self):
+        hist_days = list(pd.bdate_range("2026-05-01", periods=21).date)
+        eval_days = list(pd.bdate_range("2026-06-01", periods=4).date)
+        all_days = hist_days + eval_days
+        spy_df = _make_daily_df(all_days, [100.0] * len(all_days))
+        aaa_df = _make_daily_df(all_days, [100.0] * len(hist_days) + [104.0, 106.0, 108.0, 109.0])
+        d0 = eval_days[0]
+        mock_nc = _make_news_client(
+            {
+                d0: [
+                    SimpleNamespace(
+                        symbols=["AAA"],
+                        headline="AAA raises guidance by $100M",
+                        summary="Official release.",
+                        created_at=datetime(d0.year, d0.month, d0.day, 12, 0, tzinfo=ET_TZ),
+                        source="prnewswire",
+                    )
+                ]
+            }
+        )
+
+        # Fail-fast validation: rejects empty --hf-llm-model and empty finbert segment without DEEPSEEK_API_KEY
+        args_bad_hf = build_arg_parser().parse_args(
+            ["AAA", "--start", "2026-06-01", "--end", "2026-06-04", "--mode", "hybrid", "--hf-llm-model", "   "]
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                validate_args(args_bad_hf)
+
+        args_bad_fb = build_arg_parser().parse_args(
+            ["AAA", "--start", "2026-06-01", "--end", "2026-06-04", "--mode", "hybrid", "--finbert-model", "ProsusAI/finbert,"]
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ValueError):
+                validate_args(args_bad_fb)
+
+        args_ok = build_arg_parser().parse_args(
+            [
+                "AAA",
+                "--start",
+                "2026-06-01",
+                "--end",
+                "2026-06-04",
+                "--mode",
+                "hybrid",
+                "--hf-llm-model",
+                "Qwen/Qwen2.5-3B-Instruct",
+                "--hf-llm-device",
+                "cpu",
+            ]
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            validate_args(args_ok)
+
+        seen_hf_calls: list[tuple[str, str]] = []
+
+        def fake_hf_caller(system_prompt, user_payload, model, temperature, api_key):
+            seen_hf_calls.append((system_prompt, model))
+            if "Market Strategist" in system_prompt:
+                self.assertNotIn("raises guidance", user_payload)
+                return json.dumps({"p_mkt": 0.40, "rationale": "Unpriced"})
+            return json.dumps({"u": 0.65, "e_pct": 0.75, "needs_audit": False, "rationale": "Buy edge"})
+
+        with patch("scripts.fbpa_engine.call_deepseek_json", side_effect=AssertionError("DeepSeek must not be called")):
+            report = run_backtest(
+                symbols=["AAA"],
+                trading_days=eval_days,
+                bars_by_symbol={"AAA": aaa_df},
+                spy_bars=spy_df,
+                config=PolicyConfig(horizon=5, max_positions=1, fee_bps=10.0, k_samples=1),
+                mode="hybrid",
+                starting_equity=100_000.0,
+                news_client=mock_nc,
+                finbert_scorer=lambda texts: [{"positive": 0.90, "negative": 0.05, "neutral": 0.05} for _ in texts],
+                hf_llm_caller=fake_hf_caller,
+                hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+            )
+
+        self.assertEqual(report["portfolio"]["mode"], "hybrid")
+        self.assertGreaterEqual(report["portfolio"]["total_trades"], 1)
+        self.assertTrue(seen_hf_calls)
+        self.assertTrue(all(model == "Qwen/Qwen2.5-3B-Instruct" for _, model in seen_hf_calls))
+
+        # CLI main() forwards --hf-llm-model and --hf-llm-device without DEEPSEEK_API_KEY
+        mock_tc = MagicMock()
+        mock_dc = MagicMock()
+        mock_nc_cli = MagicMock()
+        with (
+            patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=True),
+            patch("scripts.backtest.TradingClient", return_value=mock_tc),
+            patch("scripts.backtest.StockHistoricalDataClient", return_value=mock_dc),
+            patch("scripts.backtest.NewsClient", return_value=mock_nc_cli),
+            patch("scripts.backtest.resolve_universe", return_value=["AAA"]),
+            patch("scripts.backtest.get_trading_days", return_value=eval_days[:3]),
+            patch("scripts.backtest.fetch_daily_bars_batched", return_value={"AAA": aaa_df, "SPY": spy_df}),
+            patch("scripts.backtest.run_backtest", return_value=report) as mock_run,
+        ):
+            rc = main(
+                [
+                    "AAA",
+                    "--start",
+                    "2026-06-01",
+                    "--end",
+                    "2026-06-03",
+                    "--mode",
+                    "hybrid",
+                    "--hf-llm-model",
+                    "Qwen/Qwen2.5-3B-Instruct",
+                    "--hf-llm-device",
+                    "cpu",
+                    "--no-log-file",
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(mock_run.call_args.kwargs["mode"], "hybrid")
+        self.assertEqual(mock_run.call_args.kwargs["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
+        self.assertEqual(mock_run.call_args.kwargs["hf_llm_device"], "cpu")

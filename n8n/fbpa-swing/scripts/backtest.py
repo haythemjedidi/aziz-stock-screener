@@ -27,14 +27,17 @@ if __name__ == "__main__" and __package__ is None:
 
 from scripts.fbpa_engine import (
     DEFAULT_FINBERT_MODEL,
+    DEFAULT_HF_LLM_MODEL,
     ET_TZ,
     DecisionCard,
     FinbertScorer,
     LLMCaller,
     PolicyConfig,
+    _parse_finbert_model_names,
     build_causal_snapshot,
     evaluate_snapshot,
     load_finbert_scorer,
+    load_hf_llm_caller,
 )
 from scripts.universe import resolve_universe
 
@@ -44,7 +47,7 @@ DEFAULT_STARTING_EQUITY = 100_000.0
 DEFAULT_FEE_BPS = 10.0
 DEFAULT_MAX_CANDIDATES_PER_DAY = 10
 DEFAULT_MAX_NEWS_SYMBOLS = 3
-DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
+DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
 DEFAULT_WARMUP_DAYS = 45
 _BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 _MIN_RVOL = 0.1
@@ -53,7 +56,7 @@ _PRIOR_VOL_WINDOW = 20
 _ATR_PERIOD = 14
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
-_VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "rules-only"})
+_VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "hybrid", "rules-only"})
 _EXIT_REASON_KEYS = ("stop_loss", "hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
 TRADE_CSV_COLUMNS = [
     "entry_date",
@@ -822,6 +825,9 @@ def run_backtest(
     finbert_model: str = DEFAULT_FINBERT_MODEL,
     finbert_device: str = "auto",
     finbert_scorer: FinbertScorer | None = None,
+    hf_llm_model: str = DEFAULT_HF_LLM_MODEL,
+    hf_llm_device: str = "auto",
+    hf_llm_caller: LLMCaller | None = None,
     stop_loss_pct: float = 0.0,
     trailing_stop: bool = False,
     stop_atr_mult: float = 0.0,
@@ -830,7 +836,7 @@ def run_backtest(
     mode_key = mode.strip().lower()
     if mode_key not in _VALID_MODES:
         raise ValueError(
-            f"Unsupported mode '{mode}'. Expected 'fbpa', 'no-news', 'finbert', or 'rules-only'."
+            f"Unsupported mode '{mode}'. Expected 'fbpa', 'no-news', 'finbert', 'hybrid', or 'rules-only'."
         )
     if starting_equity <= 0.0 or not math.isfinite(starting_equity):
         raise ValueError("starting_equity must be a positive finite number.")
@@ -852,11 +858,19 @@ def run_backtest(
         raise ValueError("trailing_stop requires stop_loss_pct > 0 or stop_atr_mult > 0.")
 
     active_finbert_scorer: FinbertScorer | None = None
-    if mode_key == "finbert":
+    if mode_key in ("finbert", "hybrid"):
         active_finbert_scorer = (
             finbert_scorer
             if finbert_scorer is not None
             else load_finbert_scorer(finbert_model, finbert_device)
+        )
+
+    active_hf_llm_caller: LLMCaller | None = None
+    if mode_key == "hybrid":
+        active_hf_llm_caller = (
+            hf_llm_caller
+            if hf_llm_caller is not None
+            else load_hf_llm_caller(hf_llm_model, hf_llm_device)
         )
 
     active_log = log or logger
@@ -1153,7 +1167,7 @@ def run_backtest(
         window_start_et = window_end_et - timedelta(days=3)
         fresh_start_et = window_end_et - timedelta(days=1)
         bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
-        include_news = mode_key in ("fbpa", "finbert")
+        include_news = mode_key in ("fbpa", "finbert", "hybrid")
         sizing_equity = equity_d if compound else float(starting_equity)
         next_orders: list[_PendingOrder] = []
         pending_sells_count = 0
@@ -1188,13 +1202,15 @@ def run_backtest(
             action, target_weight, card, used_fallback = evaluate_snapshot(
                 snapshot=snap,
                 api_key=deepseek_api_key,
-                model=deepseek_model,
+                model=finbert_model if mode_key in ("finbert", "hybrid") else deepseek_model,
                 mode=mode_key,
                 config=cfg,
                 open_positions=len(positions) - pending_sells_count,
                 llm_caller=llm_caller,
                 finbert_scorer=active_finbert_scorer,
                 fact_cache=fact_cache,
+                hf_llm_caller=active_hf_llm_caller,
+                hf_llm_model=hf_llm_model,
             )
             if used_fallback:
                 fallback_count += 1
@@ -1268,13 +1284,15 @@ def run_backtest(
             action, target_weight, card, used_fallback = evaluate_snapshot(
                 snapshot=snap,
                 api_key=deepseek_api_key,
-                model=deepseek_model,
+                model=finbert_model if mode_key in ("finbert", "hybrid") else deepseek_model,
                 mode=mode_key,
                 config=cfg,
                 open_positions=projected_open,
                 llm_caller=llm_caller,
                 finbert_scorer=active_finbert_scorer,
                 fact_cache=fact_cache,
+                hf_llm_caller=active_hf_llm_caller,
+                hf_llm_model=hf_llm_model,
             )
             if used_fallback:
                 fallback_count += 1
@@ -1418,12 +1436,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--high-u-min", type=float, default=0.57, help="Calibrated upside threshold for full 1.0x slot sizing.")
     parser.add_argument("--exit-u-max", type=float, default=0.45, help="Hysteretic exit floor on calibrated upside probability.")
     parser.add_argument("--exit-e-max", type=float, default=-0.10, help="Hysteretic exit floor on median expected net return pct.")
-    parser.add_argument("--mode", choices=("fbpa", "no-news", "finbert", "rules-only"), default="fbpa", help="Backtest mode.")
+    parser.add_argument("--mode", choices=("fbpa", "no-news", "finbert", "hybrid", "rules-only"), default="fbpa", help="Backtest mode.")
     parser.add_argument("--deidentify", action="store_true", help="Mask ticker symbols in news text before LLM calls.")
     parser.add_argument("--feed", choices=("sip", "iex"), default="sip", help="Alpaca historical bar data feed.")
     parser.add_argument("--deepseek-model", default=DEFAULT_DEEPSEEK_MODEL, help="DeepSeek model identifier.")
-    parser.add_argument("--finbert-model", default=DEFAULT_FINBERT_MODEL, help="HuggingFace FinBERT model identifier.")
+    parser.add_argument("--finbert-model", default=DEFAULT_FINBERT_MODEL, help="HuggingFace FinBERT model identifier(s), comma-separated.")
     parser.add_argument("--finbert-device", choices=("auto", "cpu", "cuda", "mps"), default="auto", help="Device for local FinBERT inference.")
+    parser.add_argument("--hf-llm-model", default=DEFAULT_HF_LLM_MODEL, help="HuggingFace causal instruct model identifier for --mode hybrid.")
+    parser.add_argument("--hf-llm-device", choices=("auto", "cpu", "cuda", "mps"), default="auto", help="Device for local HuggingFace LLM inference in --mode hybrid.")
     parser.add_argument("--csv", default=None, help="Optional path to export closed trades CSV.")
     parser.add_argument("--json", action="store_true", help="Print strict JSON report to stdout.")
     parser.add_argument("--log-file", default=None, help="Optional custom path for DEBUG execution log.")
@@ -1478,12 +1498,13 @@ def validate_args(args: argparse.Namespace) -> None:
     mode_key = str(args.mode).strip().lower()
     if mode_key not in _VALID_MODES:
         raise ValueError(
-            f"Unsupported mode '{args.mode}'. Expected 'fbpa', 'no-news', 'finbert', or 'rules-only'."
+            f"Unsupported mode '{args.mode}'. Expected 'fbpa', 'no-news', 'finbert', 'hybrid', or 'rules-only'."
         )
     if mode_key in ("fbpa", "no-news") and not (os.environ.get("DEEPSEEK_API_KEY") or "").strip():
         raise ValueError("DEEPSEEK_API_KEY is required for --mode fbpa and --mode no-news.")
-    if not isinstance(args.finbert_model, str) or not args.finbert_model.strip():
-        raise ValueError("finbert_model must be a non-empty string.")
+    _parse_finbert_model_names(args.finbert_model)
+    if not isinstance(args.hf_llm_model, str) or not args.hf_llm_model.strip():
+        raise ValueError("hf_llm_model must be a non-empty string.")
 
 
 def _fmt_num(value: float | None, suffix: str = "", decimals: int = 2) -> str:
@@ -1691,6 +1712,8 @@ def main(argv: list[str] | None = None) -> int:
         deepseek_model=args.deepseek_model,
         finbert_model=args.finbert_model,
         finbert_device=args.finbert_device,
+        hf_llm_model=args.hf_llm_model,
+        hf_llm_device=args.hf_llm_device,
         stop_loss_pct=args.stop_loss_pct,
         trailing_stop=args.trailing_stop,
         stop_atr_mult=args.stop_atr_mult,
