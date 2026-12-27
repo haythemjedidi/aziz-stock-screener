@@ -209,15 +209,16 @@ starting_equity = 100000.0  #@param {{type:"number"}}
 horizon = 5  #@param {{type:"integer"}}
 max_positions = 5  #@param {{type:"integer"}}
 fee_bps = 10.0  #@param {{type:"number"}}
-stop_loss_pct = 0.0  #@param {{type:"number"}}
+stop_loss_pct = 5.0  #@param {{type:"number"}}
 stop_atr_mult = 0.0  #@param {{type:"number"}}
 trailing_stop = False  #@param {{type:"boolean"}}
 compound = True  #@param {{type:"boolean"}}
 deidentify = False  #@param {{type:"boolean"}}
 finbert_model = "ProsusAI/finbert"  #@param {{type:"string"}}
 finbert_device = "auto"  #@param ["auto", "cuda", "cpu", "mps"]
-hf_llm_model = "Qwen/Qwen2.5-3B-Instruct"  #@param {{type:"string"}}
+hf_llm_model = "Qwen/Qwen2.5-3B-Instruct"  #@param ["Qwen/Qwen2.5-3B-Instruct", "Qwen/Qwen2.5-1.5B-Instruct"] {{allow-input: true}}
 hf_llm_device = "auto"  #@param ["auto", "cuda", "cpu", "mps"]
+k_samples = 1  #@param [1, 3] {{type:"raw"}}
 deepseek_model = "deepseek-v4-pro"  #@param {{type:"string"}}
 verbose_logs = False  #@param {{type:"boolean"}}
 
@@ -262,6 +263,7 @@ def validate_notebook_params(
     stop_atr_mult_val: float = 0.0,
     hf_llm_model_val: str = "Qwen/Qwen2.5-3B-Instruct",
     hf_llm_device_val: str = "auto",
+    k_samples_val: int = 1,
 ) -> tuple[date, date, list[str] | None]:
     """Validates form parameters before issuing any Alpaca, HuggingFace, or DeepSeek requests."""
     preset_key = (universe_preset_val or "").strip().lower()
@@ -295,6 +297,8 @@ def validate_notebook_params(
         raise ValueError(f"horizon must be >= 1, got {{horizon_val}}.")
     if int(max_positions_val) < 1:
         raise ValueError(f"max_positions must be >= 1, got {{max_positions_val}}.")
+    if int(k_samples_val) < 1:
+        raise ValueError(f"k_samples must be >= 1, got {{k_samples_val}}.")
     if not math.isfinite(float(fee_bps_val)) or float(fee_bps_val) < 0:
         raise ValueError("fee_bps must be a finite number >= 0.0.")
     if (
@@ -377,6 +381,7 @@ start_dt, end_dt, parsed_tickers = validate_notebook_params(
     stop_atr_mult,
     hf_llm_model_val=hf_llm_model,
     hf_llm_device_val=hf_llm_device,
+    k_samples_val=k_samples,
 )
 
 alpaca_key_env = (os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID") or "").strip()
@@ -432,6 +437,7 @@ policy_config = fbpa_engine.PolicyConfig(
     horizon=int(horizon),
     max_positions=int(max_positions),
     fee_bps=float(fee_bps),
+    k_samples=int(k_samples),
 )
 
 report = fbpa_backtest.run_backtest(

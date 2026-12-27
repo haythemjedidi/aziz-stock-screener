@@ -252,7 +252,8 @@ class TestBuildColabNotebook(unittest.TestCase):
 
         self.assertEqual(ns["mode"], "finbert")
         self.assertEqual(ns["finbert_model"], "ProsusAI/finbert")
-        self.assertEqual(ns["stop_loss_pct"], 0.0)
+        self.assertEqual(ns["stop_loss_pct"], 5.0)
+        self.assertEqual(ns["k_samples"], 1)
         self.assertEqual(ns["stop_atr_mult"], 0.0)
         self.assertFalse(ns["trailing_stop"])
         self.assertIsNone(ns["parse_tickers_input"](""))
@@ -371,9 +372,11 @@ class TestBuildColabNotebook(unittest.TestCase):
         self.assertEqual(ns["mode"], "finbert")
         self.assertIn("hybrid", ns["_VALID_MODES"])
         self.assertIn('"hybrid"', params_src)
+        self.assertIn("Qwen/Qwen2.5-1.5B-Instruct", params_src)
         self.assertEqual(ns["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
         self.assertEqual(ns["hf_llm_device"], "auto")
         self.assertEqual(ns["deepseek_model"], "deepseek-v4-pro")
+        self.assertEqual(ns["k_samples"], 1)
 
         # hybrid mode requires no DEEPSEEK_API_KEY
         start_dt, end_dt, _ = ns["validate_notebook_params"](
@@ -403,6 +406,13 @@ class TestBuildColabNotebook(unittest.TestCase):
                 "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
                 100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
                 hf_llm_model_val="Qwen/Qwen2.5-3B-Instruct", hf_llm_device_val="tpu",
+            )
+        with self.assertRaises(ValueError):
+            ns["validate_notebook_params"](
+                "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
+                100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
+                hf_llm_model_val="Qwen/Qwen2.5-3B-Instruct", hf_llm_device_val="auto",
+                k_samples_val=0,
             )
 
         # Cell 4 forwards hf_llm_model and hf_llm_device without DEEPSEEK_API_KEY
@@ -438,6 +448,7 @@ class TestBuildColabNotebook(unittest.TestCase):
         self.assertEqual(mock_bt.run_backtest.call_args.kwargs["mode"], "hybrid")
         self.assertEqual(mock_bt.run_backtest.call_args.kwargs["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
         self.assertEqual(mock_bt.run_backtest.call_args.kwargs["hf_llm_device"], "cuda")
+        self.assertEqual(mock_eng.PolicyConfig.call_args.kwargs["k_samples"], 1)
 
     def test_cell5_charts_zero_and_nonempty_trades_headless(self):
         mod = _load_builder()
