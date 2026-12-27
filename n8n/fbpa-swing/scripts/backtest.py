@@ -351,7 +351,7 @@ def rank_daily_candidates(
     held_symbols: set[str],
     max_candidates_per_day: int = DEFAULT_MAX_CANDIDATES_PER_DAY,
 ) -> list[str]:
-    """Rank unheld fresh-news candidates by |r_D - r_SPY_D| * clamped(RVOL) descending."""
+    """Rank unheld fresh-news candidates with non-negative excess return by (r_D - r_SPY_D) * clamped(RVOL) descending."""
     if max_candidates_per_day <= 0:
         return []
 
@@ -400,8 +400,11 @@ def rank_daily_candidates(
             continue
 
         r_d = (close_d / close_prev) - 1.0
+        r_exc = r_d - r_spy_d
+        if r_exc < 0.0:
+            continue
         rvol = min(max(vol_d / avg_vol_20d, _MIN_RVOL), _MAX_RVOL)
-        score = abs(r_d - r_spy_d) * rvol
+        score = r_exc * rvol
         scored.append((score, sym))
 
     scored.sort(key=lambda item: (-item[0], item[1]))

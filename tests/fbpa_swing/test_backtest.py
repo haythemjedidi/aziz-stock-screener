@@ -286,6 +286,40 @@ class TestScreenerAndBenchmarks(unittest.TestCase):
         ranked = rank_daily_candidates(day_d, bars, spy_df, news, held_symbols=set(), max_candidates_per_day=10)
         self.assertEqual(ranked, ["AAA", "ZZZ", "LOW"])
 
+    def test_rank_daily_candidates_excludes_selloffs_and_negative_excess(self):
+        days = [d.date() for d in pd.bdate_range("2026-05-01", periods=22)]
+        day_d = days[-1]
+        # SPY up +1% on day_d
+        spy_df = _make_daily_df(days, [100.0] * 21 + [101.0])
+        # CRASH: -15% on 5x vol -> negative excess return, must be excluded
+        crash_closes = [100.0] * 21 + [85.0]
+        crash_vols = [1_000_000.0] * 21 + [5_000_000.0]
+        # FLAT_EXC: +1% matching SPY (r_exc == 0) -> score 0.0, behind GAIN
+        flat_closes = [100.0] * 21 + [101.0]
+        flat_vols = [1_000_000.0] * 21 + [3_000_000.0]
+        # GAIN: +3% vs +1% SPY -> +2% excess * 1x = 0.02
+        gain_closes = [100.0] * 21 + [103.0]
+        gain_vols = [1_000_000.0] * 22
+
+        bars = {
+            "CRASH": _make_daily_df(days, crash_closes, crash_vols),
+            "FLAT_EXC": _make_daily_df(days, flat_closes, flat_vols),
+            "GAIN": _make_daily_df(days, gain_closes, gain_vols),
+        }
+        news = {
+            "CRASH": [{"headline": "crash news"}],
+            "FLAT_EXC": [{"headline": "flat news"}],
+            "GAIN": [{"headline": "gain news"}],
+        }
+        self.assertEqual(
+            rank_daily_candidates(day_d, bars, spy_df, news, set(), max_candidates_per_day=10),
+            ["GAIN", "FLAT_EXC"],
+        )
+        # All strictly negative excess returns -> empty list
+        del bars["GAIN"], bars["FLAT_EXC"]
+        del news["GAIN"], news["FLAT_EXC"]
+        self.assertEqual(rank_daily_candidates(day_d, bars, spy_df, news, set(), max_candidates_per_day=10), [])
+
     def test_simulate_spy_benchmarks_computes_buy_hold_and_ma20_with_fees(self):
         days = [d.date() for d in pd.bdate_range("2026-05-01", periods=25)]
         closes = [100.0] * 21 + [105.0, 110.0, 108.0, 112.0]
