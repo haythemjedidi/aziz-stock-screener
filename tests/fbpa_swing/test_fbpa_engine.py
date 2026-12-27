@@ -14,15 +14,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "n8n", "f
 from scripts.fbpa_engine import (
     DEEPSEEK_API_URL,
     DEFAULT_FINBERT_MODEL,
+    DEFAULT_HF_LLM_MODEL,
     DecisionCard,
     PolicyConfig,
+    _parse_json_object,
     build_causal_snapshot,
     call_deepseek_json,
     decide_action,
     estimate_corroboration,
     evaluate_snapshot,
     load_finbert_scorer,
+    load_hf_llm_caller,
     resolve_finbert_device,
+    resolve_hf_device,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -772,3 +776,252 @@ class TestFbpaEngine(unittest.TestCase):
         )
         self.assertEqual(scorer_calls, 1)
         self.assertAlmostEqual(c0.q_t, c1.q_t, places=6)
+
+    def test_load_finbert_scorer_multi_model_ensemble_averages_probs_and_rejects_empty_segments(self):
+        with self.assertRaises(ValueError):
+            load_finbert_scorer("ProsusAI/finbert,", device="cpu")
+        with self.assertRaises(ValueError):
+            load_finbert_scorer(" ,ProsusAI/finbert", device="cpu")
+
+        class _FakeTensor:
+            def __init__(self, data):
+                self._data = data
+
+            def to(self, device):
+                return self
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def tolist(self):
+                return self._data
+
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        fake_torch = MagicMock()
+        fake_torch.cuda.is_available.return_value = False
+        fake_torch.backends.mps.is_available.return_value = False
+        fake_torch.no_grad.side_effect = _NoGrad
+        fake_torch.softmax.side_effect = lambda logits, dim=-1: _FakeTensor(logits._data)
+
+        tok_a = MagicMock(return_value={"input_ids": _FakeTensor([[1]])})
+        tok_b = MagicMock(return_value={"input_ids": _FakeTensor([[2]])})
+        mod_a = MagicMock()
+        mod_a.config.id2label = {0: "positive", 1: "negative", 2: "neutral"}
+        mod_a.return_value = MagicMock(logits=_FakeTensor([[0.80, 0.10, 0.10]]))
+        mod_b = MagicMock()
+        mod_b.config.id2label = {0: "NEGATIVE", 1: "NEUTRAL", 2: "POSITIVE"}
+        mod_b.return_value = MagicMock(logits=_FakeTensor([[0.30, 0.30, 0.40]]))
+
+        fake_transformers = MagicMock()
+        fake_transformers.AutoTokenizer.from_pretrained.side_effect = [tok_a, tok_b]
+        fake_transformers.AutoModelForSequenceClassification.from_pretrained.side_effect = [mod_a, mod_b]
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            scorer = load_finbert_scorer("ProsusAI/finbert, yiyanghkust/finbert-tone", device="auto")
+            rows = scorer(["Beat EPS estimates"])
+
+        self.assertEqual(len(rows), 1)
+        self.assertAlmostEqual(rows[0]["positive"], 0.60, places=6)
+        self.assertAlmostEqual(rows[0]["negative"], 0.20, places=6)
+        self.assertAlmostEqual(rows[0]["neutral"], 0.20, places=6)
+
+    def test_load_hf_llm_caller_handles_chat_template_greedy_sampling_and_errors(self):
+        with self.assertRaises(ValueError):
+            load_hf_llm_caller("", device="cpu")
+        with patch.dict(sys.modules, {"torch": None, "transformers": None}):
+            with self.assertRaises(RuntimeError) as ctx:
+                load_hf_llm_caller(DEFAULT_HF_LLM_MODEL, device="auto")
+            self.assertIn("pip install transformers torch", str(ctx.exception))
+
+        class _FakeInputIds:
+            def __init__(self, rows):
+                self._rows = rows
+                self.shape = (len(rows), len(rows[0]))
+
+            def to(self, device):
+                return self
+
+            def __getitem__(self, idx):
+                return self._rows[idx]
+
+        class _FakeOutSeq:
+            def __init__(self, seq):
+                self._seq = seq
+
+            def __getitem__(self, sl):
+                return self._seq[sl]
+
+        class _NoGrad:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        fake_torch = MagicMock()
+        fake_torch.float16 = "float16"
+        fake_torch.float32 = "float32"
+        fake_torch.cuda.is_available.return_value = True
+        fake_torch.backends.mps.is_available.return_value = False
+        fake_torch.no_grad.side_effect = _NoGrad
+
+        fake_tok = MagicMock()
+        fake_tok.chat_template = "chat-tmpl"
+        fake_tok.eos_token_id = 2
+        fake_tok.pad_token_id = None
+        fake_tok.apply_chat_template.return_value = "<chat>prompt</chat>"
+        fake_tok.return_value = {"input_ids": _FakeInputIds([[10, 11, 12]])}
+        fake_tok.decode.return_value = '{"p_mkt": 0.42, "rationale": "Underpriced"}'
+
+        fake_model = MagicMock()
+        fake_model.generate.return_value = [_FakeOutSeq([10, 11, 12, 99, 100])]
+
+        fake_transformers = MagicMock()
+        fake_transformers.AutoTokenizer.from_pretrained.return_value = fake_tok
+        fake_transformers.AutoModelForCausalLM.from_pretrained.return_value = fake_model
+
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            self.assertEqual(resolve_hf_device("auto"), "cuda")
+            caller = load_hf_llm_caller("Qwen/Qwen2.5-3B-Instruct", device="auto", max_new_tokens=128)
+            out_greedy = caller("Sys", "User", "Qwen/Qwen2.5-3B-Instruct", 0.0, "")
+            out_sample = caller("Sys", "User", "Qwen/Qwen2.5-3B-Instruct", 0.3, "")
+
+        self.assertEqual(out_greedy, '{"p_mkt": 0.42, "rationale": "Underpriced"}')
+        self.assertEqual(out_sample, '{"p_mkt": 0.42, "rationale": "Underpriced"}')
+        fake_model.to.assert_called_with("cuda")
+        fake_model.eval.assert_called_once()
+        fake_tok.decode.assert_called_with([99, 100], skip_special_tokens=True)
+
+        greedy_kwargs = fake_model.generate.call_args_list[0].kwargs
+        self.assertFalse(greedy_kwargs["do_sample"])
+        self.assertNotIn("temperature", greedy_kwargs)
+        self.assertNotIn("top_p", greedy_kwargs)
+        self.assertEqual(greedy_kwargs["max_new_tokens"], 128)
+
+        sample_kwargs = fake_model.generate.call_args_list[1].kwargs
+        self.assertTrue(sample_kwargs["do_sample"])
+        self.assertAlmostEqual(sample_kwargs["temperature"], 0.3, places=6)
+        self.assertAlmostEqual(sample_kwargs["top_p"], 0.9, places=6)
+
+        # Fallback prompt formatting when tokenizer has no chat_template
+        fake_tok_plain = MagicMock()
+        fake_tok_plain.chat_template = None
+        fake_tok_plain.eos_token_id = 2
+        fake_tok_plain.pad_token_id = 0
+        fake_tok_plain.return_value = {"input_ids": _FakeInputIds([[1, 2]])}
+        fake_tok_plain.decode.return_value = '{"u": 0.6, "e_pct": 0.5, "needs_audit": false, "rationale": "ok"}'
+        fake_transformers.AutoTokenizer.from_pretrained.return_value = fake_tok_plain
+        fake_torch.cuda.is_available.return_value = False
+        with patch.dict(sys.modules, {"torch": fake_torch, "transformers": fake_transformers}):
+            caller_cpu = load_hf_llm_caller("Tiny/Model", device="cpu")
+            caller_cpu("SysPrompt", "UserPayload", "Tiny/Model", 0.0, "")
+        prompt_arg = fake_tok_plain.call_args.args[0]
+        self.assertIn("System: SysPrompt", prompt_arg)
+        self.assertIn("User: UserPayload", prompt_arg)
+
+    def test_parse_json_object_extracts_embedded_object_and_rejects_non_dict(self):
+        prose = 'Here is the evaluation:\n{"p_mkt": 0.45, "rationale": "Strong {volume} bar"}\nDone.'
+        parsed = _parse_json_object(prose)
+        self.assertEqual(parsed["p_mkt"], 0.45)
+        self.assertEqual(parsed["rationale"], "Strong {volume} bar")
+        with self.assertRaises(ValueError):
+            _parse_json_object("[1, 2, 3]")
+        with self.assertRaises(ValueError):
+            _parse_json_object("no json here")
+
+    def test_evaluate_snapshot_hybrid_uses_finbert_fact_and_hf_llm_layers_with_fallback(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 100.0)
+        as_of = stock_bars["date"].iloc[-2]
+        raw_news = [
+            {
+                "headline": "Corp raises revenue guidance by $150M",
+                "summary": "Official filing details raised FY outlook.",
+                "created_at": datetime(as_of.year, as_of.month, as_of.day, 10, 0, tzinfo=ET_TZ).isoformat(),
+                "source": "prnewswire",
+            }
+        ]
+        snap = build_causal_snapshot("AAA", as_of, stock_bars, spy_bars, raw_news, current_weight=0.0, days_held=0)
+
+        scorer_calls = 0
+
+        def fake_scorer(texts: list[str]) -> list[dict[str, float]]:
+            nonlocal scorer_calls
+            scorer_calls += 1
+            return [{"positive": 0.90, "negative": 0.05, "neutral": 0.05} for _ in texts]
+
+        seen_prompts: list[tuple[str, str, str]] = []
+
+        def fake_hf_llm(system_prompt: str, user_payload: str, model: str, temperature: float, api_key: str) -> str:
+            seen_prompts.append((system_prompt, user_payload, model))
+            if "Market Strategist" in system_prompt:
+                self.assertNotIn("revenue guidance", user_payload)
+                return '{"p_mkt": 0.40, "rationale": "Unpriced"}'
+            if "Targeted Audit" in system_prompt:
+                return '{"audit_note": "Confirmed guidance upside"}'
+            return '{"u": 0.65, "e_pct": 0.75, "needs_audit": false, "rationale": "Strong edge"}'
+
+        cache: dict = {}
+        cfg = PolicyConfig(k_samples=3, temperature=0.3)
+        action, weight, card, used_fb = evaluate_snapshot(
+            snapshot=snap,
+            api_key="",
+            model=DEFAULT_FINBERT_MODEL,
+            mode="hybrid",
+            config=cfg,
+            open_positions=0,
+            finbert_scorer=fake_scorer,
+            hf_llm_caller=fake_hf_llm,
+            hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+            fact_cache=cache,
+        )
+        self.assertFalse(used_fb)
+        self.assertEqual(action, "Buy")
+        self.assertGreater(weight, 0.0)
+        self.assertEqual(scorer_calls, 1)
+        self.assertEqual(len(seen_prompts), 4)  # 1 Market Strategist + 3 Portfolio Manager
+        self.assertTrue(all(m == "Qwen/Qwen2.5-3B-Instruct" for _, _, m in seen_prompts))
+        self.assertIsNotNone(card.q_t)
+        self.assertAlmostEqual(card.p_mkt_t, 0.40, places=6)
+
+        # Second call with identical headline hits fact_cache
+        evaluate_snapshot(
+            snapshot=snap,
+            api_key="",
+            model=DEFAULT_FINBERT_MODEL,
+            mode="hybrid",
+            config=cfg,
+            open_positions=0,
+            finbert_scorer=fake_scorer,
+            hf_llm_caller=fake_hf_llm,
+            hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+            fact_cache=cache,
+        )
+        self.assertEqual(scorer_calls, 1)
+
+        # Malformed HF LLM response triggers safe Hybrid fallback
+        act_fb, w_fb, card_fb, fb = evaluate_snapshot(
+            snapshot=snap,
+            api_key="",
+            model=DEFAULT_FINBERT_MODEL,
+            mode="hybrid",
+            config=cfg,
+            open_positions=0,
+            finbert_scorer=fake_scorer,
+            hf_llm_caller=lambda *a: "not-json",
+            hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+            fact_cache=cache,
+        )
+        self.assertTrue(fb)
+        self.assertEqual(act_fb, "Wait")
+        self.assertEqual(w_fb, 0.0)
+        self.assertTrue(card_fb.rationale.startswith("Hybrid fallback:"))

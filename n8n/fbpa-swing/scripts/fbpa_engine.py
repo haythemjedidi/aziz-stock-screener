@@ -16,6 +16,7 @@ import pandas as pd
 
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_FINBERT_MODEL = "ProsusAI/finbert"
+DEFAULT_HF_LLM_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 ET_TZ = ZoneInfo("America/New_York")
 
 _TRAILING_BARS = 20
@@ -26,8 +27,9 @@ _CONFLICT_Q_MIN = 0.65
 _CONFLICT_DELTA_MAX = -0.15
 _WEIGHT_EPS = 1e-6
 _ENTITY_PLACEHOLDER = "[ENTITY_0]"
-_VALID_MODES = frozenset({"fbpa", "no-news", "finbert"})
-_VALID_FINBERT_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+_VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "hybrid"})
+_VALID_HF_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+_VALID_FINBERT_DEVICES = _VALID_HF_DEVICES
 _FINBERT_LABELS = frozenset({"positive", "negative", "neutral"})
 _FINBERT_PROB_EPS = 1e-6
 
@@ -172,12 +174,12 @@ def _mps_available(torch_mod: Any) -> bool:
     return bool(is_available()) if callable(is_available) else False
 
 
-def resolve_finbert_device(requested_device: str = "auto") -> str:
+def resolve_hf_device(requested_device: str = "auto") -> str:
     """Resolve 'auto', 'cpu', 'cuda', or 'mps' to an available torch device."""
     requested = requested_device.strip().lower() if isinstance(requested_device, str) else ""
-    if requested not in _VALID_FINBERT_DEVICES:
+    if requested not in _VALID_HF_DEVICES:
         raise ValueError(
-            f"Unsupported FinBERT device '{requested_device}'. "
+            f"Unsupported HuggingFace device '{requested_device}'. "
             "Expected one of 'auto', 'cpu', 'cuda', or 'mps'."
         )
     if requested == "cpu":
@@ -187,7 +189,7 @@ def resolve_finbert_device(requested_device: str = "auto") -> str:
         import torch
     except ImportError as exc:
         raise RuntimeError(
-            "Local FinBERT mode requires 'transformers' and 'torch'. "
+            "Local HuggingFace mode requires 'transformers' and 'torch'. "
             "Install them with: pip install transformers torch"
         ) from exc
 
@@ -200,20 +202,34 @@ def resolve_finbert_device(requested_device: str = "auto") -> str:
             return "mps"
         return "cpu"
     if requested == "cuda" and not cuda_ok:
-        raise RuntimeError("Requested FinBERT device 'cuda' is not available.")
+        raise RuntimeError("Requested HuggingFace device 'cuda' is not available.")
     if requested == "mps" and not mps_ok:
-        raise RuntimeError("Requested FinBERT device 'mps' is not available.")
+        raise RuntimeError("Requested HuggingFace device 'mps' is not available.")
     return requested
+
+
+def resolve_finbert_device(requested_device: str = "auto") -> str:
+    """Resolve 'auto', 'cpu', 'cuda', or 'mps' for local FinBERT inference."""
+    return resolve_hf_device(requested_device)
+
+
+def _parse_finbert_model_names(model_name: str) -> list[str]:
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("FinBERT model_name must be a non-empty string.")
+    parts = [part.strip() for part in model_name.split(",")]
+    if any(not part for part in parts):
+        raise ValueError(
+            "FinBERT model_name cannot contain empty comma-separated entries."
+        )
+    return parts
 
 
 def load_finbert_scorer(
     model_name: str = DEFAULT_FINBERT_MODEL,
     device: str = "auto",
 ) -> FinbertScorer:
-    """Lazily load a HuggingFace FinBERT model and return a batched probability scorer."""
-    if not isinstance(model_name, str) or not model_name.strip():
-        raise ValueError("FinBERT model_name must be a non-empty string.")
-    clean_name = model_name.strip()
+    """Lazily load one or more HuggingFace 3-class sentiment models into a batched scorer."""
+    model_names = _parse_finbert_model_names(model_name)
 
     try:
         import torch
@@ -224,57 +240,142 @@ def load_finbert_scorer(
             "Install them with: pip install transformers torch"
         ) from exc
 
-    resolved_device = resolve_finbert_device(device)
-    tokenizer = AutoTokenizer.from_pretrained(clean_name)
-    model = AutoModelForSequenceClassification.from_pretrained(clean_name)
-    model.to(resolved_device)
-    model.eval()
+    resolved_device = resolve_hf_device(device)
+    loaded_models: list[tuple[Any, Any, int, int, int]] = []
+    for clean_name in model_names:
+        tokenizer = AutoTokenizer.from_pretrained(clean_name)
+        model = AutoModelForSequenceClassification.from_pretrained(clean_name)
+        model.to(resolved_device)
+        model.eval()
 
-    raw_id2label = getattr(getattr(model, "config", None), "id2label", None)
-    if not isinstance(raw_id2label, dict) or not raw_id2label:
-        raise RuntimeError(f"FinBERT model '{clean_name}' does not define config.id2label.")
+        raw_id2label = getattr(getattr(model, "config", None), "id2label", None)
+        if not isinstance(raw_id2label, dict) or not raw_id2label:
+            raise RuntimeError(f"FinBERT model '{clean_name}' does not define config.id2label.")
 
-    label_to_idx: dict[str, int] = {}
-    for raw_idx, raw_label in raw_id2label.items():
-        label_key = str(raw_label).strip().lower()
-        if label_key in _FINBERT_LABELS:
-            label_to_idx[label_key] = int(raw_idx)
+        label_to_idx: dict[str, int] = {}
+        for raw_idx, raw_label in raw_id2label.items():
+            label_key = str(raw_label).strip().lower()
+            if label_key in _FINBERT_LABELS:
+                label_to_idx[label_key] = int(raw_idx)
 
-    missing = _FINBERT_LABELS - set(label_to_idx)
-    if missing:
-        raise RuntimeError(
-            f"FinBERT model '{clean_name}' is missing required labels: {sorted(missing)}."
+        missing = _FINBERT_LABELS - set(label_to_idx)
+        if missing:
+            raise RuntimeError(
+                f"FinBERT model '{clean_name}' is missing required labels: {sorted(missing)}."
+            )
+
+        loaded_models.append(
+            (
+                tokenizer,
+                model,
+                label_to_idx["positive"],
+                label_to_idx["negative"],
+                label_to_idx["neutral"],
+            )
         )
-
-    pos_idx = label_to_idx["positive"]
-    neg_idx = label_to_idx["negative"]
-    neu_idx = label_to_idx["neutral"]
 
     def _score(texts: list[str]) -> list[dict[str, float]]:
         if not texts:
             return []
-        encoded = tokenizer(
-            texts,
-            truncation=True,
-            padding=True,
-            max_length=512,
-            return_tensors="pt",
-        )
-        inputs = {key: value.to(resolved_device) for key, value in encoded.items()}
-        with torch.no_grad():
-            outputs = model(**inputs)
-            probs = torch.softmax(outputs.logits, dim=-1)
-            rows = probs.detach().cpu().tolist()
-        return [
-            {
-                "positive": float(row[pos_idx]),
-                "negative": float(row[neg_idx]),
-                "neutral": float(row[neu_idx]),
-            }
-            for row in rows
+        totals = [
+            {"positive": 0.0, "negative": 0.0, "neutral": 0.0}
+            for _ in texts
         ]
+        n_models = float(len(loaded_models))
+        for tokenizer, model, pos_idx, neg_idx, neu_idx in loaded_models:
+            encoded = tokenizer(
+                texts,
+                truncation=True,
+                padding=True,
+                max_length=512,
+                return_tensors="pt",
+            )
+            inputs = {key: value.to(resolved_device) for key, value in encoded.items()}
+            with torch.no_grad():
+                outputs = model(**inputs)
+                probs = torch.softmax(outputs.logits, dim=-1)
+                rows = probs.detach().cpu().tolist()
+            for idx, row in enumerate(rows):
+                totals[idx]["positive"] += float(row[pos_idx]) / n_models
+                totals[idx]["negative"] += float(row[neg_idx]) / n_models
+                totals[idx]["neutral"] += float(row[neu_idx]) / n_models
+        return totals
 
     return _score
+
+
+def load_hf_llm_caller(
+    model_name: str = DEFAULT_HF_LLM_MODEL,
+    device: str = "auto",
+    max_new_tokens: int = 320,
+) -> LLMCaller:
+    """Lazily load a HuggingFace causal instruct LM and return an LLMCaller."""
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("HuggingFace LLM model_name must be a non-empty string.")
+    if max_new_tokens < 1:
+        raise ValueError("max_new_tokens must be >= 1.")
+    clean_name = model_name.strip()
+
+    try:
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+    except ImportError as exc:
+        raise RuntimeError(
+            "Local HuggingFace LLM mode requires 'transformers' and 'torch'. "
+            "Install them with: pip install transformers torch"
+        ) from exc
+
+    resolved_device = resolve_hf_device(device)
+    dtype = torch.float16 if resolved_device in ("cuda", "mps") else torch.float32
+    tokenizer = AutoTokenizer.from_pretrained(clean_name)
+    model = AutoModelForCausalLM.from_pretrained(clean_name, torch_dtype=dtype)
+    model.to(resolved_device)
+    model.eval()
+
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = getattr(tokenizer, "eos_token_id", None)
+
+    def _caller(
+        system_prompt: str,
+        user_payload: str,
+        model_arg: str,
+        temperature: float,
+        api_key: str,
+    ) -> str:
+        del model_arg, api_key
+        if getattr(tokenizer, "chat_template", None):
+            prompt = tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_payload},
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        else:
+            prompt = f"System: {system_prompt}\n\nUser: {user_payload}\n\nAssistant:"
+
+        encoded = tokenizer(prompt, return_tensors="pt")
+        inputs = {key: value.to(resolved_device) for key, value in encoded.items()}
+        input_len = int(encoded["input_ids"].shape[-1])
+        temp = float(temperature)
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": int(max_new_tokens),
+            "do_sample": temp > 0.0,
+        }
+        if pad_id is not None:
+            gen_kwargs["pad_token_id"] = pad_id
+        if temp > 0.0:
+            gen_kwargs["temperature"] = temp
+            gen_kwargs["top_p"] = 0.9
+
+        with torch.no_grad():
+            outputs = model.generate(**inputs, **gen_kwargs)
+        generated_tokens = outputs[0][input_len:]
+        return str(tokenizer.decode(generated_tokens, skip_special_tokens=True))
+
+    return _caller
 
 
 def _to_date(value: Any) -> date:
@@ -515,7 +616,28 @@ def _parse_json_object(raw_text: str) -> dict[str, Any]:
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\s*```$", "", cleaned)
-    parsed = json.loads(cleaned.strip())
+    cleaned = cleaned.strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        decoder = json.JSONDecoder()
+        parsed = None
+        pos = 0
+        while True:
+            idx = cleaned.find("{", pos)
+            if idx == -1:
+                break
+            try:
+                candidate, _ = decoder.raw_decode(cleaned, idx)
+            except json.JSONDecodeError:
+                pos = idx + 1
+                continue
+            if isinstance(candidate, dict):
+                parsed = candidate
+                break
+            pos = idx + 1
+        if parsed is None:
+            raise ValueError("Expected JSON object from LLM response.")
     if not isinstance(parsed, dict):
         raise ValueError("Expected JSON object from LLM response.")
     return parsed
@@ -883,22 +1005,33 @@ def evaluate_snapshot(
     llm_caller: LLMCaller | None = None,
     finbert_scorer: FinbertScorer | None = None,
     fact_cache: dict[tuple[Any, ...], NewsAssessment] | None = None,
+    hf_llm_caller: LLMCaller | None = None,
+    hf_llm_model: str = DEFAULT_HF_LLM_MODEL,
 ) -> tuple[str, float, DecisionCard, bool]:
-    """Run the FBPA, no-news, or local FinBERT pipeline with safe inference fallback."""
+    """Run the FBPA, no-news, FinBERT, or hybrid local-LLM pipeline with safe fallback."""
     mode_key = mode.strip().lower()
     if mode_key not in _VALID_MODES:
         raise ValueError(
-            f"Unsupported mode '{mode}'. Expected one of 'fbpa', 'no-news', or 'finbert'."
+            f"Unsupported mode '{mode}'. Expected one of 'fbpa', 'no-news', 'finbert', or 'hybrid'."
         )
     if config.max_positions <= 0:
         raise ValueError("max_positions must be >= 1.")
 
     scorer: FinbertScorer | None = None
-    if mode_key == "finbert":
+    if mode_key in ("finbert", "hybrid"):
         scorer = (
             finbert_scorer
             if finbert_scorer is not None
             else load_finbert_scorer(model or DEFAULT_FINBERT_MODEL)
+        )
+
+    active_hf_caller: LLMCaller | None = None
+    hf_model_key = (hf_llm_model or DEFAULT_HF_LLM_MODEL).strip() or DEFAULT_HF_LLM_MODEL
+    if mode_key == "hybrid":
+        active_hf_caller = (
+            hf_llm_caller
+            if hf_llm_caller is not None
+            else load_hf_llm_caller(hf_model_key)
         )
 
     entry_date = (
@@ -927,6 +1060,37 @@ def evaluate_snapshot(
                 p_mkt_t=p_mkt_t,
                 delta_misprice=delta_misprice,
                 config=config,
+            )
+        elif mode_key == "hybrid":
+            assert scorer is not None
+            assert active_hf_caller is not None
+            model_key = (model or DEFAULT_FINBERT_MODEL).strip() or DEFAULT_FINBERT_MODEL
+            cache_key = _fact_cache_key("hybrid", model_key, snapshot) if fact_cache is not None else None
+            if cache_key is not None and cache_key in fact_cache:
+                news_assessment = fact_cache[cache_key]
+            else:
+                news_assessment = evaluate_fact_layer_finbert(snapshot, scorer)
+                if cache_key is not None:
+                    fact_cache[cache_key] = news_assessment
+
+            p_mkt_t, _ = evaluate_price_layer(
+                snapshot,
+                "",
+                hf_model_key,
+                config,
+                llm_caller=active_hf_caller,
+            )
+            q_t = news_assessment.q_t
+            delta_misprice = q_t - p_mkt_t
+            u_hat, e_hat, e_min, rationale = evaluate_action_layer(
+                snapshot=snapshot,
+                news_assessment=news_assessment,
+                p_mkt_t=p_mkt_t,
+                delta_misprice=delta_misprice,
+                api_key="",
+                model=hf_model_key,
+                config=config,
+                llm_caller=active_hf_caller,
             )
         else:
             if mode_key == "no-news":
@@ -961,7 +1125,12 @@ def evaluate_snapshot(
         else:
             action = "Wait"
             target_weight = 0.0
-        fallback_prefix = "FinBERT fallback" if mode_key == "finbert" else "LLM fallback"
+        if mode_key == "finbert":
+            fallback_prefix = "FinBERT fallback"
+        elif mode_key == "hybrid":
+            fallback_prefix = "Hybrid fallback"
+        else:
+            fallback_prefix = "LLM fallback"
         fallback_card = DecisionCard(
             symbol=snapshot.symbol,
             as_of_date=snapshot.as_of_date,
