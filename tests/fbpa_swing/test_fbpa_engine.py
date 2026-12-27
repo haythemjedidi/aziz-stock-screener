@@ -901,6 +901,10 @@ class TestFbpaEngine(unittest.TestCase):
         fake_model.eval.assert_called_once()
         fake_tok.decode.assert_called_with([99, 100], skip_special_tokens=True)
 
+        from_pretrained_kwargs = fake_transformers.AutoModelForCausalLM.from_pretrained.call_args_list[0].kwargs
+        self.assertEqual(from_pretrained_kwargs.get("dtype"), "float16")
+        self.assertNotIn("torch_dtype", from_pretrained_kwargs)
+
         greedy_kwargs = fake_model.generate.call_args_list[0].kwargs
         self.assertFalse(greedy_kwargs["do_sample"])
         self.assertNotIn("temperature", greedy_kwargs)
@@ -927,6 +931,63 @@ class TestFbpaEngine(unittest.TestCase):
         prompt_arg = fake_tok_plain.call_args.args[0]
         self.assertIn("System: SysPrompt", prompt_arg)
         self.assertIn("User: UserPayload", prompt_arg)
+        cpu_gen_kwargs = fake_model.generate.call_args_list[-1].kwargs
+        self.assertEqual(cpu_gen_kwargs["max_new_tokens"], 512)
+
+    def test_hybrid_json_repair_retry_and_partial_manager_sample_tolerance(self):
+        stock_bars = _make_bars(22, 100.0)
+        spy_bars = _make_bars(22, 100.0)
+        as_of = stock_bars["date"].iloc[-2]
+        raw_news = [
+            {
+                "headline": "Corp raises revenue guidance by $150M",
+                "summary": "Official filing details raised FY outlook.",
+                "created_at": datetime(as_of.year, as_of.month, as_of.day, 10, 0, tzinfo=ET_TZ).isoformat(),
+                "source": "prnewswire",
+            }
+        ]
+        snap = build_causal_snapshot("AAA", as_of, stock_bars, spy_bars, raw_news, current_weight=0.0, days_held=0)
+
+        def fake_scorer(texts: list[str]) -> list[dict[str, float]]:
+            return [{"positive": 0.90, "negative": 0.05, "neutral": 0.05} for _ in texts]
+
+        calls: list[tuple[str, float]] = []
+        price_attempt = {"n": 0}
+        mgr_attempt = {"n": 0}
+
+        def flaky_hf_llm(system_prompt: str, user_payload: str, model: str, temperature: float, api_key: str) -> str:
+            calls.append((system_prompt, temperature))
+            if "Market Strategist" in system_prompt:
+                price_attempt["n"] += 1
+                if price_attempt["n"] == 1:
+                    return '{"p_mkt": 0.40, "rationale": "truncated'
+                return '{"p_mkt": 0.40, "rationale": "Retry valid"}'
+            mgr_attempt["n"] += 1
+            # Sample 1 fails initial + repair retry; samples 2 and 3 succeed cleanly.
+            if mgr_attempt["n"] in (1, 2):
+                return "not valid json"
+            return '{"u": 0.65, "e_pct": 0.75, "needs_audit": false, "rationale": "Valid sample"}'
+
+        cfg = PolicyConfig(k_samples=3, temperature=0.3)
+        action, weight, card, used_fb = evaluate_snapshot(
+            snapshot=snap,
+            api_key="",
+            model=DEFAULT_FINBERT_MODEL,
+            mode="hybrid",
+            config=cfg,
+            open_positions=0,
+            finbert_scorer=fake_scorer,
+            hf_llm_caller=flaky_hf_llm,
+            hf_llm_model="Qwen/Qwen2.5-3B-Instruct",
+        )
+        self.assertFalse(used_fb)
+        self.assertEqual(action, "Buy")
+        self.assertGreater(weight, 0.0)
+        self.assertAlmostEqual(card.p_mkt_t, 0.40, places=6)
+        self.assertEqual(price_attempt["n"], 2)
+        # Retry for price ran at temperature=0.0
+        self.assertEqual(calls[1][1], 0.0)
+        self.assertEqual(mgr_attempt["n"], 4)  # 2 tries for sample 1 + 1 each for samples 2 & 3
 
     def test_parse_json_object_extracts_embedded_object_and_rejects_non_dict(self):
         prose = 'Here is the evaluation:\n{"p_mkt": 0.45, "rationale": "Strong {volume} bar"}\nDone.'

@@ -51,27 +51,28 @@ _MARKET_STRATEGIST_SYSTEM = (
     "You are the Market Strategist in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
     "Estimate how strongly bullish expectations already appear priced in using only price, volume, "
     "and abnormal return data (no news text is supplied). "
-    "Return strictly a JSON object with keys: "
+    "Output ONLY a single-line raw JSON object (no markdown fences or commentary) with keys: "
     '"p_mkt" (number in [0, 1] estimating market-implied pricing of upside) and '
-    '"rationale" (concise string).'
+    '"rationale" (string, max 20 words).'
 )
 
 _TARGETED_AUDIT_SYSTEM = (
     "You are the Targeted Audit step in a Fact-Belief-Price-Action (FBPA) trading pipeline. "
     "Perform one focused consistency check on the supplied cross-layer evidence, identifying "
     "whether news strength conflicts with market pricing, rumored claims, or prior thesis. "
-    'Return strictly a JSON object with key "audit_note" (concise string).'
+    "Output ONLY a single-line raw JSON object (no markdown fences or commentary) with key "
+    '"audit_note" (string, max 20 words).'
 )
 
 _PORTFOLIO_MANAGER_SYSTEM = (
     "You are the Portfolio Manager in a decoupled Fact-Belief-Price-Action (FBPA) trading pipeline. "
     "Evaluate remaining-horizon upside probability and expected net return percentage after fees "
     "from the structured layer outputs and prior decision card. "
-    "Return strictly a JSON object with keys: "
+    "Output ONLY a single-line raw JSON object (no markdown fences or commentary) with keys: "
     '"u" (number in [0, 1] for remaining-horizon upside probability), '
     '"e_pct" (number for expected net return in percent, e.g. 0.45 means +0.45%), '
     '"needs_audit" (boolean indicating whether a targeted conflict check is needed), and '
-    '"rationale" (concise string).'
+    '"rationale" (string, max 20 words).'
 )
 
 
@@ -307,7 +308,7 @@ def load_finbert_scorer(
 def load_hf_llm_caller(
     model_name: str = DEFAULT_HF_LLM_MODEL,
     device: str = "auto",
-    max_new_tokens: int = 320,
+    max_new_tokens: int = 512,
 ) -> LLMCaller:
     """Lazily load a HuggingFace causal instruct LM and return an LLMCaller."""
     if not isinstance(model_name, str) or not model_name.strip():
@@ -328,7 +329,7 @@ def load_hf_llm_caller(
     resolved_device = resolve_hf_device(device)
     dtype = torch.float16 if resolved_device in ("cuda", "mps") else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(clean_name)
-    model = AutoModelForCausalLM.from_pretrained(clean_name, torch_dtype=dtype)
+    model = AutoModelForCausalLM.from_pretrained(clean_name, dtype=dtype)
     model.to(resolved_device)
     model.eval()
 
@@ -726,6 +727,26 @@ def evaluate_fact_layer(
     )
 
 
+def _call_json_object(
+    caller: LLMCaller,
+    system_prompt: str,
+    payload: str,
+    model: str,
+    temperature: float,
+    api_key: str,
+) -> dict[str, Any]:
+    raw = caller(system_prompt, payload, model, temperature, api_key)
+    try:
+        return _parse_json_object(raw)
+    except ValueError:
+        retry_system = (
+            f"{system_prompt} "
+            "Your previous reply was invalid JSON. Output ONLY one valid single-line JSON object."
+        )
+        raw_retry = caller(retry_system, payload, model, 0.0, api_key)
+        return _parse_json_object(raw_retry)
+
+
 def evaluate_price_layer(
     snapshot: CausalSnapshot,
     api_key: str,
@@ -746,8 +767,7 @@ def evaluate_price_layer(
             "days_held": snapshot.days_held,
         }
     )
-    raw = caller(_MARKET_STRATEGIST_SYSTEM, payload, model, 0.0, api_key)
-    data = _parse_json_object(raw)
+    data = _call_json_object(caller, _MARKET_STRATEGIST_SYSTEM, payload, model, 0.0, api_key)
     p_mkt = _clip01(_require_finite(data["p_mkt"], "p_mkt"))
     rationale = str(data.get("rationale") or "")
     return p_mkt, rationale
@@ -762,17 +782,26 @@ def _run_manager_samples(
 ) -> list[ManagerEvaluation]:
     k_samples = max(1, int(config.k_samples))
     evals: list[ManagerEvaluation] = []
+    first_error: Exception | None = None
     for _ in range(k_samples):
-        raw = caller(_PORTFOLIO_MANAGER_SYSTEM, payload, model, config.temperature, api_key)
-        data = _parse_json_object(raw)
-        evals.append(
-            ManagerEvaluation(
-                u=_clip01(_require_finite(data["u"], "u")),
-                e_pct=_require_finite(data["e_pct"], "e_pct"),
-                needs_audit=bool(data.get("needs_audit", False)),
-                rationale=str(data.get("rationale") or ""),
+        try:
+            data = _call_json_object(
+                caller, _PORTFOLIO_MANAGER_SYSTEM, payload, model, config.temperature, api_key
             )
-        )
+            evals.append(
+                ManagerEvaluation(
+                    u=_clip01(_require_finite(data["u"], "u")),
+                    e_pct=_require_finite(data["e_pct"], "e_pct"),
+                    needs_audit=bool(data.get("needs_audit", False)),
+                    rationale=str(data.get("rationale") or ""),
+                )
+            )
+        except (ValueError, KeyError, TypeError) as exc:
+            if first_error is None:
+                first_error = exc
+    if not evals:
+        assert first_error is not None
+        raise first_error
     return evals
 
 
@@ -817,8 +846,9 @@ def evaluate_action_layer(
     audit_note = ""
     audit_ran = False
     if has_conflict:
-        raw_audit = caller(_TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key)
-        audit_data = _parse_json_object(raw_audit)
+        audit_data = _call_json_object(
+            caller, _TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key
+        )
         audit_note = str(audit_data.get("audit_note") or audit_data.get("rationale") or "")
         base_context["audit_note"] = audit_note
         audit_ran = True
@@ -826,8 +856,9 @@ def evaluate_action_layer(
     evals = _run_manager_samples(caller, json.dumps(base_context), model, config, api_key)
 
     if not audit_ran and any(ev.needs_audit for ev in evals):
-        raw_audit = caller(_TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key)
-        audit_data = _parse_json_object(raw_audit)
+        audit_data = _call_json_object(
+            caller, _TARGETED_AUDIT_SYSTEM, json.dumps(base_context), model, 0.0, api_key
+        )
         audit_note = str(audit_data.get("audit_note") or audit_data.get("rationale") or "")
         base_context["audit_note"] = audit_note
         evals = _run_manager_samples(caller, json.dumps(base_context), model, config, api_key)
