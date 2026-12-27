@@ -203,7 +203,7 @@ universe_preset = "spus"  #@param ["spus", "sp500", "custom_tickers"]
 tickers = ""  #@param {{type:"string"}}
 start_date = "{default_start}"  #@param {{type:"date"}}
 end_date = "{default_end}"  #@param {{type:"date"}}
-mode = "finbert"  #@param ["finbert", "fbpa", "no-news", "rules-only"]
+mode = "finbert"  #@param ["finbert", "hybrid", "fbpa", "no-news", "rules-only"]
 feed = "sip"  #@param ["sip", "iex"]
 starting_equity = 100000.0  #@param {{type:"number"}}
 horizon = 5  #@param {{type:"integer"}}
@@ -216,7 +216,9 @@ compound = True  #@param {{type:"boolean"}}
 deidentify = False  #@param {{type:"boolean"}}
 finbert_model = "ProsusAI/finbert"  #@param {{type:"string"}}
 finbert_device = "auto"  #@param ["auto", "cuda", "cpu", "mps"]
-deepseek_model = "deepseek-chat"  #@param {{type:"string"}}
+hf_llm_model = "Qwen/Qwen2.5-3B-Instruct"  #@param {{type:"string"}}
+hf_llm_device = "auto"  #@param ["auto", "cuda", "cpu", "mps"]
+deepseek_model = "deepseek-v4-pro"  #@param {{type:"string"}}
 verbose_logs = False  #@param {{type:"boolean"}}
 
 import math
@@ -224,7 +226,7 @@ import re
 from datetime import date
 
 _VALID_UNIVERSE_PRESETS = frozenset({{"spus", "sp500", "custom_tickers"}})
-_VALID_MODES = frozenset({{"finbert", "fbpa", "no-news", "rules-only"}})
+_VALID_MODES = frozenset({{"finbert", "hybrid", "fbpa", "no-news", "rules-only"}})
 _VALID_FEEDS = frozenset({{"sip", "iex"}})
 _VALID_DEVICES = frozenset({{"auto", "cuda", "cpu", "mps"}})
 
@@ -258,6 +260,8 @@ def validate_notebook_params(
     stop_loss_pct_val: float = 0.0,
     trailing_stop_val: bool = False,
     stop_atr_mult_val: float = 0.0,
+    hf_llm_model_val: str = "Qwen/Qwen2.5-3B-Instruct",
+    hf_llm_device_val: str = "auto",
 ) -> tuple[date, date, list[str] | None]:
     """Validates form parameters before issuing any Alpaca, HuggingFace, or DeepSeek requests."""
     preset_key = (universe_preset_val or "").strip().lower()
@@ -279,7 +283,7 @@ def validate_notebook_params(
     if mode_key not in _VALID_MODES:
         raise ValueError(
             f"Unsupported mode '{{mode_val}}'. "
-            "Expected 'finbert', 'fbpa', 'no-news', or 'rules-only'."
+            "Expected 'finbert', 'hybrid', 'fbpa', 'no-news', or 'rules-only'."
         )
     feed_key = (feed_val or "").strip().lower()
     if feed_key not in _VALID_FEEDS:
@@ -306,13 +310,27 @@ def validate_notebook_params(
     if bool(trailing_stop_val) and float(stop_loss_pct_val) <= 0.0 and float(stop_atr_mult_val) <= 0.0:
         raise ValueError("trailing_stop requires stop_loss_pct > 0 or stop_atr_mult > 0.")
 
-    if mode_key == "finbert":
-        if not (finbert_model_val or "").strip():
-            raise ValueError("finbert_model must be a non-empty string when mode is 'finbert'.")
+    if mode_key in ("finbert", "hybrid"):
+        fb_raw = (finbert_model_val or "").strip()
+        fb_parts = [part.strip() for part in fb_raw.split(",")] if fb_raw else []
+        if not fb_parts or any(not part for part in fb_parts):
+            raise ValueError(
+                f"finbert_model must be a non-empty string (or comma-separated list) when mode is '{{mode_key}}'."
+            )
         device_key = (finbert_device_val or "").strip().lower()
         if device_key not in _VALID_DEVICES:
             raise ValueError(
                 f"Unsupported finbert_device '{{finbert_device_val}}'. "
+                "Expected 'auto', 'cuda', 'cpu', or 'mps'."
+            )
+
+    if mode_key == "hybrid":
+        if not (hf_llm_model_val or "").strip():
+            raise ValueError("hf_llm_model must be a non-empty string when mode is 'hybrid'.")
+        hf_dev_key = (hf_llm_device_val or "").strip().lower()
+        if hf_dev_key not in _VALID_DEVICES:
+            raise ValueError(
+                f"Unsupported hf_llm_device '{{hf_llm_device_val}}'. "
                 "Expected 'auto', 'cuda', 'cpu', or 'mps'."
             )
 
@@ -357,6 +375,8 @@ start_dt, end_dt, parsed_tickers = validate_notebook_params(
     stop_loss_pct,
     trailing_stop,
     stop_atr_mult,
+    hf_llm_model_val=hf_llm_model,
+    hf_llm_device_val=hf_llm_device,
 )
 
 alpaca_key_env = (os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID") or "").strip()
@@ -428,6 +448,8 @@ report = fbpa_backtest.run_backtest(
     deepseek_model=(deepseek_model or "").strip() or fbpa_backtest.DEFAULT_DEEPSEEK_MODEL,
     finbert_model=(finbert_model or "").strip() or fbpa_engine.DEFAULT_FINBERT_MODEL,
     finbert_device=(finbert_device or "auto").strip().lower(),
+    hf_llm_model=(hf_llm_model or "").strip() or fbpa_engine.DEFAULT_HF_LLM_MODEL,
+    hf_llm_device=(hf_llm_device or "auto").strip().lower(),
     stop_loss_pct=float(stop_loss_pct),
     trailing_stop=bool(trailing_stop),
     stop_atr_mult=float(stop_atr_mult),
@@ -561,11 +583,12 @@ def build_notebook_dict(
         "`universe.py`, `fbpa_engine.py`, and `backtest.py`.\n\n"
         "## Supported Modes\n"
         "- `finbert` (default): local HuggingFace FinBERT (`ProsusAI/finbert`) Fact layer + deterministic Price/Action layers (no `DEEPSEEK_API_KEY` required).\n"
+        "- `hybrid`: local FinBERT Fact encoder(s) (single or comma-separated models) + local HuggingFace causal instruct LLM (`Qwen/Qwen2.5-3B-Instruct`) for Market Strategist, Targeted Audit, and `K=3` Portfolio Manager layers (no `DEEPSEEK_API_KEY` required).\n"
         "- `fbpa`: decoupled DeepSeek Fact / Price / Action layers (`DEEPSEEK_API_KEY` required).\n"
         "- `no-news`: DeepSeek ablation with headlines stripped (`DEEPSEEK_API_KEY` required).\n"
         "- `rules-only`: zero-LLM SPY Buy-and-Hold and 1/20-Day MA baseline (no `DEEPSEEK_API_KEY` required).\n\n"
         "## Quick Start\n"
-        "1. For `finbert` mode, optionally select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`) for faster headline scoring.\n"
+        "1. For `finbert` or `hybrid` mode, select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`) for faster scoring and local LLM generation.\n"
         "2. Run **Cell 1** to install missing dependencies and unpack the bundled `scripts/` package.\n"
         "3. Add `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (plus optional `DEEPSEEK_API_KEY` for `fbpa`/`no-news`) "
         "to Colab Secrets or paste them in **Cell 2**.\n"

@@ -358,6 +358,87 @@ class TestBuildColabNotebook(unittest.TestCase):
         mock_universe.resolve_universe.assert_not_called()
         mock_bt.run_backtest.assert_not_called()
 
+    def test_hybrid_mode_colab_params_validation_and_forwarding(self):
+        mod = _load_builder()
+        nb = mod.build_notebook_dict(
+            SCRIPTS_DIR, default_start="2026-11-01", default_end="2026-11-30"
+        )
+        params_src = "".join(nb["cells"][3]["source"])
+        run_src = "".join(nb["cells"][4]["source"])
+        ns = {}
+        exec(compile(params_src, "cell_3.py", "exec"), ns)
+
+        self.assertEqual(ns["mode"], "finbert")
+        self.assertIn("hybrid", ns["_VALID_MODES"])
+        self.assertIn('"hybrid"', params_src)
+        self.assertEqual(ns["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
+        self.assertEqual(ns["hf_llm_device"], "auto")
+        self.assertEqual(ns["deepseek_model"], "deepseek-v4-pro")
+
+        # hybrid mode requires no DEEPSEEK_API_KEY
+        start_dt, end_dt, _ = ns["validate_notebook_params"](
+            "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
+            100000.0, 5, 5, 10.0, "ProsusAI/finbert,yiyanghkust/finbert-tone", "auto", "",
+            hf_llm_model_val="Qwen/Qwen2.5-3B-Instruct",
+            hf_llm_device_val="cuda",
+        )
+        self.assertEqual(start_dt.isoformat(), "2026-11-01")
+        self.assertEqual(end_dt.isoformat(), "2026-11-30")
+
+        # hybrid validates empty finbert segment, empty hf_llm_model, and invalid hf_llm_device
+        with self.assertRaises(ValueError):
+            ns["validate_notebook_params"](
+                "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
+                100000.0, 5, 5, 10.0, "ProsusAI/finbert,", "auto", "",
+                hf_llm_model_val="Qwen/Qwen2.5-3B-Instruct", hf_llm_device_val="auto",
+            )
+        with self.assertRaises(ValueError):
+            ns["validate_notebook_params"](
+                "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
+                100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
+                hf_llm_model_val="  ", hf_llm_device_val="auto",
+            )
+        with self.assertRaises(ValueError):
+            ns["validate_notebook_params"](
+                "spus", "", "2026-11-01", "2026-11-30", "hybrid", "iex",
+                100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
+                hf_llm_model_val="Qwen/Qwen2.5-3B-Instruct", hf_llm_device_val="tpu",
+            )
+
+        # Cell 4 forwards hf_llm_model and hf_llm_device without DEEPSEEK_API_KEY
+        mock_universe = MagicMock()
+        mock_universe.resolve_universe.return_value = ["AAPL"]
+        mock_bt = MagicMock()
+        mock_bt.DEFAULT_WARMUP_DAYS = 45
+        mock_bt.DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
+        mock_bt._BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+        mock_bt.get_trading_days.return_value = []
+        mock_bt.fetch_daily_bars_batched.return_value = {}
+        mock_bt.run_backtest.return_value = {"trades": []}
+        mock_bt.format_summary.return_value = "summary"
+        mock_eng = MagicMock()
+        mock_eng.DEFAULT_FINBERT_MODEL = "ProsusAI/finbert"
+        mock_eng.DEFAULT_HF_LLM_MODEL = "Qwen/Qwen2.5-3B-Instruct"
+
+        run_ns = dict(ns)
+        run_ns.update(
+            {
+                "mode": "hybrid",
+                "hf_llm_model": "Qwen/Qwen2.5-3B-Instruct",
+                "hf_llm_device": "cuda",
+                "fbpa_universe": mock_universe,
+                "fbpa_backtest": mock_bt,
+                "fbpa_engine": mock_eng,
+                "LOG_PATH": "/tmp/unused_fbpa.log",
+                "CSV_PATH": "/tmp/unused_fbpa.csv",
+            }
+        )
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=True):
+            exec(compile(run_src, "cell_4.py", "exec"), run_ns)
+        self.assertEqual(mock_bt.run_backtest.call_args.kwargs["mode"], "hybrid")
+        self.assertEqual(mock_bt.run_backtest.call_args.kwargs["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
+        self.assertEqual(mock_bt.run_backtest.call_args.kwargs["hf_llm_device"], "cuda")
+
     def test_cell5_charts_zero_and_nonempty_trades_headless(self):
         mod = _load_builder()
         nb = mod.build_notebook_dict(

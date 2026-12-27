@@ -5,8 +5,8 @@ Covers both the Phase 1 standalone Python backtester and the Phase 2 self-hosted
 ## Architecture
 
 - `scripts/universe.py` - Resolves `--check spus`, `--check sp500`, `--universe-file`, or explicit `[TICKERS ...]` with 24-hour CSV caching and optional Alpaca tradability filtering.
-- `scripts/fbpa_engine.py` - Builds causal snapshots strictly bounded to `<= D 16:00 ET` (with headline deduplication and optional ticker de-identification), runs either decoupled DeepSeek Fact / Price / Action layers (`K=3`, `temperature=0.3`, at most one targeted audit) or a local HuggingFace FinBERT Fact layer (`ProsusAI/finbert`) with deterministic Price / Action layers (`--mode finbert`), and applies strict entry and hysteretic exit rules.
-- `scripts/backtest.py` - Batches historical Alpaca daily bars and bounded news, ranks daily event candidates, executes a next-open portfolio state machine (sells before buys, gap-up cash clamping, anchored `days_held` and `entry_date` across top-ups, settlement at `--end` close), supports `fbpa`, `no-news`, `finbert`, and `rules-only` modes, computes `SPY Buy-and-Hold` and `SPY 1/20-Day MA` baselines, and exports summary tables, CSV trades, strict JSON (`allow_nan=False`), and execution logs.
+- `scripts/fbpa_engine.py` - Builds causal snapshots strictly bounded to `<= D 16:00 ET` (with headline deduplication and optional ticker de-identification), runs decoupled DeepSeek Fact / Price / Action layers (`K=3`, `temperature=0.3`, at most one targeted audit), a local HuggingFace FinBERT Fact layer (`--mode finbert`) with deterministic Price / Action layers, or a local hybrid multi-model pipeline (`--mode hybrid`: FinBERT Fact encoder(s) + local causal instruct LLM for Price / Audit / Action), and applies strict entry and hysteretic exit rules.
+- `scripts/backtest.py` - Batches historical Alpaca daily bars and bounded news, ranks daily event candidates, executes a next-open portfolio state machine (sells before buys, gap-up cash clamping, anchored `days_held` and `entry_date` across top-ups, settlement at `--end` close), supports `fbpa`, `no-news`, `finbert`, `hybrid`, and `rules-only` modes, computes `SPY Buy-and-Hold` and `SPY 1/20-Day MA` baselines, and exports summary tables, CSV trades, strict JSON (`allow_nan=False`), and execution logs.
 - `scripts/build_colab_notebook.py` & `fbpa_swing_backtest_colab.ipynb` - Bundles `universe.py`, `fbpa_engine.py`, and `backtest.py` into a standalone 5-cell Google Colab backtest notebook with `--check` freshness verification.
 - `scripts/log_run.py` - Phase 2 SQLite WAL schema and event logger (`runs`, `node_events`, `evaluations`, `positions`, `orders`) storing state at `/workspace/logs/fbpa-swing/fbpa_logs.db` (`FBPA_DB_PATH` / `LOG_DB_PATH`).
 - `scripts/evaluate_daily.py` - Phase 2 Pass 1 (`16:05 ET`) evaluator that reconciles open `fbpa_` positions against Alpaca Paper, expires stale orders, evaluates held positions and fresh-news candidates, and queues next-open `PENDING` orders.
@@ -19,7 +19,7 @@ Covers both the Phase 1 standalone Python backtester and the Phase 2 self-hosted
 - Python 3.12+
 - `alpaca-py` and `pandas` (already listed in root `requirements.txt`)
 - Optional `tabulate` (falls back cleanly to plain-text tables if not installed)
-- Optional `transformers` and `torch` (only required for `--mode finbert`; `fbpa`, `no-news`, and `rules-only` modes do not import them)
+- Optional `transformers` and `torch` (required for `--mode finbert` and `--mode hybrid`; `fbpa`, `no-news`, and `rules-only` modes do not import them)
 
 Export credentials before running:
 
@@ -63,6 +63,19 @@ python3 n8n/fbpa-swing/scripts/backtest.py \
   --csv n8n/fbpa-swing/logs/spus_finbert.csv
 ```
 
+Local hybrid multi-model `transformers` run (FinBERT Fact encoder(s) + local instruct LLM for Price, Targeted Audit, and `K=3` Action; `DEEPSEEK_API_KEY` not required):
+
+```bash
+python3 n8n/fbpa-swing/scripts/backtest.py \
+  --check spus \
+  --start 2026-06-01 --end 2026-12-01 \
+  --mode hybrid \
+  --finbert-model ProsusAI/finbert --finbert-device auto \
+  --hf-llm-model Qwen/Qwen2.5-3B-Instruct --hf-llm-device auto \
+  --fee-bps 10 --feed sip \
+  --csv n8n/fbpa-swing/logs/spus_hybrid.csv
+```
+
 No-news ablation (same daily news-filtered candidates, headlines stripped, News Analyst call skipped):
 
 ```bash
@@ -97,7 +110,7 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | --- | --- | --- |
 | `--check {spus,sp500}` | none | Constituent universe preset (or pass `--universe-file` or positional `TICKERS`) |
 | `--start` / `--end` | required | Backtest evaluation window (`YYYY-MM-DD`); bars load with a 45-day warmup |
-| `--mode {fbpa,no-news,finbert,rules-only}` | `fbpa` | Decision pipeline mode (`finbert` and `rules-only` do not require `DEEPSEEK_API_KEY`) |
+| `--mode {fbpa,no-news,finbert,hybrid,rules-only}` | `fbpa` | Decision pipeline mode (`finbert`, `hybrid`, and `rules-only` do not require `DEEPSEEK_API_KEY`) |
 | `--horizon` | `5` | Maximum holding period in trading days |
 | `--equity` | `100000.0` | Starting account equity |
 | `--no-compound` | off | Size positions from starting equity instead of MTM equity |
@@ -115,9 +128,11 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 | `--exit-u-max` / `--exit-e-max` | `0.45` / `-0.10` | Hysteretic exit floors |
 | `--deidentify` | off | Replace ticker symbol mentions in news text with `[ENTITY_0]` |
 | `--feed {sip,iex}` | `sip` | Alpaca historical bar feed |
-| `--deepseek-model` | `deepseek-chat` | DeepSeek chat completion model |
-| `--finbert-model` | `ProsusAI/finbert` | HuggingFace FinBERT model identifier for `--mode finbert` |
-| `--finbert-device {auto,cpu,cuda,mps}` | `auto` | Inference device for `--mode finbert` |
+| `--deepseek-model` | `deepseek-v4-pro` | DeepSeek chat completion model |
+| `--finbert-model` | `ProsusAI/finbert` | HuggingFace 3-class sentiment model(s), comma-separated, for `--mode finbert` / `--mode hybrid` |
+| `--finbert-device {auto,cpu,cuda,mps}` | `auto` | Inference device for `--mode finbert` / `--mode hybrid` Fact encoder |
+| `--hf-llm-model` | `Qwen/Qwen2.5-3B-Instruct` | HuggingFace causal instruct model for `--mode hybrid` Price / Audit / Action layers |
+| `--hf-llm-device {auto,cpu,cuda,mps}` | `auto` | Inference device for `--mode hybrid` causal instruct LLM |
 | `--csv` | none | Export closed trades CSV (includes header row even with zero trades) |
 | `--json` | off | Emit strict JSON report to stdout (`allow_nan=False`) |
 | `--log-file` / `--no-log-file` | auto `.log` | Override or disable DEBUG file log in `n8n/fbpa-swing/logs/` |
@@ -130,7 +145,7 @@ Use `--universe-file path/to/constituents.csv` to override remote SPUS / S&P 500
 - Orders decided after close on `D` execute at `D+1` bar open: all `Sell` orders execute first, then `Buy` and `TopUp` orders execute in rank order with share counts clamped to available cash including fees.
 - `TopUp` orders keep `entry_date` and `days_held` anchored to the initial entry date so positions cannot bypass `--horizon`.
 - Positions still open at `--end` close settle at `--end` close with exit fees applied.
-- On `--mode fbpa`, `--mode no-news`, and `--mode finbert`, per-snapshot malformed model outputs or runtime inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat); on `--mode finbert`, missing `transformers`/`torch` or an unavailable explicit `--finbert-device` (`cuda`/`mps`) raises `RuntimeError` up front (fail-fast).
+- On `--mode fbpa`, `--mode no-news`, `--mode finbert`, and `--mode hybrid`, per-snapshot malformed model outputs or runtime inference/API errors fall back safely to `Hold` (if holding) or `Wait` (if flat); on `--mode finbert` and `--mode hybrid`, missing `transformers`/`torch` or an unavailable explicit device (`cuda`/`mps`) raises `RuntimeError` up front (fail-fast).
 
 ## Phase 2: n8n Automation, SQLite DB & Dashboard UI
 
@@ -165,7 +180,7 @@ python3 n8n/fbpa-swing/scripts/evaluate_daily.py \
   --check spus --mode fbpa --feed iex --stop-loss-pct 15.0 --json
 ```
 
-Key flags: positional `[TICKERS ...]`, `--check {spus,sp500}` (defaults to `spus`), `--universe-file`, `--mode {fbpa,no-news,finbert}` (default `fbpa`), `--feed {sip,iex}` (default `iex`), `--horizon 5`, `--max-positions 5`, `--equity FLOAT`, `--no-compound` (requires explicit `--equity > 0`), `--fee-bps 10.0`, `--stop-loss-pct 15.0` (`0` disables; mutually exclusive with `--stop-atr-mult > 0`), `--stop-atr-mult 0.0`, `--trailing-stop`, `--max-candidates-per-day 10`, `--max-news-symbols 3`, `--deidentify`, `--deepseek-model deepseek-chat`, `--finbert-model ProsusAI/finbert`, `--finbert-device auto`, `--date YYYY-MM-DD`, `--db PATH`, `--json`.
+Key flags: positional `[TICKERS ...]`, `--check {spus,sp500}` (defaults to `spus`), `--universe-file`, `--mode {fbpa,no-news,finbert,hybrid}` (default `fbpa`), `--feed {sip,iex}` (default `iex`), `--horizon 5`, `--max-positions 5`, `--equity FLOAT`, `--no-compound` (requires explicit `--equity > 0`), `--fee-bps 10.0`, `--stop-loss-pct 15.0` (`0` disables; mutually exclusive with `--stop-atr-mult > 0`), `--stop-atr-mult 0.0`, `--trailing-stop`, `--max-candidates-per-day 10`, `--max-news-symbols 3`, `--deidentify`, `--deepseek-model deepseek-v4-pro`, `--finbert-model ProsusAI/finbert`, `--finbert-device auto`, `--hf-llm-model Qwen/Qwen2.5-3B-Instruct`, `--hf-llm-device auto`, `--date YYYY-MM-DD`, `--db PATH`, `--json`.
 
 Pass 2 market-open execution (`scripts/execute_orders.py`, defaults to `--dry-run`):
 
@@ -211,10 +226,10 @@ Safety invariants:
 
 Upload `n8n/fbpa-swing/fbpa_swing_backtest_colab.ipynb` to Google Colab to run the backtester standalone without cloning the repository:
 
-1. For `finbert` mode (the notebook default), optionally select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`) for faster headline scoring.
+1. For `finbert` (the notebook default) or `hybrid` mode, select a GPU runtime (`Runtime -> Change runtime type -> T4 GPU`) for faster headline scoring and local LLM generation.
 2. Run **Cell 1** to install any missing dependencies (`alpaca-py`, `pandas`, `tabulate`, `matplotlib`, `transformers`, `torch`) and unpack the bundled `universe.py`, `fbpa_engine.py`, and `backtest.py` modules.
 3. Add `ALPACA_API_KEY` and `ALPACA_SECRET_KEY` (plus optional `DEEPSEEK_API_KEY` if switching `mode` to `fbpa` or `no-news`) in Colab Secrets or paste them into **Cell 2**.
-4. Configure universe (`spus`, `sp500`, or `custom_tickers`), date range, `mode`, `feed` (`sip`/`iex`), equity, horizon, max positions, fees, and `finbert_model` / `finbert_device` / `deepseek_model` in **Cell 3**.
+4. Configure universe (`spus`, `sp500`, or `custom_tickers`), date range, `mode` (`finbert`, `hybrid`, `fbpa`, `no-news`, `rules-only`), `feed` (`sip`/`iex`), equity, horizon, max positions, fees, and `finbert_model` / `finbert_device` / `hf_llm_model` / `hf_llm_device` / `deepseek_model` in **Cell 3**.
 5. Run **Cell 4** to execute the backtest and print the summary/trades, then **Cell 5** for the equity curve, drawdown, closed-trade net P&L charts, and `fbpa_trades.csv` download.
 
 After modifying `n8n/fbpa-swing/scripts/universe.py`, `fbpa_engine.py`, or `backtest.py`, rebuild and verify the notebook:
