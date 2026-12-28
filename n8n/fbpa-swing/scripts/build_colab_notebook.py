@@ -198,8 +198,8 @@ print("DEEPSEEK_API_KEY:", "set" if os.environ.get("DEEPSEEK_API_KEY") else "not
 
 def _build_cell_3_parameters(default_start: str, default_end: str) -> str:
     return f'''#@title 3. Backtest Parameters
-universe_preset = "spus"  #@param ["spus", "sp500", "custom_tickers"]
-#@markdown Comma or space-separated tickers (required when universe_preset is custom_tickers).
+universe_preset = "spus"  #@param ["spus", "crypto", "spus_and_crypto", "sp500", "custom_tickers"]
+#@markdown Comma or space-separated tickers (e.g. AAPL, BTC/USD when universe_preset is custom_tickers).
 tickers = ""  #@param {{type:"string"}}
 start_date = "{default_start}"  #@param {{type:"date"}}
 end_date = "{default_end}"  #@param {{type:"date"}}
@@ -226,7 +226,7 @@ import math
 import re
 from datetime import date
 
-_VALID_UNIVERSE_PRESETS = frozenset({{"spus", "sp500", "custom_tickers"}})
+_VALID_UNIVERSE_PRESETS = frozenset({{"spus", "crypto", "spus_and_crypto", "sp500", "custom_tickers"}})
 _VALID_MODES = frozenset({{"finbert", "hybrid", "fbpa", "no-news", "rules-only"}})
 _VALID_FEEDS = frozenset({{"sip", "iex"}})
 _VALID_DEVICES = frozenset({{"auto", "cuda", "cpu", "mps"}})
@@ -270,7 +270,7 @@ def validate_notebook_params(
     if preset_key not in _VALID_UNIVERSE_PRESETS:
         raise ValueError(
             f"Unsupported universe_preset '{{universe_preset_val}}'. "
-            "Expected 'spus', 'sp500', or 'custom_tickers'."
+            "Expected 'spus', 'crypto', 'spus_and_crypto', 'sp500', or 'custom_tickers'."
         )
     parsed = parse_tickers_input(tickers_raw)
     if preset_key == "custom_tickers" and not parsed:
@@ -358,7 +358,7 @@ import os
 from datetime import timedelta
 import pandas as pd
 from alpaca.data.enums import DataFeed
-from alpaca.data.historical import NewsClient, StockHistoricalDataClient
+from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient, StockHistoricalDataClient
 from alpaca.trading.client import TradingClient
 
 deepseek_key_env = (os.environ.get("DEEPSEEK_API_KEY") or "").strip()
@@ -410,7 +410,18 @@ universe = fbpa_universe.resolve_universe(
     trading_client=trading_client,
 )
 selected_feed = DataFeed.SIP if feed.strip().lower() == "sip" else DataFeed.IEX
-trading_days = fbpa_backtest.get_trading_days(data_client, start_dt, end_dt, selected_feed)
+_has_crypto = _preset in ("crypto", "spus_and_crypto") or any(
+    fbpa_universe.is_crypto_symbol(sym) for sym in universe
+)
+crypto_data_client = CryptoHistoricalDataClient(alpaca_key_env, alpaca_secret_env) if _has_crypto else None
+trading_days = fbpa_backtest.get_trading_days(
+    data_client,
+    start_dt,
+    end_dt,
+    selected_feed,
+    symbols=universe,
+    crypto_data_client=crypto_data_client,
+)
 bars_start = start_dt - timedelta(days=fbpa_backtest.DEFAULT_WARMUP_DAYS)
 fbpa_backtest.logger.info(
     "Fetching daily bars for %d symbol(s) (%s to %s)...",
@@ -419,7 +430,12 @@ fbpa_backtest.logger.info(
     end_dt.isoformat(),
 )
 all_bars = fbpa_backtest.fetch_daily_bars_batched(
-    data_client, universe + ["SPY"], bars_start, end_dt, selected_feed
+    data_client,
+    universe + ["SPY"],
+    bars_start,
+    end_dt,
+    selected_feed,
+    crypto_data_client=crypto_data_client,
 )
 fbpa_backtest.logger.info(
     "Loaded bars for %d/%d universe symbol(s) across %d trading day(s).",

@@ -450,6 +450,67 @@ class TestBuildColabNotebook(unittest.TestCase):
         self.assertEqual(mock_bt.run_backtest.call_args.kwargs["hf_llm_device"], "cuda")
         self.assertEqual(mock_eng.PolicyConfig.call_args.kwargs["k_samples"], 1)
 
+    def test_crypto_presets_mixed_tickers_and_crypto_client_forwarding(self):
+        mod = _load_builder()
+        nb = mod.build_notebook_dict(
+            SCRIPTS_DIR, default_start="2026-11-01", default_end="2026-11-30"
+        )
+        params_src = "".join(nb["cells"][3]["source"])
+        run_src = "".join(nb["cells"][4]["source"])
+        ns = {}
+        exec(compile(params_src, "cell_3.py", "exec"), ns)
+
+        self.assertIn("crypto", ns["_VALID_UNIVERSE_PRESETS"])
+        self.assertIn("spus_and_crypto", ns["_VALID_UNIVERSE_PRESETS"])
+        self.assertEqual(
+            ns["parse_tickers_input"]("btc/usd, AAPL, eth/usd"),
+            ["BTC/USD", "AAPL", "ETH/USD"],
+        )
+        ns["validate_notebook_params"](
+            "crypto", "", "2026-11-01", "2026-11-30", "finbert", "sip",
+            100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
+        )
+        ns["validate_notebook_params"](
+            "spus_and_crypto", "", "2026-11-01", "2026-11-30", "finbert", "sip",
+            100000.0, 5, 5, 10.0, "ProsusAI/finbert", "auto", "",
+        )
+
+        mock_universe = MagicMock()
+        mock_universe.is_crypto_symbol.side_effect = lambda s: "/" in str(s)
+        mock_universe.resolve_universe.return_value = ["AAPL", "BTC/USD"]
+        mock_bt = MagicMock()
+        mock_bt.DEFAULT_WARMUP_DAYS = 45
+        mock_bt.DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
+        mock_bt._BAR_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
+        mock_bt.get_trading_days.return_value = []
+        mock_bt.fetch_daily_bars_batched.return_value = {}
+        mock_bt.run_backtest.return_value = {"trades": []}
+        mock_bt.format_summary.return_value = "summary"
+        mock_eng = MagicMock()
+        mock_eng.DEFAULT_FINBERT_MODEL = "ProsusAI/finbert"
+        mock_eng.DEFAULT_HF_LLM_MODEL = "Qwen/Qwen2.5-3B-Instruct"
+
+        run_ns = dict(ns)
+        run_ns.update(
+            {
+                "universe_preset": "spus_and_crypto",
+                "mode": "finbert",
+                "fbpa_universe": mock_universe,
+                "fbpa_backtest": mock_bt,
+                "fbpa_engine": mock_eng,
+                "LOG_PATH": "/tmp/unused_fbpa.log",
+                "CSV_PATH": "/tmp/unused_fbpa.csv",
+            }
+        )
+        with patch.dict(os.environ, {"ALPACA_API_KEY": "k", "ALPACA_SECRET_KEY": "s"}, clear=True):
+            exec(compile(run_src, "cell_4.py", "exec"), run_ns)
+
+        td_kwargs = mock_bt.get_trading_days.call_args.kwargs
+        self.assertEqual(td_kwargs["symbols"], ["AAPL", "BTC/USD"])
+        self.assertIsNotNone(td_kwargs["crypto_data_client"])
+        fb_kwargs = mock_bt.fetch_daily_bars_batched.call_args.kwargs
+        self.assertIsNotNone(fb_kwargs["crypto_data_client"])
+
     def test_cell5_charts_zero_and_nonempty_trades_headless(self):
         mod = _load_builder()
         nb = mod.build_notebook_dict(
