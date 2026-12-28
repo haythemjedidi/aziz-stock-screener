@@ -17,8 +17,8 @@ from typing import Any
 
 import pandas as pd
 from alpaca.data.enums import DataFeed
-from alpaca.data.historical import NewsClient, StockHistoricalDataClient
-from alpaca.data.requests import NewsRequest, StockBarsRequest
+from alpaca.data.historical import CryptoHistoricalDataClient, NewsClient, StockHistoricalDataClient
+from alpaca.data.requests import CryptoBarsRequest, NewsRequest, StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
 from alpaca.trading.client import TradingClient
 
@@ -39,7 +39,7 @@ from scripts.fbpa_engine import (
     load_finbert_scorer,
     load_hf_llm_caller,
 )
-from scripts.universe import resolve_universe
+from scripts.universe import crypto_news_symbol, is_crypto_symbol, normalize_symbol, resolve_universe
 
 BARS_BATCH_SIZE = 200
 NEWS_BATCH_SIZE = 50
@@ -56,6 +56,7 @@ _PRIOR_VOL_WINDOW = 20
 _ATR_PERIOD = 14
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
+_CRYPTO_TRADING_DAYS_PER_YEAR = 365.0
 _VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "hybrid", "rules-only"})
 _EXIT_REASON_KEYS = ("stop_loss", "hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
 TRADE_CSV_COLUMNS = [
@@ -85,7 +86,7 @@ def _to_date(value: Any) -> date:
     return date.fromisoformat(str(value)[:10])
 
 
-def _to_et_datetime(value: Any, assume_tz: timezone | Any = timezone.utc) -> datetime | None:
+def _parse_datetime(value: Any, target_tz: Any, assume_tz: Any = timezone.utc) -> datetime | None:
     if value is None:
         return None
     if isinstance(value, str):
@@ -103,11 +104,26 @@ def _to_et_datetime(value: Any, assume_tz: timezone | Any = timezone.utc) -> dat
 
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=assume_tz)
-    return dt.astimezone(ET_TZ)
+    return dt.astimezone(target_tz)
+
+
+def _to_et_datetime(value: Any, assume_tz: timezone | Any = timezone.utc) -> datetime | None:
+    return _parse_datetime(value, ET_TZ, assume_tz=assume_tz)
+
+
+def _to_utc_datetime(value: Any, assume_tz: timezone | Any = timezone.utc) -> datetime | None:
+    return _parse_datetime(value, timezone.utc, assume_tz=assume_tz)
 
 
 def _clean_symbols(symbols: list[str]) -> list[str]:
-    return list(dict.fromkeys(sym.strip().upper() for sym in symbols if isinstance(sym, str) and sym.strip()))
+    cleaned: list[str] = []
+    for raw in symbols:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        norm = normalize_symbol(raw) or raw.strip().upper()
+        if norm not in cleaned:
+            cleaned.append(norm)
+    return cleaned
 
 
 def _normalize_bar_frame(bars: pd.DataFrame, max_date: date | None = None) -> pd.DataFrame:
@@ -124,18 +140,22 @@ def _normalize_bar_frame(bars: pd.DataFrame, max_date: date | None = None) -> pd
     return df.sort_values("date").drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
 
 
-def _bars_to_dataframe(raw_bars: list[Any], start_date: date, end_date: date) -> pd.DataFrame:
+def _bars_to_dataframe(raw_bars: list[Any], start_date: date, end_date: date, use_utc: bool = False) -> pd.DataFrame:
     rows: list[tuple[datetime, dict[str, Any]]] = []
     for bar in raw_bars:
-        ts_et = _to_et_datetime(getattr(bar, "timestamp", None))
-        if ts_et is None:
+        ts = (
+            _to_utc_datetime(getattr(bar, "timestamp", None))
+            if use_utc
+            else _to_et_datetime(getattr(bar, "timestamp", None))
+        )
+        if ts is None:
             continue
-        bar_date = ts_et.date()
+        bar_date = ts.date()
         if bar_date < start_date or bar_date > end_date:
             continue
         rows.append(
             (
-                ts_et,
+                ts,
                 {
                     "date": bar_date,
                     "open": float(getattr(bar, "open")),
@@ -159,37 +179,66 @@ def fetch_daily_bars_batched(
     start_date: date,
     end_date: date,
     feed: DataFeed,
+    crypto_data_client=None,
 ) -> dict[str, pd.DataFrame]:
-    """Fetch daily Alpaca bars in batches of 200 and normalize columns/dates in ET."""
+    """Fetch daily Alpaca equity and/or crypto bars in batches of 200 (ET stocks, UTC crypto)."""
     clean_symbols = _clean_symbols(symbols)
     if not clean_symbols or end_date < start_date:
         return {}
 
-    start_dt = datetime.combine(start_date, time(0, 0), tzinfo=ET_TZ)
-    end_dt = datetime.combine(end_date, time(23, 59, 59), tzinfo=ET_TZ)
+    eq_symbols = [sym for sym in clean_symbols if not is_crypto_symbol(sym)]
+    cr_symbols = [sym for sym in clean_symbols if is_crypto_symbol(sym)]
     result: dict[str, pd.DataFrame] = {}
 
-    for i in range(0, len(clean_symbols), BARS_BATCH_SIZE):
-        batch = clean_symbols[i : i + BARS_BATCH_SIZE]
-        req = StockBarsRequest(
-            symbol_or_symbols=batch,
-            timeframe=TimeFrame.Day,
-            start=start_dt,
-            end=end_dt,
-            feed=feed,
-        )
-        resp = data_client.get_stock_bars(req)
-        if resp is None:
-            continue
-        raw_data = resp.data if hasattr(resp, "data") and isinstance(resp.data, dict) else resp
-        if not isinstance(raw_data, dict):
-            continue
-        for sym, sym_bars in raw_data.items():
-            if not sym_bars:
+    if eq_symbols and data_client is not None:
+        start_dt = datetime.combine(start_date, time(0, 0), tzinfo=ET_TZ)
+        end_dt = datetime.combine(end_date, time(23, 59, 59), tzinfo=ET_TZ)
+        for i in range(0, len(eq_symbols), BARS_BATCH_SIZE):
+            batch = eq_symbols[i : i + BARS_BATCH_SIZE]
+            req = StockBarsRequest(
+                symbol_or_symbols=batch,
+                timeframe=TimeFrame.Day,
+                start=start_dt,
+                end=end_dt,
+                feed=feed,
+            )
+            resp = data_client.get_stock_bars(req)
+            if resp is None:
                 continue
-            df = _bars_to_dataframe(sym_bars, start_date, end_date)
-            if not df.empty:
-                result[sym.strip().upper()] = df
+            raw_data = resp.data if hasattr(resp, "data") and isinstance(resp.data, dict) else resp
+            if not isinstance(raw_data, dict):
+                continue
+            for sym, sym_bars in raw_data.items():
+                if not sym_bars:
+                    continue
+                df = _bars_to_dataframe(sym_bars, start_date, end_date, use_utc=False)
+                if not df.empty:
+                    result[sym.strip().upper()] = df
+
+    if cr_symbols:
+        cr_client = crypto_data_client if crypto_data_client is not None else CryptoHistoricalDataClient()
+        start_utc = datetime.combine(start_date, time(0, 0), tzinfo=timezone.utc)
+        end_utc = datetime.combine(end_date, time(23, 59, 59), tzinfo=timezone.utc)
+        for i in range(0, len(cr_symbols), BARS_BATCH_SIZE):
+            batch = cr_symbols[i : i + BARS_BATCH_SIZE]
+            req = CryptoBarsRequest(
+                symbol_or_symbols=batch,
+                timeframe=TimeFrame.Day,
+                start=start_utc,
+                end=end_utc,
+            )
+            resp = cr_client.get_crypto_bars(req)
+            if resp is None:
+                continue
+            raw_data = resp.data if hasattr(resp, "data") and isinstance(resp.data, dict) else resp
+            if not isinstance(raw_data, dict):
+                continue
+            for sym, sym_bars in raw_data.items():
+                if not sym_bars:
+                    continue
+                df = _bars_to_dataframe(sym_bars, start_date, end_date, use_utc=True)
+                if not df.empty:
+                    result[sym.strip().upper()] = df
 
     return result
 
@@ -199,15 +248,31 @@ def get_trading_days(
     start_date: date,
     end_date: date,
     feed: DataFeed,
+    symbols: list[str] | None = None,
+    crypto_data_client=None,
 ) -> list[date]:
-    """Return sorted unique US trading dates in [start_date, end_date] from SPY daily bars."""
+    """Return sorted unique evaluation dates across SPY bars (and crypto 24/7 bars if present)."""
     if end_date < start_date:
         return []
-    bars_map = fetch_daily_bars_batched(data_client, ["SPY"], start_date, end_date, feed)
+    cr_symbols = [sym for sym in _clean_symbols(symbols or []) if is_crypto_symbol(sym)]
+    fetch_list = ["SPY"] + cr_symbols
+    bars_map = fetch_daily_bars_batched(
+        data_client,
+        fetch_list,
+        start_date,
+        end_date,
+        feed,
+        crypto_data_client=crypto_data_client,
+    )
+    all_dates: set[date] = set()
     spy_df = bars_map.get("SPY")
-    if spy_df is None or spy_df.empty:
-        return []
-    return sorted({d for d in spy_df["date"].tolist() if start_date <= d <= end_date})
+    if spy_df is not None and not spy_df.empty:
+        all_dates.update(d for d in spy_df["date"].tolist() if start_date <= d <= end_date)
+    for sym in cr_symbols:
+        cdf = bars_map.get(sym)
+        if cdf is not None and not cdf.empty:
+            all_dates.update(d for d in cdf["date"].tolist() if start_date <= d <= end_date)
+    return sorted(all_dates)
 
 
 def _extract_news_page(news_set: Any) -> tuple[list[Any], str | None]:
@@ -290,16 +355,27 @@ def fetch_bounded_news(
     if news_client is None or not clean_symbols:
         return result
 
+    news_to_universe: dict[str, list[str]] = {}
+    for sym in clean_symbols:
+        news_key = crypto_news_symbol(sym)
+        news_to_universe.setdefault(news_key, [])
+        if sym not in news_to_universe[news_key]:
+            news_to_universe[news_key].append(sym)
+        news_to_universe.setdefault(sym, [])
+        if sym not in news_to_universe[sym]:
+            news_to_universe[sym].append(sym)
+
     seen_per_symbol: dict[str, set[tuple[str, str, str]]] = {sym: set() for sym in clean_symbols}
 
     for i in range(0, len(clean_symbols), NEWS_BATCH_SIZE):
         batch = clean_symbols[i : i + NEWS_BATCH_SIZE]
+        api_batch = list(dict.fromkeys(crypto_news_symbol(sym) for sym in batch))
         page_token: str | None = None
         seen_tokens: set[str] = set()
 
         while True:
             req = NewsRequest(
-                symbols=",".join(batch),
+                symbols=",".join(api_batch),
                 start=start_et,
                 end=end_et,
                 sort="desc",
@@ -308,7 +384,13 @@ def fetch_bounded_news(
             articles, next_token = _extract_news_page(_fetch_news_page_with_retry(news_client, req))
 
             for article in articles:
-                art_symbols = _clean_symbols(list(getattr(article, "symbols", None) or []))
+                art_symbols = list(
+                    dict.fromkeys(
+                        s.strip().upper()
+                        for s in (getattr(article, "symbols", None) or [])
+                        if isinstance(s, str) and s.strip()
+                    )
+                )
                 if not (1 <= len(art_symbols) <= max_news_symbols):
                     continue
                 created_et = _to_et_datetime(getattr(article, "created_at", None))
@@ -321,19 +403,20 @@ def fetch_bounded_news(
                 source = str(getattr(article, "source", "") or "").strip()
                 dedup_key = (created_iso, headline, source)
 
-                for sym in art_symbols:
-                    if sym not in result or dedup_key in seen_per_symbol[sym]:
-                        continue
-                    seen_per_symbol[sym].add(dedup_key)
-                    result[sym].append(
-                        {
-                            "headline": headline,
-                            "summary": summary,
-                            "created_at": created_iso,
-                            "source": source,
-                            "symbols": list(art_symbols),
-                        }
-                    )
+                for raw_sym in art_symbols:
+                    for sym in news_to_universe.get(raw_sym, []):
+                        if sym not in result or dedup_key in seen_per_symbol[sym]:
+                            continue
+                        seen_per_symbol[sym].add(dedup_key)
+                        result[sym].append(
+                            {
+                                "headline": headline,
+                                "summary": summary,
+                                "created_at": created_iso,
+                                "source": source,
+                                "symbols": list(art_symbols),
+                            }
+                        )
 
             if not next_token or next_token in seen_tokens:
                 break
@@ -359,16 +442,20 @@ def rank_daily_candidates(
     held_norm = {s.strip().upper() for s in held_symbols}
 
     spy_df = _normalize_bar_frame(spy_bars, max_date=cutoff)
-    if spy_df.empty or spy_df["date"].iloc[-1] != cutoff:
+    if spy_df.empty:
         return []
-    spy_prior = spy_df[spy_df["date"] < cutoff]
-    if spy_prior.empty:
-        return []
-    spy_prev_close = float(spy_prior["close"].iloc[-1])
-    spy_close_d = float(spy_df["close"].iloc[-1])
-    if spy_prev_close <= 0.0 or not math.isfinite(spy_prev_close) or not math.isfinite(spy_close_d):
-        return []
-    r_spy_d = (spy_close_d / spy_prev_close) - 1.0
+    if spy_df["date"].iloc[-1] == cutoff:
+        spy_prior = spy_df[spy_df["date"] < cutoff]
+        if spy_prior.empty:
+            return []
+        spy_prev_close = float(spy_prior["close"].iloc[-1])
+        spy_close_d = float(spy_df["close"].iloc[-1])
+        if spy_prev_close <= 0.0 or not math.isfinite(spy_prev_close) or not math.isfinite(spy_close_d):
+            return []
+        r_spy_d = (spy_close_d / spy_prev_close) - 1.0
+    else:
+        # Weekend or US holiday: SPY is closed (carried forward -> 0% benchmark change).
+        r_spy_d = 0.0
 
     scored: list[tuple[float, str]] = []
     for raw_sym, news_items in news_by_symbol.items():
@@ -418,12 +505,14 @@ def _compute_equity_metrics(
     trade_pnls: list[float],
     exposed_days: int,
     exposure_pcts: list[float],
+    periods_per_year: float = _TRADING_DAYS_PER_YEAR,
 ) -> dict[str, Any]:
     ending_equity = float(equity_curve[-1]["equity"]) if equity_curve else float(starting_equity)
     total_return_pct = ((ending_equity / starting_equity) - 1.0) * 100.0
     n_days = len(equity_curve)
+    ann_factor = float(periods_per_year)
     if n_days > 0 and ending_equity > 0.0:
-        annualized_return_pct = (((ending_equity / starting_equity) ** (_TRADING_DAYS_PER_YEAR / n_days)) - 1.0) * 100.0
+        annualized_return_pct = (((ending_equity / starting_equity) ** (ann_factor / n_days)) - 1.0) * 100.0
     else:
         annualized_return_pct = 0.0
 
@@ -451,11 +540,11 @@ def _compute_equity_metrics(
     if len(daily_returns) >= 2:
         mean_r = statistics.fmean(daily_returns)
         std_r = statistics.stdev(daily_returns)
-        sharpe_ratio = (mean_r / std_r) * math.sqrt(_TRADING_DAYS_PER_YEAR) if std_r > 0.0 else 0.0
+        sharpe_ratio = (mean_r / std_r) * math.sqrt(ann_factor) if std_r > 0.0 else 0.0
         downside = [min(r, 0.0) for r in daily_returns]
         downside_dev = math.sqrt(sum(d * d for d in downside) / len(downside))
         sortino_ratio: float | None = (
-            (mean_r / downside_dev) * math.sqrt(_TRADING_DAYS_PER_YEAR) if downside_dev > 0.0 else None
+            (mean_r / downside_dev) * math.sqrt(ann_factor) if downside_dev > 0.0 else None
         )
     else:
         sharpe_ratio = 0.0
@@ -501,6 +590,7 @@ def _simulate_single_spy_rule(
     starting_equity: float,
     fee_rate: float,
     use_ma20: bool,
+    periods_per_year: float = _TRADING_DAYS_PER_YEAR,
 ) -> dict[str, Any]:
     bar_map = {
         row["date"]: (float(row["open"]), float(row["close"]))
@@ -516,34 +606,51 @@ def _simulate_single_spy_rule(
     session_exposure_pcts: list[float] = []
     pending_action: str | None = None
 
-    valid_days = [d for d in eval_days if d in bar_map]
-    last_idx = len(valid_days) - 1
-    for idx, day_d in enumerate(valid_days):
-        open_px, close_px = bar_map[day_d]
+    if not eval_days or not bar_map:
+        return _compute_equity_metrics(
+            equity_curve,
+            starting_equity,
+            total_fees,
+            trade_pnls,
+            session_exposed_days,
+            session_exposure_pcts,
+            periods_per_year=periods_per_year,
+        )
 
-        if pending_action == "buy" and shares == 0 and open_px > 0.0:
-            qty = math.floor(cash / (open_px * (1.0 + fee_rate)))
-            if qty >= 1:
-                notional = qty * open_px
+    prior_spy = spy_df[spy_df["date"] <= eval_days[0]]
+    last_close: float | None = float(prior_spy["close"].iloc[-1]) if not prior_spy.empty else None
+    last_idx = len(eval_days) - 1
+
+    for idx, day_d in enumerate(eval_days):
+        has_bar = day_d in bar_map
+        if has_bar:
+            open_px, close_px = bar_map[day_d]
+            if pending_action == "buy" and shares == 0 and open_px > 0.0:
+                qty = math.floor(cash / (open_px * (1.0 + fee_rate)))
+                if qty >= 1:
+                    notional = qty * open_px
+                    fee = notional * fee_rate
+                    cash -= notional + fee
+                    shares = qty
+                    entry_cost = notional + fee
+                    total_fees += fee
+            elif pending_action == "sell" and shares > 0:
+                notional = shares * open_px
                 fee = notional * fee_rate
-                cash -= notional + fee
-                shares = qty
-                entry_cost = notional + fee
+                proceeds = notional - fee
+                cash += proceeds
                 total_fees += fee
-        elif pending_action == "sell" and shares > 0:
-            notional = shares * open_px
-            fee = notional * fee_rate
-            proceeds = notional - fee
-            cash += proceeds
-            total_fees += fee
-            trade_pnls.append(proceeds - entry_cost)
-            shares = 0
-            entry_cost = 0.0
-        pending_action = None
+                trade_pnls.append(proceeds - entry_cost)
+                shares = 0
+                entry_cost = 0.0
+            pending_action = None
+            last_close = close_px
+        else:
+            close_px = last_close if last_close is not None else 0.0
 
-        invested = shares * close_px
+        invested = shares * close_px if (shares > 0 and close_px > 0.0) else 0.0
         equity = cash + invested
-        if shares > 0:
+        if shares > 0 and has_bar:
             session_exposed_days += 1
         session_exposure_pcts.append((invested / equity * 100.0) if equity > 0.0 else 0.0)
         equity_curve.append(
@@ -557,7 +664,7 @@ def _simulate_single_spy_rule(
         )
 
         if idx == last_idx:
-            if shares > 0:
+            if shares > 0 and close_px > 0.0:
                 notional = shares * close_px
                 fee = notional * fee_rate
                 proceeds = notional - fee
@@ -572,17 +679,18 @@ def _simulate_single_spy_rule(
                 equity_curve[-1]["positions"] = 0
             continue
 
-        if not use_ma20:
-            if shares == 0:
-                pending_action = "buy"
-        else:
-            hist = spy_df[spy_df["date"] <= day_d]
-            if len(hist) >= _MA20_WINDOW:
-                sma_20 = float(hist.tail(_MA20_WINDOW)["close"].mean())
-                if close_px > sma_20 and shares == 0:
+        if has_bar:
+            if not use_ma20:
+                if shares == 0:
                     pending_action = "buy"
-                elif close_px <= sma_20 and shares > 0:
-                    pending_action = "sell"
+            else:
+                hist = spy_df[spy_df["date"] <= day_d]
+                if len(hist) >= _MA20_WINDOW:
+                    sma_20 = float(hist.tail(_MA20_WINDOW)["close"].mean())
+                    if close_px > sma_20 and shares == 0:
+                        pending_action = "buy"
+                    elif close_px <= sma_20 and shares > 0:
+                        pending_action = "sell"
 
     return _compute_equity_metrics(
         equity_curve,
@@ -591,6 +699,7 @@ def _simulate_single_spy_rule(
         trade_pnls,
         session_exposed_days,
         session_exposure_pcts,
+        periods_per_year=periods_per_year,
     )
 
 
@@ -599,6 +708,7 @@ def simulate_spy_benchmarks(
     trading_days: list[date],
     starting_equity: float = 100_000.0,
     fee_bps: float = DEFAULT_FEE_BPS,
+    periods_per_year: float = _TRADING_DAYS_PER_YEAR,
 ) -> dict[str, dict]:
     """Simulate deterministic SPY Buy-and-Hold and 1/20-Day MA benchmarks with fees."""
     if starting_equity <= 0.0 or not math.isfinite(starting_equity):
@@ -610,8 +720,12 @@ def simulate_spy_benchmarks(
     spy_df = _normalize_bar_frame(spy_bars)
     eval_days = sorted({_to_date(d) for d in trading_days})
     return {
-        "buy_and_hold": _simulate_single_spy_rule(spy_df, eval_days, starting_equity, fee_rate, use_ma20=False),
-        "ma20": _simulate_single_spy_rule(spy_df, eval_days, starting_equity, fee_rate, use_ma20=True),
+        "buy_and_hold": _simulate_single_spy_rule(
+            spy_df, eval_days, starting_equity, fee_rate, use_ma20=False, periods_per_year=periods_per_year
+        ),
+        "ma20": _simulate_single_spy_rule(
+            spy_df, eval_days, starting_equity, fee_rate, use_ma20=True, periods_per_year=periods_per_year
+        ),
     }
 
 

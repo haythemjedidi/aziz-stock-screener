@@ -100,6 +100,56 @@ class TestDataLoader(unittest.TestCase):
         self.assertEqual(df["date"].tolist(), [date(2026, 6, 10), date(2026, 6, 11)])
         self.assertEqual(float(df.iloc[-1]["close"]), 11.5)
 
+    def test_fetch_daily_bars_splits_crypto_to_utc_bars_and_extends_trading_days(self):
+        mock_stock_dc = MagicMock()
+        mock_crypto_dc = MagicMock()
+
+        mock_stock_dc.get_stock_bars.return_value = SimpleNamespace(
+            data={
+                "SPY": [
+                    _make_bar(datetime(2026, 6, 5, 4, 0, tzinfo=timezone.utc), 500, 501, 499, 500, 1e6),
+                ],
+                "AAPL": [
+                    _make_bar(datetime(2026, 6, 5, 4, 0, tzinfo=timezone.utc), 200, 202, 199, 201, 1e6),
+                ],
+            }
+        )
+        # Crypto daily bars arrive at 00:00:00Z for Sat 2026-06-06 and Sun 2026-06-07.
+        # Must remain 2026-06-06 and 2026-06-07 (NOT shifted back by ET conversion).
+        mock_crypto_dc.get_crypto_bars.return_value = SimpleNamespace(
+            data={
+                "BTC/USD": [
+                    _make_bar(datetime(2026, 6, 6, 0, 0, tzinfo=timezone.utc), 90000, 91000, 89500, 90500, 12.5),
+                    _make_bar(datetime(2026, 6, 7, 0, 0, tzinfo=timezone.utc), 90500, 92000, 90000, 91500, 14.0),
+                ]
+            }
+        )
+
+        bars = fetch_daily_bars_batched(
+            mock_stock_dc,
+            ["AAPL", "BTC/USD", "SPY"],
+            date(2026, 6, 5),
+            date(2026, 6, 7),
+            DataFeed.SIP,
+            crypto_data_client=mock_crypto_dc,
+        )
+        self.assertEqual(set(bars.keys()), {"AAPL", "BTC/USD", "SPY"})
+        self.assertEqual(bars["BTC/USD"]["date"].tolist(), [date(2026, 6, 6), date(2026, 6, 7)])
+        stock_req = mock_stock_dc.get_stock_bars.call_args.args[0]
+        crypto_req = mock_crypto_dc.get_crypto_bars.call_args.args[0]
+        self.assertEqual(stock_req.symbol_or_symbols, ["AAPL", "SPY"])
+        self.assertEqual(crypto_req.symbol_or_symbols, ["BTC/USD"])
+
+        days = get_trading_days(
+            mock_stock_dc,
+            date(2026, 6, 5),
+            date(2026, 6, 7),
+            DataFeed.SIP,
+            symbols=["AAPL", "BTC/USD"],
+            crypto_data_client=mock_crypto_dc,
+        )
+        self.assertEqual(days, [date(2026, 6, 5), date(2026, 6, 6), date(2026, 6, 7)])
+
 
 class TestScreenerAndBenchmarks(unittest.TestCase):
     def test_fetch_bounded_news_excludes_broad_roundups_and_future_timestamps(self):
@@ -408,6 +458,60 @@ class TestScreenerAndBenchmarks(unittest.TestCase):
             simulate_spy_benchmarks(spy_df, eval_days, starting_equity=0.0, fee_bps=10.0)
         with self.assertRaises(ValueError):
             simulate_spy_benchmarks(spy_df, eval_days, starting_equity=100_000.0, fee_bps=-1.0)
+
+    def test_fetch_bounded_news_maps_crypto_pair_symbology_to_compact_and_back(self):
+        start_dt = datetime(2026, 6, 6, 0, 0, tzinfo=timezone.utc)
+        end_dt = datetime(2026, 6, 7, 23, 59, 59, tzinfo=timezone.utc)
+        mock_nc = MagicMock()
+        mock_nc.get_news.return_value = SimpleNamespace(
+            data={
+                "news": [
+                    SimpleNamespace(
+                        symbols=["BTCUSD"],
+                        headline="Bitcoin ETF inflows accelerate",
+                        summary="Spot flows rise over weekend.",
+                        created_at=datetime(2026, 6, 7, 18, 0, tzinfo=timezone.utc),
+                        source="coindesk",
+                    ),
+                ]
+            },
+            next_page_token=None,
+        )
+        res = fetch_bounded_news(mock_nc, ["AAPL", "BTC/USD"], start_dt, end_dt)
+        sent_syms = mock_nc.get_news.call_args.args[0].symbols.split(",")
+        self.assertEqual(sent_syms, ["AAPL", "BTCUSD"])
+        self.assertEqual(len(res["BTC/USD"]), 1)
+        self.assertEqual(res["BTC/USD"][0]["headline"], "Bitcoin ETF inflows accelerate")
+        self.assertEqual(res["AAPL"], [])
+
+    def test_rank_daily_candidates_and_spy_benchmark_handle_weekend_crypto_and_365_scale(self):
+        # Mon..Sun week (06-01..06-07): SPY only Mon..Fri; BTC/USD trades all 7 days.
+        week_all = [date(2026, 6, d) for d in range(1, 8)]
+        week_mf = week_all[:5]
+        spy_df = _make_daily_df(week_mf, [500.0] * 5)
+        aapl_df = _make_daily_df(week_mf, [200.0, 202.0, 204.0, 206.0, 208.0])
+        btc_df = _make_daily_df(
+            week_all,
+            [90000.0, 90000.0, 90000.0, 90000.0, 90000.0, 91000.0, 93730.0],
+            [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 25.0],
+        )
+        sunday = date(2026, 6, 7)
+        news = {"AAPL": [{"headline": "AAPL news"}], "BTC/USD": [{"headline": "BTC breakout"}]}
+        ranked = rank_daily_candidates(sunday, {"AAPL": aapl_df, "BTC/USD": btc_df}, spy_df, news, set(), 10)
+        self.assertEqual(ranked, ["BTC/USD"])
+
+        # Benchmark over 7-day eval_days (including Sat/Sun) preserves full 7-point curve & 365 scaling.
+        days_long = [d.date() for d in pd.bdate_range("2026-05-01", periods=21)] + week_mf
+        spy_long = _make_daily_df(days_long, [100.0] * 21 + [101.0, 102.0, 103.0, 104.0, 105.0])
+        spy_long["open"] = spy_long["close"]
+        res_365 = simulate_spy_benchmarks(
+            spy_long, week_all, starting_equity=100_000.0, fee_bps=10.0, periods_per_year=365.0
+        )
+        res_252 = simulate_spy_benchmarks(
+            spy_long, week_all, starting_equity=100_000.0, fee_bps=10.0, periods_per_year=252.0
+        )
+        self.assertEqual(len(res_365["buy_and_hold"]["equity_curve"]), 7)
+        self.assertGreater(res_365["buy_and_hold"]["sharpe_ratio"], res_252["buy_and_hold"]["sharpe_ratio"])
 
 
 def _make_news_client(articles_by_day: dict[date, list[SimpleNamespace]]) -> MagicMock:
