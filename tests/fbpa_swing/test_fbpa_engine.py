@@ -1091,3 +1091,71 @@ class TestFbpaEngine(unittest.TestCase):
         self.assertEqual(act_fb, "Wait")
         self.assertEqual(w_fb, 0.0)
         self.assertTrue(card_fb.rationale.startswith("Hybrid fallback:"))
+
+    def test_build_causal_snapshot_crypto_uses_utc_cutoff_and_carries_spy_over_weekend(self):
+        # Mon..Sun 2026-06-01..2026-06-07 (7 days); SPY only Mon..Fri (06-01..06-05).
+        crypto_dates = [date(2026, 6, d) for d in range(1, 8)]
+        crypto_closes = [100.0, 100.0, 100.0, 100.0, 100.0, 105.0, 110.25]  # +5% Sat, +5% Sun
+        crypto_df = pd.DataFrame(
+            [
+                {"date": d, "open": c, "high": c + 1.0, "low": c - 1.0, "close": c, "volume": 0.45}
+                for d, c in zip(crypto_dates, crypto_closes)
+            ]
+        )
+        spy_dates = [date(2026, 6, d) for d in range(1, 6)]
+        spy_df = pd.DataFrame(
+            [
+                {"date": d, "open": 500.0, "high": 501.0, "low": 499.0, "close": 500.0, "volume": 1_000_000}
+                for d in spy_dates
+            ]
+        )
+        sunday = date(2026, 6, 7)
+        prior_card = DecisionCard(
+            symbol="BTC/USD",
+            as_of_date=date(2026, 6, 6),
+            entry_date=date(2026, 6, 5),
+            days_held=1,
+            q_t=0.70,
+            p_mkt_t=0.50,
+            delta_misprice=0.20,
+            u_tilde=0.55,
+            e_hat=0.50,
+            target_weight=0.20,
+            action="Hold",
+            rationale="prior",
+        )
+        raw_news = [
+            {
+                "headline": "BTC/USD surges past resistance at 18:00 ET",
+                "summary": "BTCUSD breaks higher late Sunday UTC.",
+                "created_at": datetime(2026, 6, 7, 22, 0, tzinfo=timezone.utc).isoformat(),
+                "source": "coindesk",
+            },
+            {
+                "headline": "BTC/USD Monday next-bar leak must be excluded",
+                "summary": "Future bar article.",
+                "created_at": datetime(2026, 6, 8, 0, 5, tzinfo=timezone.utc).isoformat(),
+                "source": "coindesk",
+            },
+        ]
+        snap = build_causal_snapshot(
+            "BTC/USD",
+            sunday,
+            crypto_df,
+            spy_df,
+            raw_news,
+            prior_card=prior_card,
+            current_weight=0.20,
+            deidentify=True,
+            include_news=True,
+            days_held=2,
+        )
+        # 5 bars prior to 2026-06-07 is 2026-06-02 (close 100.0 -> 110.25 = +10.25%), SPY carried at 500.0
+        self.assertAlmostEqual(snap.r_exc_5d, 0.1025, places=6)
+        # Held since Fri 06-05 close: +5% Sat + +5% Sun = +10% excess return vs flat weekend SPY
+        self.assertAlmostEqual(snap.ar_t, 0.10, places=6)
+        self.assertEqual(len(snap.news_items), 1)
+        self.assertIn("[ENTITY_0]", snap.news_items[0]["headline"])
+        self.assertNotIn("BTC/USD", snap.news_items[0]["headline"])
+        self.assertNotIn("BTCUSD", snap.news_items[0]["summary"])
+        self.assertAlmostEqual(snap.price_rows[-1]["volume"], 0.45, places=6)

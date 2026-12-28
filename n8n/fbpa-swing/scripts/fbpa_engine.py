@@ -14,6 +14,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+try:
+    from scripts.universe import is_crypto_symbol
+except ImportError:
+    from universe import is_crypto_symbol
+
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 DEFAULT_FINBERT_MODEL = "ProsusAI/finbert"
 DEFAULT_HF_LLM_MODEL = "Qwen/Qwen2.5-3B-Instruct"
@@ -429,13 +434,19 @@ def _compute_return_metrics(
     if stock_df.empty or spy_df.empty:
         return 0.0, 0.0
 
-    merged = pd.merge(
-        stock_df[["date", "close"]],
-        spy_df[["date", "close"]],
-        on="date",
-        how="inner",
-        suffixes=("_stock", "_spy"),
-    ).sort_values("date").reset_index(drop=True)
+    left = stock_df[["date", "close"]].rename(columns={"close": "close_stock"}).copy()
+    right = spy_df[["date", "close"]].rename(columns={"close": "close_spy"}).copy()
+    left["_dt"] = pd.to_datetime(left["date"])
+    right["_dt"] = pd.to_datetime(right["date"])
+    left = left.sort_values("_dt").reset_index(drop=True)
+    right = right[["_dt", "close_spy"]].sort_values("_dt").reset_index(drop=True)
+
+    merged = (
+        pd.merge_asof(left, right, on="_dt", direction="backward")
+        .dropna(subset=["close_spy"])
+        .drop(columns=["_dt"])
+        .reset_index(drop=True)
+    )
 
     if len(merged) < 2:
         return 0.0, 0.0
@@ -489,6 +500,14 @@ def _is_duplicate_headline(tokens: list[str], seen_tokens: list[list[str]]) -> b
 def _mask_symbol(text: str, symbol: str) -> str:
     if not text or not symbol:
         return text
+    if is_crypto_symbol(symbol):
+        compact = symbol.strip().upper().replace("/", "")
+        base = symbol.strip().upper().split("/")[0]
+        tokens = sorted({symbol.strip(), compact, base}, key=len, reverse=True)
+        for tok in tokens:
+            pattern = re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", flags=re.IGNORECASE)
+            text = pattern.sub(_ENTITY_PLACEHOLDER, text)
+        return text
     pattern = re.compile(rf"\b{re.escape(symbol)}\b", flags=re.IGNORECASE)
     return pattern.sub(_ENTITY_PLACEHOLDER, text)
 
@@ -498,8 +517,12 @@ def _filter_and_dedup_news(
     symbol: str,
     as_of_date: date,
     deidentify: bool,
+    is_crypto: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
-    window_end = datetime(as_of_date.year, as_of_date.month, as_of_date.day, 16, 0, tzinfo=ET_TZ)
+    if is_crypto:
+        window_end = datetime(as_of_date.year, as_of_date.month, as_of_date.day, 23, 59, 59, tzinfo=timezone.utc)
+    else:
+        window_end = datetime(as_of_date.year, as_of_date.month, as_of_date.day, 16, 0, tzinfo=ET_TZ)
     window_start = window_end - timedelta(days=_NEWS_LOOKBACK_DAYS)
 
     dated_items: list[tuple[datetime, dict[str, Any]]] = []
@@ -553,9 +576,13 @@ def build_causal_snapshot(
     deidentify: bool = False,
     include_news: bool = True,
     days_held: int = 0,
+    asset_class: str | None = None,
 ) -> CausalSnapshot:
-    """Build a strict point-in-time snapshot bounded to as_of_date 16:00 ET."""
+    """Build a strict point-in-time snapshot bounded to 16:00 ET (equity) or 23:59:59 UTC (crypto)."""
     cutoff_date = _to_date(as_of_date)
+    crypto_mode = (
+        asset_class.strip().lower() == "crypto" if asset_class is not None else is_crypto_symbol(symbol)
+    )
     stock_df = _normalize_bars(stock_bars, cutoff_date)
     spy_df = _normalize_bars(spy_bars, cutoff_date)
 
@@ -567,7 +594,7 @@ def build_causal_snapshot(
             "high": round(float(row["high"]), 4),
             "low": round(float(row["low"]), 4),
             "close": round(float(row["close"]), 4),
-            "volume": int(row["volume"]),
+            "volume": round(float(row["volume"]), 6) if crypto_mode else int(row["volume"]),
         }
         for _, row in trailing.iterrows()
     ]
@@ -576,7 +603,7 @@ def build_causal_snapshot(
 
     if include_news:
         news_items, attention_repeats = _filter_and_dedup_news(
-            raw_news, symbol=symbol, as_of_date=cutoff_date, deidentify=deidentify
+            raw_news, symbol=symbol, as_of_date=cutoff_date, deidentify=deidentify, is_crypto=crypto_mode
         )
     else:
         news_items, attention_repeats = [], 0
