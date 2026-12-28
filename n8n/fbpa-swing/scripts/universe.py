@@ -16,14 +16,39 @@ SP500_CONSTITUENTS_URL = (
 _NON_TICKER_VALUES = frozenset({"CASH", "OTHER", "FGXXX", "USD"})
 _TICKER_COLUMNS = ("StockTicker", "Symbol", "Ticker", "symbol", "ticker")
 _ALLOWED_EXCHANGES = frozenset({"NASDAQ", "NYSE", "ARCA"})
+_CRYPTO_QUOTES = frozenset({"USD", "USDC", "USDT", "BTC", "ETH"})
+_STABLECOIN_BASES = frozenset({"USDC", "USDT", "USDP", "DAI", "TUSD", "BUSD", "GUSD", "PYUSD", "FDUSD"})
 _UNIVERSE_SOURCES = {
     "spus": (SPUS_HOLDINGS_URL, "spus_holdings.csv"),
     "sp500": (SP500_CONSTITUENTS_URL, "sp500_constituents.csv"),
 }
+_VALID_CHECKS = frozenset({"spus", "sp500", "crypto", "spus_and_crypto"})
+
+
+def is_crypto_symbol(symbol: str) -> bool:
+    """Return True if symbol represents a crypto trading pair such as BTC/USD."""
+    if not isinstance(symbol, str):
+        return False
+    cleaned = symbol.strip().upper()
+    if "/" not in cleaned or "&" in cleaned or any(ch.isspace() for ch in cleaned):
+        return False
+    parts = cleaned.split("/")
+    if len(parts) != 2:
+        return False
+    base, quote = parts
+    return len(base) >= 2 and base.isalnum() and quote in _CRYPTO_QUOTES
+
+
+def crypto_news_symbol(symbol: str) -> str:
+    """Map a crypto pair like BTC/USD to Alpaca News API symbology (BTCUSD)."""
+    cleaned = symbol.strip().upper() if isinstance(symbol, str) else ""
+    if is_crypto_symbol(cleaned):
+        return cleaned.replace("/", "")
+    return cleaned
 
 
 def normalize_symbol(symbol: str) -> str:
-    """Normalize a raw equity ticker symbol and filter non-ticker rows."""
+    """Normalize an equity ticker or crypto pair symbol and filter non-ticker rows."""
     if not isinstance(symbol, str):
         return ""
     cleaned = symbol.strip().upper()
@@ -31,6 +56,8 @@ def normalize_symbol(symbol: str) -> str:
         return ""
     if cleaned in _NON_TICKER_VALUES:
         return ""
+    if is_crypto_symbol(cleaned):
+        return cleaned
     return cleaned.replace("-", ".").replace("/", ".")
 
 
@@ -81,15 +108,16 @@ def _read_or_fetch_csv(
     return csv_text
 
 
-def _filter_tradable_symbols(symbols: list[str], trading_client) -> list[str]:
-    """Intersect resolved symbols with active tradable NASDAQ/NYSE/ARCA assets."""
+def resolve_crypto_universe(trading_client) -> list[str]:
+    """Return sorted active tradable USD crypto pairs from Alpaca excluding stablecoins."""
+    if trading_client is None:
+        raise ValueError("trading_client is required to resolve the crypto universe.")
     from alpaca.trading.enums import AssetClass, AssetStatus
     from alpaca.trading.requests import GetAssetsRequest
 
-    req = GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
+    req = GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.CRYPTO)
     assets = trading_client.get_all_assets(req)
-
-    tradable: set[str] = set()
+    pairs: set[str] = set()
     for asset in assets:
         if not getattr(asset, "tradable", False):
             continue
@@ -97,14 +125,59 @@ def _filter_tradable_symbols(symbols: list[str], trading_client) -> list[str]:
         if status is not None and getattr(status, "value", status) != AssetStatus.ACTIVE.value:
             continue
         asset_class = getattr(asset, "asset_class", None)
-        if asset_class is not None and getattr(asset_class, "value", asset_class) != AssetClass.US_EQUITY.value:
+        if asset_class is not None and getattr(asset_class, "value", asset_class) != AssetClass.CRYPTO.value:
             continue
-        exchange = getattr(asset, "exchange", None)
-        if getattr(exchange, "value", exchange) not in _ALLOWED_EXCHANGES:
+        raw_sym = normalize_symbol(getattr(asset, "symbol", ""))
+        if not is_crypto_symbol(raw_sym):
             continue
-        sym = normalize_symbol(getattr(asset, "symbol", ""))
-        if sym:
-            tradable.add(sym)
+        base, quote = raw_sym.split("/")
+        if quote != "USD" or base in _STABLECOIN_BASES:
+            continue
+        pairs.add(raw_sym)
+    return sorted(pairs)
+
+
+def _filter_tradable_symbols(symbols: list[str], trading_client) -> list[str]:
+    """Intersect resolved equities with US_EQUITY and crypto pairs with active CRYPTO assets."""
+    from alpaca.trading.enums import AssetClass, AssetStatus
+    from alpaca.trading.requests import GetAssetsRequest
+
+    has_eq = any(not is_crypto_symbol(sym) for sym in symbols)
+    has_cr = any(is_crypto_symbol(sym) for sym in symbols)
+    tradable: set[str] = set()
+
+    if has_eq:
+        req = GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
+        for asset in trading_client.get_all_assets(req):
+            if not getattr(asset, "tradable", False):
+                continue
+            status = getattr(asset, "status", None)
+            if status is not None and getattr(status, "value", status) != AssetStatus.ACTIVE.value:
+                continue
+            asset_class = getattr(asset, "asset_class", None)
+            if asset_class is not None and getattr(asset_class, "value", asset_class) != AssetClass.US_EQUITY.value:
+                continue
+            exchange = getattr(asset, "exchange", None)
+            if getattr(exchange, "value", exchange) not in _ALLOWED_EXCHANGES:
+                continue
+            sym = normalize_symbol(getattr(asset, "symbol", ""))
+            if sym and not is_crypto_symbol(sym):
+                tradable.add(sym)
+
+    if has_cr:
+        req_cr = GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.CRYPTO)
+        for asset in trading_client.get_all_assets(req_cr):
+            if not getattr(asset, "tradable", False):
+                continue
+            status = getattr(asset, "status", None)
+            if status is not None and getattr(status, "value", status) != AssetStatus.ACTIVE.value:
+                continue
+            asset_class = getattr(asset, "asset_class", None)
+            if asset_class is not None and getattr(asset_class, "value", asset_class) != AssetClass.CRYPTO.value:
+                continue
+            sym = normalize_symbol(getattr(asset, "symbol", ""))
+            if sym and is_crypto_symbol(sym):
+                tradable.add(sym)
 
     return [sym for sym in symbols if sym in tradable]
 
@@ -117,11 +190,11 @@ def resolve_universe(
     cache_dir: str = "/tmp",
     cache_ttl_seconds: int = 86_400,
 ) -> list[str]:
-    """Resolve and optionally tradability-filter a stock universe."""
+    """Resolve and optionally tradability-filter an equity and/or crypto universe."""
     if check is not None and tickers is not None:
         raise ValueError("Specify either 'check' or 'tickers', not both.")
     if check is None and tickers is None and universe_file is None:
-        raise ValueError("Specify either 'check' ('spus'/'sp500') or 'tickers'.")
+        raise ValueError("Specify either 'check' ('spus'/'sp500'/'crypto'/'spus_and_crypto') or 'tickers'.")
 
     if tickers is not None:
         if universe_file is not None:
@@ -135,23 +208,40 @@ def resolve_universe(
                 resolved.append(sym)
         if not resolved:
             raise ValueError("Explicit ticker list resolved to zero valid symbols.")
-    else:
-        if check is not None:
-            check_key = check.strip().lower()
-            if check_key not in _UNIVERSE_SOURCES:
-                raise ValueError(f"Unsupported universe check '{check}'. Expected 'spus' or 'sp500'.")
-        else:
-            check_key = ""
+        return _filter_tradable_symbols(resolved, trading_client) if trading_client is not None else resolved
 
+    check_key = check.strip().lower() if check is not None else ""
+    if check is not None and check_key not in _VALID_CHECKS:
+        raise ValueError(
+            f"Unsupported universe check '{check}'. Expected 'spus', 'sp500', 'crypto', or 'spus_and_crypto'."
+        )
+
+    if check_key in ("crypto", "spus_and_crypto") and trading_client is None and universe_file is None:
+        raise ValueError("trading_client is required to resolve the crypto universe.")
+
+    if check_key == "crypto":
         if universe_file is not None:
             with open(universe_file, encoding="utf-8") as fh:
-                csv_text = fh.read()
-        else:
-            csv_text = _read_or_fetch_csv(check_key, cache_dir=cache_dir, cache_ttl_seconds=cache_ttl_seconds)
+                return load_tickers_from_csv(fh.read())
+        return resolve_crypto_universe(trading_client)
 
-        resolved = load_tickers_from_csv(csv_text)
+    source_key = "spus" if check_key == "spus_and_crypto" else check_key
+    if universe_file is not None:
+        with open(universe_file, encoding="utf-8") as fh:
+            csv_text = fh.read()
+    else:
+        csv_text = _read_or_fetch_csv(source_key, cache_dir=cache_dir, cache_ttl_seconds=cache_ttl_seconds)
 
+    equities = load_tickers_from_csv(csv_text)
     if trading_client is not None:
-        resolved = _filter_tradable_symbols(resolved, trading_client)
+        equities = _filter_tradable_symbols(equities, trading_client)
 
-    return resolved
+    if check_key == "spus_and_crypto":
+        crypto_pairs = resolve_crypto_universe(trading_client)
+        seen_all = set(equities)
+        for pair in crypto_pairs:
+            if pair not in seen_all:
+                seen_all.add(pair)
+                equities.append(pair)
+
+    return equities
