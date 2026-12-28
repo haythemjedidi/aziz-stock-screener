@@ -1836,3 +1836,182 @@ class TestPortfolioAndCli(unittest.TestCase):
         self.assertEqual(mock_run.call_args.kwargs["mode"], "hybrid")
         self.assertEqual(mock_run.call_args.kwargs["hf_llm_model"], "Qwen/Qwen2.5-3B-Instruct")
         self.assertEqual(mock_run.call_args.kwargs["hf_llm_device"], "cpu")
+
+    def test_run_backtest_mixed_equity_crypto_fractional_weekend_deferral_and_active_bars(self):
+        hist_mf = [d.date() for d in pd.bdate_range("2026-05-01", periods=24)]
+        eval_all = [date(2026, 6, 4), date(2026, 6, 5), date(2026, 6, 6), date(2026, 6, 7), date(2026, 6, 8)]
+        eval_mf = [date(2026, 6, 4), date(2026, 6, 5), date(2026, 6, 8)]
+        all_mf = hist_mf + eval_mf
+        hist_all = [d.date() for d in pd.date_range("2026-05-01", "2026-06-03")] + eval_all
+
+        spy_df = _make_daily_df(all_mf, [500.0] * len(all_mf))
+        spy_df["open"] = 500.0
+
+        aapl_closes = [100.0] * len(hist_mf) + [102.0, 102.0, 105.0]
+        aapl_df = _make_daily_df(all_mf, aapl_closes)
+        aapl_df["open"] = [100.0] * len(hist_mf) + [100.0, 102.0, 103.0]
+
+        msft_closes = [100.0] * len(hist_mf) + [100.0, 104.0, 106.0]
+        msft_df = _make_daily_df(all_mf, msft_closes)
+        msft_df["open"] = [100.0] * len(hist_mf) + [100.0, 100.0, 104.0]
+
+        # BTC/USD trades at $90,000 -> requires fractional shares (~0.555 BTC)
+        btc_df = _make_daily_df(hist_all, [90_000.0] * (len(hist_all) - 2) + [91_000.0, 92_000.0])
+        btc_df["open"] = 90_000.0
+
+        mock_nc = _make_news_client(
+            {
+                date(2026, 6, 4): [
+                    SimpleNamespace(
+                        symbols=["AAPL"],
+                        headline="AAPL launches product",
+                        summary="Official release.",
+                        created_at=datetime(2026, 6, 4, 12, 0, tzinfo=ET_TZ),
+                        source="reuters",
+                    )
+                ],
+                date(2026, 6, 5): [
+                    SimpleNamespace(
+                        symbols=["MSFT"],
+                        headline="MSFT signs enterprise deal",
+                        summary="Official release.",
+                        created_at=datetime(2026, 6, 5, 12, 0, tzinfo=ET_TZ),
+                        source="reuters",
+                    )
+                ],
+                date(2026, 6, 6): [
+                    SimpleNamespace(
+                        symbols=["BTCUSD"],
+                        headline="Bitcoin ETF inflows surge",
+                        summary="Saturday UTC rally.",
+                        created_at=datetime(2026, 6, 6, 18, 0, tzinfo=timezone.utc),
+                        source="coindesk",
+                    )
+                ],
+            }
+        )
+
+        btc_seen_open_pos: list[int] = []
+
+        def fake_llm(system_prompt, user_payload, model, temperature, api_key):
+            payload = json.loads(user_payload)
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Strong catalyst"],
+                    "rationale": "Verified",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.45, "rationale": "Underpriced"})
+            if "Portfolio Manager" in system_prompt:
+                cur_w = float(payload.get("current_weight", 0.0))
+                if payload.get("as_of_date") == "2026-06-06" and cur_w == 0.0:
+                    btc_seen_open_pos.append(1)
+                if cur_w > 0.0:
+                    return json.dumps({"u": 0.50, "e_pct": 0.20, "needs_audit": False, "rationale": "Hold"})
+                return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+            return json.dumps({"audit_note": "ok"})
+
+        # Run 1: Thu..Mon (max_positions=2):
+        # Thu queues AAPL Buy -> Fri fills AAPL.
+        # Fri queues MSFT Buy (deferred Sat/Sun -> fills Mon).
+        # Sat BTC/USD qualifies, but deferred MSFT Buy reserves slot 2 so BTC/USD is gated to Wait!
+        cfg = PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0)
+        report = run_backtest(
+            symbols=["AAPL", "MSFT", "BTC/USD"],
+            trading_days=eval_all,
+            bars_by_symbol={"AAPL": aapl_df, "MSFT": msft_df, "BTC/USD": btc_df},
+            spy_bars=spy_df,
+            config=cfg,
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=fake_llm,
+        )
+        by_sym = {t["symbol"]: t for t in report["trades"]}
+        self.assertEqual(set(by_sym.keys()), {"AAPL", "MSFT"})
+        self.assertEqual(btc_seen_open_pos, [1])
+        # AAPL held Fri & Mon = 2 active trading bars (Sat/Sun ignored!); MSFT filled Mon close settle = 1 bar.
+        self.assertEqual(by_sym["AAPL"]["holding_days"], 2)
+        self.assertEqual(by_sym["MSFT"]["holding_days"], 1)
+        self.assertEqual(report["episodes"]["skipped_slot_or_cash_cap"], 0)
+        self.assertEqual(len(report["equity_curve"]), 5)
+
+        # Run 2: Fri..Sun standalone BTC/USD buy at $90,000 produces fractional shares and 365d annualization.
+        btc_only_days = [date(2026, 6, 5), date(2026, 6, 6), date(2026, 6, 7)]
+        btc_report = run_backtest(
+            symbols=["BTC/USD"],
+            trading_days=btc_only_days,
+            bars_by_symbol={"BTC/USD": btc_df},
+            spy_bars=spy_df,
+            config=PolicyConfig(horizon=5, max_positions=2, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0),
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=_make_news_client(
+                {
+                    date(2026, 6, 5): [
+                        SimpleNamespace(
+                            symbols=["BTCUSD"],
+                            headline="BTC Friday breakout",
+                            summary="Strong catalyst.",
+                            created_at=datetime(2026, 6, 5, 22, 0, tzinfo=timezone.utc),
+                            source="coindesk",
+                        )
+                    ]
+                }
+            ),
+            llm_caller=fake_llm,
+        )
+        self.assertEqual(len(btc_report["trades"]), 1)
+        btc_trade = btc_report["trades"][0]
+        self.assertEqual(btc_trade["symbol"], "BTC/USD")
+        self.assertGreater(btc_trade["shares"], 0.0)
+        self.assertLess(btc_trade["shares"], 1.0)
+        self.assertEqual(btc_trade["holding_days"], 2)
+
+        # Run 3: Friday equity Sell deferred until Monday must NOT free slot on Saturday (max_positions=1).
+        def sell_fri_llm(system_prompt, user_payload, model, temperature, api_key):
+            payload = json.loads(user_payload)
+            if "News Analyst" in system_prompt:
+                return json.dumps({
+                    "q_t": 0.78,
+                    "source_role": "official_release",
+                    "specificity": "hard_numbers_or_filing",
+                    "claims": ["Catalyst"],
+                    "rationale": "Verified",
+                })
+            if "Market Strategist" in system_prompt:
+                return json.dumps({"p_mkt": 0.45, "rationale": "Underpriced"})
+            if "Portfolio Manager" in system_prompt:
+                if float(payload.get("current_weight", 0.0)) > 0.0:
+                    return json.dumps({"u": 0.30, "e_pct": -0.50, "needs_audit": False, "rationale": "Sell"})
+                return json.dumps({"u": 0.65, "e_pct": 0.80, "needs_audit": False, "rationale": "Buy"})
+            return json.dumps({"audit_note": "ok"})
+
+        defer_sell_report = run_backtest(
+            symbols=["AAPL", "BTC/USD"],
+            trading_days=eval_all,
+            bars_by_symbol={"AAPL": aapl_df, "BTC/USD": btc_df},
+            spy_bars=spy_df,
+            config=PolicyConfig(horizon=5, max_positions=1, fee_bps=10.0, k_samples=1, lambda_mom=0.0, delta_0=0.0),
+            mode="fbpa",
+            starting_equity=100_000.0,
+            deepseek_api_key="sk-test",
+            news_client=mock_nc,
+            llm_caller=sell_fri_llm,
+        )
+        # AAPL entered Fri, triggered Sell Fri -> deferred until Mon open; Sat BTC/USD blocked because slot still open!
+        self.assertEqual([t["symbol"] for t in defer_sell_report["trades"]], ["AAPL"])
+        self.assertEqual(defer_sell_report["trades"][0]["exit_date"], date(2026, 6, 8).isoformat())
+        self.assertEqual(defer_sell_report["trades"][0]["holding_days"], 1)
+
+    def test_cli_accepts_crypto_and_spus_and_crypto_presets(self):
+        parser = build_arg_parser()
+        args_cr = parser.parse_args(["--check", "crypto", "--start", "2026-06-01", "--end", "2026-06-05", "--mode", "finbert"])
+        validate_args(args_cr)
+        args_mix = parser.parse_args(["--check", "spus_and_crypto", "--start", "2026-06-01", "--end", "2026-06-05", "--mode", "finbert"])
+        validate_args(args_mix)

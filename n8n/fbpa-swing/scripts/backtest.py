@@ -57,6 +57,8 @@ _ATR_PERIOD = 14
 _MA20_WINDOW = 20
 _TRADING_DAYS_PER_YEAR = 252.0
 _CRYPTO_TRADING_DAYS_PER_YEAR = 365.0
+_CRYPTO_QTY_DECIMALS = 8
+_CRYPTO_MIN_NOTIONAL = 1.0
 _VALID_MODES = frozenset({"fbpa", "no-news", "finbert", "hybrid", "rules-only"})
 _EXIT_REASON_KEYS = ("stop_loss", "hysteresis_u", "hysteresis_e", "horizon_limit", "window_end")
 TRADE_CSV_COLUMNS = [
@@ -732,7 +734,7 @@ def simulate_spy_benchmarks(
 @dataclass
 class _Position:
     symbol: str
-    shares: int
+    shares: float
     entry_date: date
     entry_day_idx: int
     entry_notional_total: float
@@ -742,16 +744,39 @@ class _Position:
     max_drawdown_pct: float
     card: DecisionCard
     entry_atr: float = 0.0
+    active_bars_held: int = 0
+    last_close: float = 0.0
 
 
 @dataclass
 class _PendingOrder:
     symbol: str
     action: str
-    planned_shares: int
+    planned_shares: float
     rank: int
     card: DecisionCard
     exit_reason: str = ""
+
+
+def _round_qty(raw_qty: float, price: float, is_crypto: bool) -> float:
+    if not math.isfinite(raw_qty) or raw_qty <= 0.0 or not math.isfinite(price) or price <= 0.0:
+        return 0.0
+    if is_crypto:
+        scale = 10**_CRYPTO_QTY_DECIMALS
+        qty = math.floor(raw_qty * scale) / scale
+        return qty if (qty * price) >= _CRYPTO_MIN_NOTIONAL else 0.0
+    floored = math.floor(raw_qty)
+    return float(floored) if floored >= 1 else 0.0
+
+
+def _format_trade_shares(shares: float, is_crypto: bool) -> int | float:
+    return round(float(shares), _CRYPTO_QTY_DECIMALS) if is_crypto else int(round(shares))
+
+
+def _format_log_qty(qty: float, is_crypto: bool) -> str:
+    if not is_crypto:
+        return str(int(round(qty)))
+    return f"{qty:.{_CRYPTO_QTY_DECIMALS}f}".rstrip("0").rstrip(".") or "0"
 
 
 def _build_price_lookup(df: pd.DataFrame) -> dict[date, tuple[float, float, float, float]]:
@@ -829,7 +854,7 @@ def _record_closed_trade(
         "entry_date": pos.entry_date.isoformat(),
         "exit_date": exit_date.isoformat(),
         "symbol": pos.symbol,
-        "shares": pos.shares,
+        "shares": _format_trade_shares(pos.shares, is_crypto_symbol(pos.symbol)),
         "entry_avg_price": entry_avg_price,
         "exit_price": exit_price,
         "entry_cost": pos.entry_cost_total,
@@ -994,6 +1019,8 @@ def run_backtest(
     fee_rate = float(cfg.fee_bps) / 10_000.0
     eval_days = sorted({_to_date(d) for d in trading_days})
     universe_symbols = _clean_symbols(symbols)
+    has_crypto = any(is_crypto_symbol(sym) for sym in universe_symbols)
+    periods_per_year = _CRYPTO_TRADING_DAYS_PER_YEAR if has_crypto else _TRADING_DAYS_PER_YEAR
 
     norm_bars: dict[str, pd.DataFrame] = {}
     price_lookup: dict[str, dict[date, tuple[float, float, float, float]]] = {}
@@ -1031,8 +1058,10 @@ def run_backtest(
             datetime(eval_days[0].year, eval_days[0].month, eval_days[0].day, 16, 0, tzinfo=ET_TZ)
             - timedelta(days=3)
         )
-        news_end_et = datetime(
-            eval_days[-2].year, eval_days[-2].month, eval_days[-2].day, 16, 0, tzinfo=ET_TZ
+        news_end_et = (
+            datetime(eval_days[-2].year, eval_days[-2].month, eval_days[-2].day, 23, 59, 59, tzinfo=timezone.utc)
+            if has_crypto
+            else datetime(eval_days[-2].year, eval_days[-2].month, eval_days[-2].day, 16, 0, tzinfo=ET_TZ)
         )
         active_log.info(
             "Pre-fetching Alpaca news for %d symbol(s) (%s to %s)...",
@@ -1057,16 +1086,31 @@ def run_backtest(
 
     last_idx = len(eval_days) - 1
     for idx, day_d in enumerate(eval_days):
-        # Morning D open: execute Sells first to free slots and cash, then Buys/TopUps in rank order.
+        # Advance active trading-bar counts for open positions whose market is open today.
+        for sym, pos in positions.items():
+            if day_d > pos.entry_date and price_lookup.get(sym, {}).get(day_d) is not None:
+                pos.active_bars_held += 1
+
+        # Morning D open: execute Sells first to free slots and cash, then Buys/TopUps in rank order;
+        # keep orders deferred when an asset's market is closed on day_d (e.g. equities on weekends).
+        deferred_orders: list[_PendingOrder] = []
         if pending_orders:
-            sells = [order for order in pending_orders if order.action == "Sell"]
-            entries = sorted(
-                (order for order in pending_orders if order.action in ("Buy", "TopUp")),
-                key=lambda item: item.rank,
-            )
+            ready_sells: list[_PendingOrder] = []
+            ready_entries: list[_PendingOrder] = []
+            for order in pending_orders:
+                bar_pair = price_lookup.get(order.symbol, {}).get(day_d)
+                if bar_pair is None or bar_pair[0] <= 0.0:
+                    if order.action == "Buy" or order.symbol in positions:
+                        deferred_orders.append(order)
+                    continue
+                if order.action == "Sell":
+                    ready_sells.append(order)
+                else:
+                    ready_entries.append(order)
+            ready_entries.sort(key=lambda item: item.rank)
             pending_orders = []
 
-            for order in sells:
+            for order in ready_sells:
                 pos = positions.get(order.symbol)
                 bar_pair = price_lookup.get(order.symbol, {}).get(day_d)
                 if pos is None or bar_pair is None or bar_pair[0] <= 0.0:
@@ -1076,7 +1120,7 @@ def run_backtest(
                     pos=pos,
                     exit_date=day_d,
                     exit_price=open_px,
-                    holding_days=idx - pos.entry_day_idx,
+                    holding_days=pos.active_bars_held,
                     exit_reason=order.exit_reason,
                     fee_rate=fee_rate,
                 )
@@ -1086,7 +1130,7 @@ def run_backtest(
                 trades.append(trade)
                 del positions[order.symbol]
                 active_log.debug(
-                    "%s SELL %s qty=%d px=%.4f pnl=%.2f reason=%s",
+                    "%s SELL %s qty=%s px=%.4f pnl=%.2f reason=%s",
                     day_d,
                     order.symbol,
                     trade["shares"],
@@ -1095,18 +1139,19 @@ def run_backtest(
                     order.exit_reason,
                 )
 
-            for order in entries:
+            for order in ready_entries:
                 bar_pair = price_lookup.get(order.symbol, {}).get(day_d)
                 if bar_pair is None or bar_pair[0] <= 0.0:
                     skipped_slot_or_cash_cap += 1
                     continue
                 open_px = bar_pair[0]
+                sym_is_crypto = is_crypto_symbol(order.symbol)
                 unit_cost = open_px * (1.0 + fee_rate)
-                max_affordable = math.floor(cash / unit_cost) if unit_cost > 0.0 else 0
-                qty = min(order.planned_shares, max_affordable)
+                max_affordable = _round_qty(cash / unit_cost, open_px, sym_is_crypto) if unit_cost > 0.0 else 0.0
+                qty = _round_qty(min(order.planned_shares, max_affordable), open_px, sym_is_crypto)
 
                 if order.action == "Buy":
-                    if order.symbol in positions or len(positions) >= cfg.max_positions or qty < 1:
+                    if order.symbol in positions or len(positions) >= cfg.max_positions or qty <= 0.0:
                         skipped_slot_or_cash_cap += 1
                         continue
                     notional = qty * open_px
@@ -1128,15 +1173,24 @@ def run_backtest(
                         max_drawdown_pct=0.0,
                         card=card,
                         entry_atr=atr_lookup.get(order.symbol, {}).get(day_d, 0.0),
+                        active_bars_held=0,
+                        last_close=open_px,
                     )
-                    active_log.debug("%s BUY %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
+                    active_log.debug(
+                        "%s BUY %s qty=%s px=%.4f fee=%.2f",
+                        day_d,
+                        order.symbol,
+                        _format_log_qty(qty, sym_is_crypto),
+                        open_px,
+                        fee,
+                    )
                 else:
                     pos = positions.get(order.symbol)
                     if pos is None:
                         continue
-                    # Preserve initial entry_date and entry_day_idx across top-ups.
-                    pos.card = replace(order.card, entry_date=pos.entry_date, days_held=idx - pos.entry_day_idx)
-                    if qty < 1:
+                    # Preserve initial entry_date and active bar clock across top-ups.
+                    pos.card = replace(order.card, entry_date=pos.entry_date, days_held=pos.active_bars_held)
+                    if qty <= 0.0:
                         skipped_slot_or_cash_cap += 1
                         continue
                     notional = qty * open_px
@@ -1153,7 +1207,14 @@ def run_backtest(
                         new_atr = atr_lookup.get(order.symbol, {}).get(day_d, 0.0)
                         if new_atr > 0.0:
                             pos.entry_atr = new_atr
-                    active_log.debug("%s TOPUP %s qty=%d px=%.4f fee=%.2f", day_d, order.symbol, qty, open_px, fee)
+                    active_log.debug(
+                        "%s TOPUP %s qty=%s px=%.4f fee=%.2f",
+                        day_d,
+                        order.symbol,
+                        _format_log_qty(qty, sym_is_crypto),
+                        open_px,
+                        fee,
+                    )
 
         # Intraday D protective stop-loss check against daily Open (gap fill) and Low.
         if (stop_loss_pct > 0.0 or stop_atr_mult > 0.0) and positions:
@@ -1165,7 +1226,7 @@ def run_backtest(
                 open_px, _, low_px, _ = bar_tuple
                 if open_px <= 0.0 or low_px <= 0.0:
                     continue
-                entry_avg = pos.entry_notional_total / pos.shares if pos.shares > 0 else open_px
+                entry_avg = pos.entry_notional_total / pos.shares if pos.shares > 0.0 else open_px
                 ref_px = max(entry_avg, pos.peak_close) if trailing_stop else entry_avg
                 stop_px = _compute_stop_price(ref_px, pos.entry_atr, stop_loss_pct, stop_atr_mult)
                 if stop_px is None or stop_px <= 0.0:
@@ -1185,7 +1246,7 @@ def run_backtest(
                     pos=pos,
                     exit_date=day_d,
                     exit_price=fill_px,
-                    holding_days=idx - pos.entry_day_idx + 1,
+                    holding_days=pos.active_bars_held + 1,
                     exit_reason="stop_loss",
                     fee_rate=fee_rate,
                 )
@@ -1194,8 +1255,9 @@ def run_backtest(
                 total_traded_notional += notional
                 trades.append(trade)
                 del positions[sym]
+                deferred_orders = [o for o in deferred_orders if o.symbol != sym]
                 active_log.debug(
-                    "%s STOP %s qty=%d px=%.4f pnl=%.2f stop=%.4f",
+                    "%s STOP %s qty=%s px=%.4f pnl=%.2f stop=%.4f",
                     day_d,
                     sym,
                     trade["shares"],
@@ -1209,16 +1271,20 @@ def run_backtest(
         close_prices_d: dict[str, float] = {}
         for sym, pos in positions.items():
             bar_tuple = price_lookup.get(sym, {}).get(day_d)
-            close_px = bar_tuple[3] if bar_tuple is not None else (
-                pos.peak_close if pos.peak_close > 0.0 else pos.entry_notional_total / pos.shares
-            )
+            if bar_tuple is not None:
+                close_px = bar_tuple[3]
+                pos.last_close = close_px
+                if pos.peak_close <= 0.0 or close_px >= pos.peak_close:
+                    pos.peak_close = close_px
+                else:
+                    dd_pct = ((pos.peak_close - close_px) / pos.peak_close) * 100.0
+                    pos.max_drawdown_pct = max(pos.max_drawdown_pct, dd_pct)
+            else:
+                close_px = pos.last_close if pos.last_close > 0.0 else (
+                    pos.peak_close if pos.peak_close > 0.0 else pos.entry_notional_total / pos.shares
+                )
             close_prices_d[sym] = close_px
             invested_d += pos.shares * close_px
-            if pos.peak_close <= 0.0 or close_px >= pos.peak_close:
-                pos.peak_close = close_px
-            else:
-                dd_pct = ((pos.peak_close - close_px) / pos.peak_close) * 100.0
-                pos.max_drawdown_pct = max(pos.max_drawdown_pct, dd_pct)
 
         equity_d = cash + invested_d
         pos_count_d = len(positions)
@@ -1236,7 +1302,7 @@ def run_backtest(
             }
         )
 
-        # Final day settlement at trading_days[-1] close (matches SPY benchmark settlement).
+        # Final day settlement at latest available close <= trading_days[-1].
         if idx == last_idx:
             for sym in sorted(list(positions.keys())):
                 pos = positions[sym]
@@ -1245,7 +1311,7 @@ def run_backtest(
                     pos=pos,
                     exit_date=day_d,
                     exit_price=close_px,
-                    holding_days=idx - pos.entry_day_idx + 1,
+                    holding_days=pos.active_bars_held + 1,
                     exit_reason="window_end",
                     fee_rate=fee_rate,
                 )
@@ -1277,16 +1343,27 @@ def run_backtest(
                 f"{equity_d:,.2f}",
                 len(positions),
             )
+            pending_orders = deferred_orders
             continue
 
-        # Post-close D decisions strictly bounded to D 16:00 ET.
+        # Post-close D decisions strictly bounded to 16:00 ET (equities) / 23:59:59 UTC (crypto).
         window_end_et = datetime(day_d.year, day_d.month, day_d.day, 16, 0, tzinfo=ET_TZ)
         window_start_et = window_end_et - timedelta(days=3)
         fresh_start_et = window_end_et - timedelta(days=1)
-        bounded_news = _slice_news_window(prefetched_news, window_start_et, window_end_et)
+        bounded_news_eq = _slice_news_window(prefetched_news, window_start_et, window_end_et)
+        if has_crypto:
+            window_end_utc = datetime(day_d.year, day_d.month, day_d.day, 23, 59, 59, tzinfo=timezone.utc)
+            window_start_utc = window_end_utc - timedelta(days=3)
+            fresh_start_utc = window_end_utc - timedelta(days=1)
+            bounded_news_cr = _slice_news_window(prefetched_news, window_start_utc, window_end_utc)
+        else:
+            bounded_news_cr = {}
+            fresh_start_utc = fresh_start_et
+
         include_news = mode_key in ("fbpa", "finbert", "hybrid")
         sizing_equity = equity_d if compound else float(starting_equity)
-        next_orders: list[_PendingOrder] = []
+        next_orders: list[_PendingOrder] = list(deferred_orders)
+        deferred_buy_count = sum(1 for order in deferred_orders if order.action == "Buy")
         pending_sells_count = 0
         held_eval_count = 0
         queued_buys_count = 0
@@ -1295,18 +1372,22 @@ def run_backtest(
         day_fact_evals = 0
         cache_size_start = len(fact_cache)
 
-        # 1. Re-evaluate all held symbols first so sells free slots for new entries.
+        # 1. Re-evaluate open positions that have a bar on day_d first so sells free slots for new entries.
         for sym in sorted(positions.keys()):
+            if price_lookup.get(sym, {}).get(day_d) is None:
+                continue
             pos = positions[sym]
             close_px = close_prices_d[sym]
-            days_held = idx - pos.entry_day_idx
+            days_held = pos.active_bars_held
             current_weight = (pos.shares * close_px / equity_d) if equity_d > 0.0 else 0.0
+            sym_is_crypto = is_crypto_symbol(sym)
+            sym_news = bounded_news_cr if sym_is_crypto else bounded_news_eq
             snap = build_causal_snapshot(
                 symbol=sym,
                 as_of_date=day_d,
                 stock_bars=norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)),
                 spy_bars=spy_df,
-                raw_news=bounded_news.get(sym, []),
+                raw_news=sym_news.get(sym, []),
                 prior_card=pos.card,
                 current_weight=current_weight,
                 deidentify=deidentify,
@@ -1348,7 +1429,7 @@ def run_backtest(
                     )
                 )
             elif action == "TopUp" and close_px > 0.0:
-                entry_avg = (pos.entry_notional_total / pos.shares) if pos.shares > 0 else 0.0
+                entry_avg = (pos.entry_notional_total / pos.shares) if pos.shares > 0.0 else 0.0
                 if entry_avg > 0.0 and close_px < entry_avg:
                     pos.card = replace(
                         card,
@@ -1358,9 +1439,9 @@ def run_backtest(
                         target_weight=current_weight,
                     )
                 else:
-                    target_shares = math.floor((target_weight * sizing_equity) / close_px)
-                    shortfall = target_shares - pos.shares
-                    if shortfall >= 1:
+                    target_shares = _round_qty((target_weight * sizing_equity) / close_px, close_px, sym_is_crypto)
+                    shortfall = _round_qty(target_shares - pos.shares, close_px, sym_is_crypto)
+                    if shortfall > 0.0:
                         next_orders.append(
                             _PendingOrder(
                                 symbol=sym,
@@ -1376,17 +1457,25 @@ def run_backtest(
                 pos.card = replace(card, entry_date=pos.entry_date, days_held=days_held)
 
         # 2. Screen fresh-news candidates and evaluate up to max_candidates_per_day.
-        fresh_news = _filter_fresh_news(bounded_news, fresh_start_et)
+        fresh_eq = _filter_fresh_news(bounded_news_eq, fresh_start_et)
+        fresh_cr = _filter_fresh_news(bounded_news_cr, fresh_start_utc) if has_crypto else {}
+        fresh_news = {
+            sym: items
+            for sym in universe_symbols
+            for items in [fresh_cr.get(sym) if is_crypto_symbol(sym) else fresh_eq.get(sym)]
+            if items
+        }
+        held_or_deferred = set(positions.keys()) | {o.symbol for o in deferred_orders if o.action == "Buy"}
         ranked_candidates = rank_daily_candidates(
             day_d=day_d,
             bars_by_symbol=norm_bars,
             spy_bars=spy_df,
             news_by_symbol=fresh_news,
-            held_symbols=set(positions.keys()),
+            held_symbols=held_or_deferred,
             max_candidates_per_day=max_candidates_per_day,
         )
         total_new_candidates += len(ranked_candidates)
-        projected_open = len(positions) - pending_sells_count
+        projected_open = len(positions) - pending_sells_count + deferred_buy_count
 
         for rank_idx, sym in enumerate(ranked_candidates):
             bar_tuple = price_lookup.get(sym, {}).get(day_d)
@@ -1396,12 +1485,14 @@ def run_backtest(
             evaluated_candidates += 1
             if include_news:
                 day_fact_evals += 1
+            sym_is_crypto = is_crypto_symbol(sym)
+            sym_news = bounded_news_cr if sym_is_crypto else bounded_news_eq
             snap = build_causal_snapshot(
                 symbol=sym,
                 as_of_date=day_d,
                 stock_bars=norm_bars.get(sym, pd.DataFrame(columns=_BAR_COLUMNS)),
                 spy_bars=spy_df,
-                raw_news=bounded_news.get(sym, []),
+                raw_news=sym_news.get(sym, []),
                 prior_card=None,
                 current_weight=0.0,
                 deidentify=deidentify,
@@ -1427,8 +1518,8 @@ def run_backtest(
                 if not first_fallback_msg:
                     first_fallback_msg = card.rationale
             if action == "Buy":
-                planned_shares = math.floor((target_weight * sizing_equity) / close_px)
-                if planned_shares >= 1:
+                planned_shares = _round_qty((target_weight * sizing_equity) / close_px, close_px, sym_is_crypto)
+                if planned_shares > 0.0:
                     projected_open += 1
                     queued_buys_count += 1
                     next_orders.append(
@@ -1478,6 +1569,7 @@ def run_backtest(
         trade_pnls=trade_pnls,
         exposed_days=exposed_days,
         exposure_pcts=exposure_pcts,
+        periods_per_year=periods_per_year,
     )
     portfolio_metrics.pop("equity_curve", None)
 
@@ -1486,6 +1578,7 @@ def run_backtest(
         trading_days=eval_days,
         starting_equity=starting_equity,
         fee_bps=cfg.fee_bps,
+        periods_per_year=periods_per_year,
     )
     spy_bh_ret = float(benchmarks["buy_and_hold"]["total_net_return_pct"])
     avg_equity = (
@@ -1539,7 +1632,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description="Point-in-time FBPA daily/multi-day swing trading backtester."
     )
     parser.add_argument("tickers", nargs="*", help="Optional explicit ticker symbols for smoke tests.")
-    parser.add_argument("--check", choices=("spus", "sp500"), default=None, help="Universe constituent preset.")
+    parser.add_argument(
+        "--check",
+        choices=("spus", "sp500", "crypto", "spus_and_crypto"),
+        default=None,
+        help="Universe constituent preset.",
+    )
     parser.add_argument("--universe-file", default=None, help="Optional local CSV override for universe constituents.")
     parser.add_argument("--start", "--start-date", dest="start", type=date.fromisoformat, required=True, help="Start date (YYYY-MM-DD).")
     parser.add_argument("--end", "--end-date", dest="end", type=date.fromisoformat, required=True, help="End date (YYYY-MM-DD).")
@@ -1590,7 +1688,7 @@ def validate_args(args: argparse.Namespace) -> None:
     if has_tickers and has_file:
         raise ValueError("Cannot specify both positional TICKERS and --universe-file.")
     if not has_check and not has_tickers and not has_file:
-        raise ValueError("Specify --check {spus,sp500}, --universe-file, or positional TICKERS.")
+        raise ValueError("Specify --check {spus,sp500,crypto,spus_and_crypto}, --universe-file, or positional TICKERS.")
 
     start_date = _parse_cli_date(args.start)
     end_date = _parse_cli_date(args.end)
@@ -1786,7 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
         args.mode,
         args.feed,
     )
-    trading_days = get_trading_days(data_client, start_date, end_date, feed)
+    trading_days = get_trading_days(data_client, start_date, end_date, feed, symbols=universe)
     bars_start = start_date - timedelta(days=DEFAULT_WARMUP_DAYS)
     logger.info(
         "Fetching daily bars for %d symbol(s) (%s to %s)...",
