@@ -354,6 +354,20 @@ class TestOrbScreener(unittest.TestCase):
                 self.assertEqual(open_payload["actionable_rows"][0]["Ticker"], "AAPL")
                 self.assertEqual(open_payload["actionable_rows"][0]["Bias"], "LONG")
 
+                # Stale baseline date mismatch must fail non-zero instead of silently trading old candidates
+                rc_stale = orb_main(
+                    [
+                        "open",
+                        "--date",
+                        (run_day + timedelta(days=1)).isoformat(),
+                        "--baseline",
+                        baseline_file,
+                        "--output",
+                        out_file,
+                    ]
+                )
+                self.assertEqual(rc_stale, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -367,7 +367,6 @@ def scan_opening_range(
         sym = item["symbol"]
         meta = item["meta"]
         atr_14 = float(meta["atr_14"])
-        stop_dist = max(MIN_STOP_DISTANCE, round(ATR_STOP_MULT * atr_14, 4))
         bar_open = item["open"]
         bar_high = item["high"]
         bar_low = item["low"]
@@ -563,6 +562,13 @@ def main(argv: list[str] | None = None) -> int:
 
     with open(args.baseline, "r", encoding="utf-8") as fh:
         baseline = json.load(fh)
+
+    if baseline.get("run_date") != run_date.isoformat():
+        print(
+            f"Error: stale baseline run_date={baseline.get('run_date')!r}, expected {run_date.isoformat()!r}. Re-run `premarket`.",
+            file=sys.stderr,
+        )
+        return 1
 
     equity, _bp = get_account_equity_and_bp(trading_client, args.equity)
     result = scan_opening_range(

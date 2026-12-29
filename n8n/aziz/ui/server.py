@@ -349,7 +349,7 @@ def render_page(data: dict, filters: dict) -> str:
             ord_col = _esc(p["order_action"] or "-")
             if p.get("order_id"):
                 ord_col += f"<div class=\"sub\">ID: {_esc(p['order_id'])}</div>"
-            elif p.get("order_detail"):
+            if p.get("order_detail"):
                 ord_col += f"<div class=\"sub\">{_esc(p['order_detail'])}</div>"
             price_str = f"${p['price']:.2f}" if p["price"] is not None else "-"
             gap_str = f"{p['gap_pct']:+.2f}%" if p["gap_pct"] is not None else "-"

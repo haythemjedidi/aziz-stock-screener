@@ -214,6 +214,7 @@ def fetch_bars_batched(
                     start=start,
                     end=end,
                     feed=feed,
+                    adjustment=Adjustment.SPLIT,
                 )
             ).df
             if not df_batch.empty:
@@ -1023,7 +1024,7 @@ def simulate_zba_orb_trade(
             base["entry_price"] = round(actual_entry, 2)
             base["fill_time"] = ts.strftime("%H:%M")
             if b_low <= stop_price:
-                exit_px = round(min(b_open, stop_price) if b_open < stop_price else stop_price, 4)
+                exit_px = round(stop_price, 4)
                 pnl = round((exit_px - actual_entry) * qty, 2)
                 base["exit_price"] = round(exit_px, 2)
                 base["exit_time"] = ts.strftime("%H:%M")
@@ -1039,7 +1040,7 @@ def simulate_zba_orb_trade(
             base["entry_price"] = round(actual_entry, 2)
             base["fill_time"] = ts.strftime("%H:%M")
             if b_high >= stop_price:
-                exit_px = round(max(b_open, stop_price) if b_open > stop_price else stop_price, 4)
+                exit_px = round(stop_price, 4)
                 pnl = round((actual_entry - exit_px) * qty, 2)
                 base["exit_price"] = round(exit_px, 2)
                 base["exit_time"] = ts.strftime("%H:%M")

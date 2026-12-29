@@ -1427,3 +1427,27 @@ class TestZba2024Strategy(unittest.TestCase):
         self.assertAlmostEqual(trades_short_by_sym["BEAR"]["entry_price"], 49.0, places=2)
         self.assertAlmostEqual(trades_short_by_sym["BEAR"]["stop_price"], 49.20, places=2)
         self.assertAlmostEqual(trades_short_by_sym["BEAR"]["exit_price"], 47.0, places=2)
+
+        # Same-bar entry+stop must exit at stop_price (not prior bar open below stop_price)
+        from n8n.aziz.scripts.backtest import simulate_zba_orb_trade
+
+        same_bar_df = _make_minute_df(
+            {
+                "GAP": [
+                    (datetime(2026, 11, 10, 9, 35, tzinfo=ET_TZ), 49.50, 51.20, 49.40, 50.20, 100_000),
+                ]
+            }
+        ).loc["GAP"]
+        same_res = simulate_zba_orb_trade(
+            intraday_bars_df=same_bar_df,
+            ticker="GAP",
+            side="long",
+            entry_price=51.00,
+            stop_price=50.80,
+            qty=100,
+            rank=1,
+            rvol=2.0,
+        )
+        self.assertEqual(same_res["status"], "loss")
+        self.assertAlmostEqual(same_res["exit_price"], 50.80, places=2)
+        self.assertAlmostEqual(same_res["r_multiple"], -1.0, places=2)

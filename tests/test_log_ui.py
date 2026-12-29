@@ -199,3 +199,5 @@ class TestLogUI(unittest.TestCase):
         self.assertIn("15:59 ET", html_out)
         self.assertIn("SKIP (Short Disabled)", html_out)
         self.assertIn("SKIP (Doji)", html_out)
+        self.assertIn("ID: c1", html_out)
+        self.assertIn("EoD P&amp;L: $+25.00 (executed)", html_out)

@@ -303,6 +303,7 @@ class TestZbaOrbWorkflows(unittest.TestCase):
                 self.assertIn("eod_close.py", eod_cmd)
                 self.assertIn("--execute", eod_cmd)
                 self.assertIn("PAPER_MODE", eod_cmd)
+                self.assertEqual(nodes_by_name["Run EoD Close (15:59 ET)"].get("onError"), "continueRegularOutput")
 
                 for node in wf["nodes"]:
                     if node["type"] == "n8n-nodes-base.code":

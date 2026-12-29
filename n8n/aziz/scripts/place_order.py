@@ -210,7 +210,8 @@ def execute_orb_batch(
                 )
             resp = trading_client.submit_order(order_data=order_req)
             oid = str(getattr(resp, "id", "") or "")
-            ost = str(getattr(resp, "status", "") or "accepted")
+            raw_status = getattr(resp, "status", "accepted")
+            ost = str(getattr(raw_status, "value", raw_status) or "accepted").lower()
             submitted += 1
             orders_out.append(
                 {
