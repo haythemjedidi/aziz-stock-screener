@@ -77,9 +77,16 @@ When `AI Catalyst Evaluator (Optional)` is enabled, it locks up to 3–4 single-
 - Workflow checkpoints and `Error Trigger` events call `n8n/aziz/scripts/log_run.py` (non-fatal `continueRegularOutput`) to record `runs`, `node_events`, and `stock_picks` (including `--all` `FILTERED OUT` rows and rejection notes) into `n8n/aziz/logs/screener_logs.db`.
 - Open `http://localhost:5680/` (or `http://user-hp-pc:5680/` over Tailscale) to filter runs by date range, pass (`08:45 ET`, `09:35 ET`, `error`), node status, bias, outcome, and stock ticker checkboxes.
 
+## Systematic ZBA 2024 5m ORB Workflow (`Aziz_ORB_2024.json`)
+
+For the systematic rules from Zarattini, Barbon, & Aziz (2024) (SSRN 4729284) without LLM dependencies (while keeping `Aziz_Stock_Screener.json` intact):
+- **Pass 1 (`08:45 ET`):** `orb_screener.py premarket` filters strictly on prior 14 completed trading days (`Close > $5.00`, `AvgVol >= 1,000,000`, `ATR(14) > $0.50`) and stores trailing 14-day `09:30-09:35 ET` average 5m volume in `/tmp/aziz_orb_baseline.json`.
+- **Pass 2 (`09:35 ET`):** `orb_screener.py open` ranks top 20 tickers by `RVOL >= 1.0`, applies the 5m direction filter (bullish -> long OR high breakout, bearish -> short OR low breakout, doji -> skip), logs skipped shorts explicitly (`--allow-short` off by default), and submits `OrderClass.OTO` orders (`0.10 * ATR(14)` stop, `1.0%` risk, `1.0x` max leverage, no take-profit) via `place_order.py --orb-file ... --execute` (`PAPER_MODE=true`).
+- **Pass 3 (`15:59 ET`):** `eod_close.py --execute` cancels unfilled `aziz_orb_` entry triggers, closes open Aziz ORB positions, and logs realized P&L to SQLite (`log_run.py log-eod`).
+
 ## Historical Backtesting
 
-Run point-in-time historical simulations inside the `n8n` container (defaults to `--strategy aziz` and `--feed sip`; pass `--strategy legacy` for the older 09:35 bracket model; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
+Run point-in-time historical simulations inside the `n8n` container (defaults to `--strategy aziz` and `--feed sip`; pass `--strategy zba2024` for Zarattini, Barbon, & Aziz 2024 ORB or `--strategy legacy` for the older 09:35 bracket model; `--spus`, `--allow-short`, and `--use-ai` are disabled by default and can each be toggled with `--flag` / `--no-flag`):
 
 ```bash
 docker exec n8n python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/backtest.py --spus --start 2026-12-01 --end 2026-12-18

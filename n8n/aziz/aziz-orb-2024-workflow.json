@@ -1,0 +1,596 @@
+{
+  "name": "Aziz ZBA 2024 (5m ORB + OTO + EoD Close)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "45 8 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "zba-node-pm-trigger",
+      "name": "Pre-Market Schedule (08:45 ET)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/orb_screener.py premarket --output /tmp/aziz_orb_baseline.json --json"
+      },
+      "id": "zba-node-pm-scan",
+      "name": "Run ZBA Pre-Market Baseline",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        192,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst stats = data.stats || {};\nconst count = Number(stats.with_5m_baseline || 0);\nconst dailyCount = Number(stats.daily_eligible || 0);\nconst univCount = Number(stats.universe || 0);\nconst runDate = String(data.run_date || '');\nconst logRows = Array.isArray(data.log_rows) ? data.log_rows.slice(0, 50) : [];\nconst summary = `ZBA Pre-Market Baseline (${runDate}): ${count} eligible with 5m volume history (daily=${dailyCount}, universe=${univCount})`;\nreturn [{\n  json: {\n    runDate,\n    hasCandidates: count > 0,\n    count,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    logRows,\n    summary,\n    telegramMessage: summary.slice(0, 3900)\n  }\n}];"
+      },
+      "id": "zba-node-pm-parse",
+      "name": "Parse Pre-Market Baseline",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        416,
+        832
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-premarket --payload-b64 {{ Buffer.from(JSON.stringify({ run_date: $json.runDate, execution_id: $execution.id, parse_error: $json.parseError, has_candidates: $json.hasCandidates, summary: $json.summary, stderr: $json.stderr, rows: $json.logRows })).toString('base64') }}"
+      },
+      "id": "zba-node-pm-log",
+      "name": "Log Pre-Market",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        640,
+        832
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $('Parse Pre-Market Baseline').item.json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "zba-node-pm-tg",
+      "name": "Send Pre-Market Baseline (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        864,
+        832
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "35 9 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "zba-node-open-trigger",
+      "name": "Open Schedule (09:35 ET)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "command": "python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/orb_screener.py open --baseline /tmp/aziz_orb_baseline.json --output /tmp/aziz_orb_open.json --json"
+      },
+      "id": "zba-node-open-scan",
+      "name": "Run ZBA 9:35 ORB Scan",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        192,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst top20 = Array.isArray(data.top20_rows) ? data.top20_rows : [];\nconst actionable = Array.isArray(data.actionable_rows) ? data.actionable_rows : [];\nconst skippedShorts = Array.isArray(data.skipped_short_rows) ? data.skipped_short_rows : [];\nconst stats = data.stats || {};\nconst runDate = String(data.run_date || '');\nconst topTicker = actionable.length ? String(actionable[0].Ticker || '') : '';\nconst summary = `ZBA 9:35 ORB (${runDate}): top20=${stats.top20 || top20.length} actionable=${actionable.length} skipped_shorts=${skippedShorts.length}`;\nconst lines = top20.slice(0, 10).map((r) => {\n  const rvol = Number(r.RVOL || 0).toFixed(2);\n  if (r.Bias === 'LONG' || r.Bias === 'SHORT') {\n    return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | Entry $${r.Entry} | SL $${r.Stop} | Qty ${r.Qty}`;\n  }\n  return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | ${r.Notes || ''}`;\n});\nconst telegramMessage = (actionable.length || skippedShorts.length\n  ? `${summary}\\n\\n${lines.join('\\n')}`\n  : `${summary}\\nNo actionable 5m ORB setups qualified.`).slice(0, 3900);\nreturn [{\n  json: {\n    runDate,\n    hasActionable: actionable.length > 0,\n    topTicker,\n    top20Rows: top20,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    summary,\n    telegramMessage\n  }\n}];"
+      },
+      "id": "zba-node-open-parse",
+      "name": "Parse 9:35 ORB Results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        416,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-open --payload-b64 {{ Buffer.from(JSON.stringify({ run_date: $json.runDate, execution_id: $execution.id, parse_error: $json.parseError, has_actionable: $json.hasActionable, top_ticker: $json.topTicker, summary: $json.summary, stderr: $json.stderr, rows: $json.top20Rows })).toString('base64') }}"
+      },
+      "id": "zba-node-open-log",
+      "name": "Log 9:35 ORB Scan",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        640,
+        1120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "zba-cond-actionable",
+              "leftValue": "={{ $('Parse 9:35 ORB Results').item.json.hasActionable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          }
+        },
+        "options": {}
+      },
+      "id": "zba-node-open-if",
+      "name": "Has Actionable ORB Setup?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        864,
+        1120
+      ]
+    },
+    {
+      "parameters": {
+        "command": "PAPER_MODE=\"${PAPER_MODE:-true}\" python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/place_order.py --orb-file /tmp/aziz_orb_open.json --execute --json"
+      },
+      "id": "zba-node-open-exec",
+      "name": "Execute Paper OTO Orders",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1088,
+        1024
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (item.stderr || raw || 'Execution parse error').slice(0, 300), orders: [] };\n}\nconst orders = Array.isArray(data.orders) ? data.orders : [];\nconst summary = String(data.summary || 'OTO batch finished');\nconst lines = orders.slice(0, 12).map((o) => `${o.ticker}: ${o.order_action} (${o.order_detail || ''})`);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    orders,\n    summary,\n    telegramMessage: `${summary}\\n\\n${lines.join('\\n')}`.slice(0, 3900)\n  }\n}];"
+      },
+      "id": "zba-node-exec-parse",
+      "name": "Parse Order Execution",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1312,
+        1024
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "zba-node-open-tg-ok",
+      "name": "Send 9:35 ORB Execution (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1536,
+        1024
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $('Parse 9:35 ORB Results').item.json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "zba-node-open-tg-none",
+      "name": "Send No Actionable ORB Setup (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1088,
+        1248
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-order --payload-b64 {{ Buffer.from(JSON.stringify({ run_date: $('Parse 9:35 ORB Results').item.json.runDate, execution_id: $execution.id, has_actionable: $('Parse 9:35 ORB Results').item.json.hasActionable, orders: $('Parse 9:35 ORB Results').item.json.hasActionable ? $('Parse Order Execution').item.json.orders : [], summary: $('Parse 9:35 ORB Results').item.json.hasActionable ? $('Parse Order Execution').item.json.summary : 'No actionable ORB setup', telegram_message: $('Parse 9:35 ORB Results').item.json.hasActionable ? $('Parse Order Execution').item.json.telegramMessage : $('Parse 9:35 ORB Results').item.json.telegramMessage })).toString('base64') }}"
+      },
+      "id": "zba-node-open-log-order",
+      "name": "Log 9:35 Order & Telegram",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        1760,
+        1120
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "59 15 * * 1-5"
+            }
+          ]
+        }
+      },
+      "id": "zba-node-eod-trigger",
+      "name": "EoD Schedule (15:59 ET)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "command": "PAPER_MODE=\"${PAPER_MODE:-true}\" python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/eod_close.py --execute --output /tmp/aziz_orb_eod.json --json"
+      },
+      "id": "zba-node-eod-exec",
+      "name": "Run EoD Close (15:59 ET)",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        192,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (item.stderr || raw || 'EoD parse error').slice(0, 300), closed_positions: [], cancelled_orders: [], errors: ['Parse error'] };\n}\nconst closed = Array.isArray(data.closed_positions) ? data.closed_positions : [];\nconst cancelled = Array.isArray(data.cancelled_orders) ? data.cancelled_orders : [];\nconst totalPnl = Number(data.total_pnl || 0);\nconst summary = String(data.summary || `EoD Close (${data.run_date || ''})`);\nconst lines = closed.map((p) => `${p.symbol} (${p.side}, ${p.qty} sh) | P&L: $${Number(p.pnl || 0).toFixed(2)}`);\nconst telegramMessage = `${summary}\\nCancelled Orders: ${cancelled.join(', ') || 'None'}\\n${lines.join('\\n')}`.slice(0, 3900);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    mode: String(data.mode || 'dry_run'),\n    cancelledOrders: cancelled,\n    closedPositions: closed,\n    totalPnl,\n    errors: Array.isArray(data.errors) ? data.errors : [],\n    summary,\n    telegramMessage\n  }\n}];"
+      },
+      "id": "zba-node-eod-parse",
+      "name": "Parse EoD Summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        416,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false
+        }
+      },
+      "id": "zba-node-eod-tg",
+      "name": "Send EoD Summary (Telegram)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        640,
+        1440
+      ],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram Account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-eod --payload-b64 {{ Buffer.from(JSON.stringify({ run_date: $('Parse EoD Summary').item.json.runDate, execution_id: $execution.id, mode: $('Parse EoD Summary').item.json.mode, cancelled_orders: $('Parse EoD Summary').item.json.cancelledOrders, closed_positions: $('Parse EoD Summary').item.json.closedPositions, total_pnl: $('Parse EoD Summary').item.json.totalPnl, errors: $('Parse EoD Summary').item.json.errors, summary: $('Parse EoD Summary').item.json.summary, telegram_message: $('Parse EoD Summary').item.json.telegramMessage })).toString('base64') }}"
+      },
+      "id": "zba-node-eod-log",
+      "name": "Log EoD Close",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        864,
+        1440
+      ],
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {},
+      "id": "zba-node-err-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -32,
+        1680
+      ]
+    },
+    {
+      "parameters": {
+        "command": "=python3 /workspace/aziz-stock-screener/n8n/aziz/scripts/log_run.py log-error --payload-b64 {{ Buffer.from(JSON.stringify({ execution_id: $json.execution && $json.execution.id || '', node_name: $json.execution && $json.execution.lastNodeExecuted || 'Unknown Node', error_message: $json.execution && $json.execution.error && $json.execution.error.message || 'Unknown error' })).toString('base64') }}"
+      },
+      "id": "zba-node-err-log",
+      "name": "Log Workflow Error",
+      "type": "n8n-nodes-base.executeCommand",
+      "typeVersion": 1,
+      "position": [
+        192,
+        1680
+      ],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Pre-Market Schedule (08:45 ET)": {
+      "main": [
+        [
+          {
+            "node": "Run ZBA Pre-Market Baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run ZBA Pre-Market Baseline": {
+      "main": [
+        [
+          {
+            "node": "Parse Pre-Market Baseline",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Pre-Market Baseline": {
+      "main": [
+        [
+          {
+            "node": "Log Pre-Market",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log Pre-Market": {
+      "main": [
+        [
+          {
+            "node": "Send Pre-Market Baseline (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open Schedule (09:35 ET)": {
+      "main": [
+        [
+          {
+            "node": "Run ZBA 9:35 ORB Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run ZBA 9:35 ORB Scan": {
+      "main": [
+        [
+          {
+            "node": "Parse 9:35 ORB Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse 9:35 ORB Results": {
+      "main": [
+        [
+          {
+            "node": "Log 9:35 ORB Scan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log 9:35 ORB Scan": {
+      "main": [
+        [
+          {
+            "node": "Has Actionable ORB Setup?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Actionable ORB Setup?": {
+      "main": [
+        [
+          {
+            "node": "Execute Paper OTO Orders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send No Actionable ORB Setup (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute Paper OTO Orders": {
+      "main": [
+        [
+          {
+            "node": "Parse Order Execution",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Order Execution": {
+      "main": [
+        [
+          {
+            "node": "Send 9:35 ORB Execution (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send 9:35 ORB Execution (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log 9:35 Order & Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send No Actionable ORB Setup (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log 9:35 Order & Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "EoD Schedule (15:59 ET)": {
+      "main": [
+        [
+          {
+            "node": "Run EoD Close (15:59 ET)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run EoD Close (15:59 ET)": {
+      "main": [
+        [
+          {
+            "node": "Parse EoD Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse EoD Summary": {
+      "main": [
+        [
+          {
+            "node": "Send EoD Summary (Telegram)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send EoD Summary (Telegram)": {
+      "main": [
+        [
+          {
+            "node": "Log EoD Close",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Log Workflow Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "timezone": "America/New_York",
+    "errorWorkflow": "REPLACE_WITH_WORKFLOW_ID"
+  },
+  "versionId": "c1d2e3f4-1111-4222-8333-444455556666",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "id": "REPLACE_WITH_WORKFLOW_ID",
+  "tags": []
+}

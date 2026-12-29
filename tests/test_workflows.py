@@ -258,3 +258,150 @@ assert.strictEqual(capRes.watchlistTickers, 'NVDA ON AI BRK.B');
             readme = fh.read()
         self.assertNotIn("Delete (or disconnect) `AI Catalyst Evaluator (Optional)`", readme)
         self.assertIn("`Parse AI Watchlist`", readme)
+
+
+class TestZbaOrbWorkflows(unittest.TestCase):
+    ZBA_WORKFLOW_FILES = [
+        ("n8n/aziz/Aziz_ORB_2024.json", False),
+        ("n8n/aziz/aziz-orb-2024-workflow.json", True),
+    ]
+
+    def test_zba_workflows_have_three_schedules_paper_gate_eod_and_no_rolling_js(self):
+        loaded = []
+        for path, is_template in self.ZBA_WORKFLOW_FILES:
+            with self.subTest(path=path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    wf = json.load(fh)
+                loaded.append(wf)
+
+                settings = wf.get("settings", {})
+                self.assertEqual(settings.get("timezone"), "America/New_York")
+                expected_err_wf = "REPLACE_WITH_WORKFLOW_ID" if is_template else wf["id"]
+                self.assertEqual(settings.get("errorWorkflow"), expected_err_wf)
+
+                nodes_by_name = {n["name"]: n for n in wf["nodes"]}
+
+                cron_exprs = sorted(
+                    n["parameters"]["rule"]["interval"][0]["expression"]
+                    for n in wf["nodes"]
+                    if n["type"] == "n8n-nodes-base.scheduleTrigger"
+                )
+                self.assertEqual(cron_exprs, ["35 9 * * 1-5", "45 8 * * 1-5", "59 15 * * 1-5"])
+
+                self.assertIn("orb_screener.py premarket", nodes_by_name["Run ZBA Pre-Market Baseline"]["parameters"]["command"])
+                open_cmd = nodes_by_name["Run ZBA 9:35 ORB Scan"]["parameters"]["command"]
+                self.assertIn("orb_screener.py open", open_cmd)
+                self.assertNotIn("--allow-short", open_cmd)
+
+                exec_cmd = nodes_by_name["Execute Paper OTO Orders"]["parameters"]["command"]
+                self.assertIn("place_order.py --orb-file", exec_cmd)
+                self.assertIn("--execute", exec_cmd)
+                self.assertIn("PAPER_MODE", exec_cmd)
+                self.assertNotIn("--allow-short", exec_cmd)
+
+                eod_cmd = nodes_by_name["Run EoD Close (15:59 ET)"]["parameters"]["command"]
+                self.assertIn("eod_close.py", eod_cmd)
+                self.assertIn("--execute", eod_cmd)
+                self.assertIn("PAPER_MODE", eod_cmd)
+
+                for node in wf["nodes"]:
+                    if node["type"] == "n8n-nodes-base.code":
+                        code_txt = node["parameters"].get("jsCode", "")
+                        self.assertNotIn("Math.max", code_txt)
+                        self.assertNotIn("rolling", code_txt.lower())
+
+                self.assertEqual(nodes_by_name["Error Trigger"]["type"], "n8n-nodes-base.errorTrigger")
+                for log_name in (
+                    "Log Pre-Market",
+                    "Log 9:35 ORB Scan",
+                    "Log 9:35 Order & Telegram",
+                    "Log EoD Close",
+                    "Log Workflow Error",
+                ):
+                    self.assertIn(log_name, nodes_by_name)
+                    self.assertEqual(nodes_by_name[log_name].get("onError"), "continueRegularOutput")
+                    self.assertIn("log_run.py", nodes_by_name[log_name]["parameters"]["command"])
+
+                self.assertIn("log-eod", nodes_by_name["Log EoD Close"]["parameters"]["command"])
+
+                telegram_nodes = [n for n in wf["nodes"] if n["type"] == "n8n-nodes-base.telegram"]
+                self.assertEqual(len(telegram_nodes), 4)
+                for tn in telegram_nodes:
+                    self.assertEqual(tn["parameters"].get("chatId"), "={{ $env.TELEGRAM_CHAT_ID }}")
+
+                for src, outputs in wf["connections"].items():
+                    self.assertIn(src, nodes_by_name)
+                    for branch_list in outputs.values():
+                        for targets in branch_list:
+                            for t in targets:
+                                self.assertIn(t["node"], nodes_by_name)
+
+        wf_live, wf_tmpl = loaded
+        self.assertEqual(wf_live["connections"], wf_tmpl["connections"])
+
+    def test_zba_code_nodes_runtime_with_node(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+
+        with open("n8n/aziz/Aziz_ORB_2024.json", "r", encoding="utf-8") as fh:
+            wf = json.load(fh)
+        nodes_by_name = {n["name"]: n for n in wf["nodes"]}
+        pm_js = nodes_by_name["Parse Pre-Market Baseline"]["parameters"]["jsCode"]
+        open_js = nodes_by_name["Parse 9:35 ORB Results"]["parameters"]["jsCode"]
+        eod_js = nodes_by_name["Parse EoD Summary"]["parameters"]["jsCode"]
+
+        driver = """
+const assert = require('assert');
+const [pmCode, openCode, eodCode] = JSON.parse(process.argv[1]);
+const runCode = (code, payload) => {
+  const fn = new Function('$input', code);
+  return fn({ first: () => ({ json: payload }) })[0].json;
+};
+
+const pm = runCode(pmCode, {
+  stdout: JSON.stringify({ run_date: '2026-11-10', eligible: { AAPL: { atr_14: 2.0 } }, stats: { universe: 10, daily_eligible: 2, with_5m_baseline: 1 }, log_rows: [{ Ticker: 'AAPL', Bias: 'WATCH / WAIT' }] }),
+  stderr: '', exitCode: 0,
+});
+assert.strictEqual(pm.parseError, false);
+assert.strictEqual(pm.hasCandidates, true);
+
+const op = runCode(openCode, {
+  stdout: JSON.stringify({
+    run_date: '2026-11-10',
+    top20_rows: [
+      { Ticker: 'AAPL', Bias: 'LONG', RVOL: 2.5, Entry: 101.2, Stop: 101.0, Qty: 49, Notes: 'Rank #1' },
+      { Ticker: 'BEAR', Bias: 'SKIP (Short Disabled)', RVOL: 3.0, Entry: null, Stop: null, Qty: 0, Notes: 'bearish' },
+    ],
+    actionable_rows: [{ Ticker: 'AAPL', Bias: 'LONG', RVOL: 2.5, Entry: 101.2, Stop: 101.0, Qty: 49 }],
+    skipped_short_rows: [{ Ticker: 'BEAR', Bias: 'SKIP (Short Disabled)' }],
+    stats: { eligible: 10, rvol_ge_1: 2, top20: 2, actionable: 1, skipped_shorts: 1 },
+  }),
+  stderr: '', exitCode: 0,
+});
+assert.strictEqual(op.hasActionable, true);
+assert.strictEqual(op.topTicker, 'AAPL');
+assert(op.telegramMessage.includes('AAPL'));
+assert(op.telegramMessage.includes('SKIP (Short Disabled)'));
+
+const eod = runCode(eodCode, {
+  stdout: JSON.stringify({
+    run_date: '2026-11-10',
+    mode: 'executed',
+    cancelled_orders: ['MSFT'],
+    closed_positions: [{ symbol: 'AAPL', qty: 49, side: 'long', pnl: 98.5, order_id: 'c1' }],
+    total_pnl: 98.5,
+    errors: [],
+    summary: 'EoD closed 1 | P&L +$98.50',
+  }),
+  stderr: '', exitCode: 0,
+});
+assert.strictEqual(eod.totalPnl, 98.5);
+assert(eod.telegramMessage.includes('AAPL'));
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", driver, json.dumps([pm_js, open_js, eod_js])],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
