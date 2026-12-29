@@ -290,3 +290,79 @@ class TestLogRun(unittest.TestCase):
         ).fetchone()
         conn.close()
         self.assertEqual(row, ("NVDA", "LONG (Buy)"))
+
+    def test_log_order_batch_and_log_eod_store_orb_and_close_events(self):
+        handle_event(
+            self.db_path,
+            "log-open",
+            {
+                "run_date": "2026-11-10",
+                "execution_id": "200",
+                "rows": [
+                    {"Ticker": "AAPL", "Bias": "LONG", "Notes": "Rank #1"},
+                    {"Ticker": "BEAR", "Bias": "SKIP (Short Disabled)", "Notes": "bearish skipped"},
+                ],
+                "has_actionable": True,
+            },
+        )
+        handle_event(
+            self.db_path,
+            "log-order",
+            {
+                "run_date": "2026-11-10",
+                "execution_id": "200",
+                "orders": [
+                    {
+                        "ticker": "AAPL",
+                        "order_action": "submitted",
+                        "order_id": "oto-aapl",
+                        "order_detail": "PAPER OTO SUBMITTED",
+                    },
+                    {
+                        "ticker": "BEAR",
+                        "order_action": "skipped",
+                        "order_detail": "SKIP (Short Disabled)",
+                    },
+                ],
+                "summary": "Submitted 1 OTO order, skipped 1",
+            },
+        )
+        eod_run_id = handle_event(
+            self.db_path,
+            "log-eod",
+            {
+                "run_date": "2026-11-10",
+                "execution_id": "201",
+                "mode": "executed",
+                "cancelled_orders": ["MSFT"],
+                "closed_positions": [
+                    {
+                        "symbol": "AAPL",
+                        "qty": 25.0,
+                        "side": "long",
+                        "avg_entry": 101.20,
+                        "exit_price": 103.20,
+                        "pnl": 50.0,
+                        "order_id": "close-aapl",
+                    }
+                ],
+                "total_pnl": 50.0,
+                "summary": "EoD closed 1 position | P&L: +$50.00",
+            },
+        )
+        conn = sqlite3.connect(self.db_path)
+        open_orders = conn.execute(
+            "SELECT ticker, order_action, order_id FROM stock_picks WHERE run_date='2026-11-10' AND pass_type='09:35 ET' ORDER BY ticker"
+        ).fetchall()
+        eod_run = conn.execute("SELECT pass_type, status, summary FROM runs WHERE id=?", (eod_run_id,)).fetchone()
+        eod_pick = conn.execute(
+            "SELECT ticker, order_action, order_id FROM stock_picks WHERE run_id=?", (eod_run_id,)
+        ).fetchone()
+        conn.close()
+        self.assertEqual(
+            open_orders,
+            [("AAPL", "submitted", "oto-aapl"), ("BEAR", "skipped", None)],
+        )
+        self.assertEqual(eod_run[0], "15:59 ET")
+        self.assertEqual(eod_run[1], "success")
+        self.assertEqual(eod_pick, ("AAPL", "closed", "close-aapl"))

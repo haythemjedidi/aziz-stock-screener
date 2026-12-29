@@ -473,6 +473,59 @@ def _handle_order(conn: sqlite3.Connection, run_date: str, execution_id: str | N
     if run_id is None:
         run_id = _insert_run(conn, run_date, "09:35 ET", execution_id, "success", "09:35 ET order")
 
+    batch_orders = payload.get("orders")
+    if isinstance(batch_orders, list):
+        submitted_cnt = 0
+        dry_cnt = 0
+        err_cnt = 0
+        for item in batch_orders:
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("ticker") or "").strip().upper()
+            act = str(item.get("order_action") or "skipped")
+            oid = str(item.get("order_id") or "")
+            det = str(item.get("order_detail") or "")
+            if act == "submitted":
+                submitted_cnt += 1
+            elif act == "dry_run":
+                dry_cnt += 1
+            elif act == "error":
+                err_cnt += 1
+            if sym:
+                conn.execute(
+                    """
+                    UPDATE stock_picks
+                    SET order_action = ?, order_id = ?, order_detail = ?
+                    WHERE run_id = ? AND ticker = ?
+                    """,
+                    (act, oid or None, det[:500], run_id, sym),
+                )
+        summary_msg = str(
+            payload.get("summary")
+            or f"Processed {len(batch_orders)} ORB order(s): submitted={submitted_cnt} dry_run={dry_cnt} errors={err_cnt}"
+        )
+        node_status = "error" if (err_cnt > 0 and submitted_cnt == 0 and dry_cnt == 0) else (
+            "skipped" if len(batch_orders) == 0 else "success"
+        )
+        _insert_node_event(
+            conn,
+            run_id,
+            run_date,
+            "09:35 ET",
+            "Execute Paper OTO Orders",
+            node_status,
+            len(batch_orders),
+            summary_msg[:500],
+            str(payload.get("error_detail") or ""),
+        )
+        telegram_node = str(payload.get("telegram_node") or "Send 9:35 Setup & Execution (Telegram)")
+        telegram_status = str(payload.get("telegram_status") or "success")
+        telegram_msg = str(payload.get("telegram_message") or "")
+        _insert_node_event(
+            conn, run_id, run_date, "09:35 ET", telegram_node, telegram_status, 1, telegram_msg[:500]
+        )
+        return run_id
+
     ticker = str(payload.get("ticker") or "").strip().upper()
     order_detail = str(payload.get("order_detail") or "")
     order_action = str(payload.get("order_action") or "")
@@ -542,6 +595,83 @@ def _handle_order(conn: sqlite3.Connection, run_date: str, execution_id: str | N
     return run_id
 
 
+def _handle_eod(conn: sqlite3.Connection, run_date: str, execution_id: str | None, payload: dict) -> int:
+    errors = payload.get("errors") or []
+    summary = str(payload.get("summary") or "EoD Close 15:59 ET")
+    run_status = "error" if errors else "success"
+    run_id = _insert_run(conn, run_date, "15:59 ET", execution_id, run_status, summary[:300])
+
+    closed_positions = payload.get("closed_positions") or []
+    cancelled_orders = payload.get("cancelled_orders") or []
+    _insert_node_event(
+        conn,
+        run_id,
+        run_date,
+        "15:59 ET",
+        "Run EoD Close (15:59 ET)",
+        "error" if errors else "success",
+        len(closed_positions),
+        summary[:500],
+        "; ".join(str(e) for e in errors)[:500],
+    )
+
+    now = _now_iso()
+    mode = str(payload.get("mode") or "dry_run")
+    for pos in closed_positions:
+        if not isinstance(pos, dict):
+            continue
+        sym = str(pos.get("symbol") or "").strip().upper()
+        if not sym:
+            continue
+        side_str = str(pos.get("side") or "").upper()
+        bias = "LONG" if side_str == "LONG" else ("SHORT" if side_str == "SHORT" else side_str or "-")
+        pnl_val = _as_float(pos.get("pnl")) or 0.0
+        exit_px = _as_float(pos.get("exit_price"))
+        qty_val = _as_float(pos.get("qty")) or 0.0
+        order_id = str(pos.get("order_id") or "")
+        order_action = "closed" if mode == "executed" and pos.get("status") != "error" else (
+            "error" if pos.get("status") == "error" else "dry_run"
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_picks (
+                run_id, run_date, pass_type, ticker, track, price,
+                bias, size_info, notes, order_action, order_id, order_detail, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                run_date,
+                "15:59 ET",
+                sym,
+                "EoD Close",
+                exit_px,
+                bias,
+                f"{qty_val:g} sh",
+                f"Cancelled open orders: {len(cancelled_orders)}",
+                order_action,
+                order_id or None,
+                f"EoD P&L: ${pnl_val:+,.2f} ({mode})",
+                now,
+            ),
+        )
+
+    telegram_node = str(payload.get("telegram_node") or "Send EoD Summary (Telegram)")
+    telegram_status = str(payload.get("telegram_status") or "success")
+    telegram_msg = str(payload.get("telegram_message") or summary)
+    _insert_node_event(
+        conn,
+        run_id,
+        run_date,
+        "15:59 ET",
+        telegram_node,
+        telegram_status,
+        1,
+        telegram_msg[:500],
+    )
+    return run_id
+
+
 def _handle_error(conn: sqlite3.Connection, run_date: str, execution_id: str | None, payload: dict) -> int:
     node_name = str(payload.get("node_name") or "Unknown Node")
     error_message = str(payload.get("error_message") or "Unknown workflow error")
@@ -579,6 +709,8 @@ def handle_event(db_path: str, command: str, payload: dict) -> int:
             run_id = _handle_open(conn, run_date, execution_id, payload)
         elif command == "log-order":
             run_id = _handle_order(conn, run_date, execution_id, payload)
+        elif command == "log-eod":
+            run_id = _handle_eod(conn, run_date, execution_id, payload)
         elif command == "log-error":
             run_id = _handle_error(conn, run_date, execution_id, payload)
         else:
@@ -608,7 +740,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SQLite logger for Andrew Aziz n8n screener")
     parser.add_argument(
         "command",
-        choices=["log-premarket", "log-ai", "log-open", "log-order", "log-error"],
+        choices=["log-premarket", "log-ai", "log-open", "log-order", "log-eod", "log-error"],
         help="Logging checkpoint type",
     )
     parser.add_argument(

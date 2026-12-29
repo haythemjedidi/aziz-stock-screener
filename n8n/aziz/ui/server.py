@@ -16,15 +16,19 @@ from urllib.parse import parse_qs, urlparse
 DEFAULT_DB_PATH = "/workspace/logs/aziz/screener_logs.db"
 DEFAULT_PORT = 5680
 
-PASS_TYPES = ["08:45 ET", "09:35 ET", "error"]
+PASS_TYPES = ["08:45 ET", "09:35 ET", "15:59 ET", "error"]
 NODE_STATUSES = ["success", "error", "skipped"]
 BIAS_OPTIONS = [
     "LONG (Buy)",
+    "LONG",
     "SHORT",
     "EXTREME REVERSAL SHORT",
     "WATCH / WAIT",
     "FILTERED OUT",
     "SKIP (ATR Exhausted)",
+    "SKIP (Doji)",
+    "SKIP (Short Disabled)",
+    "SKIP (Not Shortable)",
 ]
 OUTCOME_OPTIONS = [("ai_kept", "AI Kept"), ("ordered", "Order Submitted/Dry-Run")]
 
@@ -261,7 +265,7 @@ def _attr_esc(val) -> str:
 
 
 def _badge_class(status: str) -> str:
-    if status in ("success", "kept", "submitted"):
+    if status in ("success", "kept", "submitted", "closed"):
         return "badge-ok"
     if status in ("error",):
         return "badge-err"

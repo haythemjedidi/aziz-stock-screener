@@ -6,6 +6,7 @@ strictly to Alpaca Paper Trading (paper=True). Defaults to --dry-run for safety.
 """
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -14,6 +15,7 @@ from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import (
     MarketOrderRequest,
     LimitOrderRequest,
+    StopOrderRequest,
     TakeProfitRequest,
     StopLossRequest,
 )
@@ -25,7 +27,18 @@ from alpaca.data.enums import DataFeed
 MIN_STOP_DISTANCE = 0.05
 
 
-def get_clients() -> tuple[TradingClient, StockHistoricalDataClient]:
+def is_paper_mode(allow_live: bool = False) -> bool:
+    """Enforces PAPER_MODE=true unless explicitly confirmed via allow_live."""
+    raw = os.environ.get("PAPER_MODE", "true").strip().lower()
+    paper = raw not in ("false", "0", "no")
+    if not paper and not allow_live:
+        raise RuntimeError(
+            "PAPER_MODE=false requested without --allow-live safety confirmation. Aborting."
+        )
+    return paper
+
+
+def get_clients(allow_live: bool = False) -> tuple[TradingClient, StockHistoricalDataClient]:
     api_key = os.environ.get("ALPACA_API_KEY") or os.environ.get("APCA_API_KEY_ID")
     secret_key = os.environ.get("ALPACA_SECRET_KEY") or os.environ.get("APCA_API_SECRET_KEY")
 
@@ -36,8 +49,8 @@ def get_clients() -> tuple[TradingClient, StockHistoricalDataClient]:
         )
         sys.exit(1)
 
-    # Strictly locked to Alpaca Paper Trading
-    trading_client = TradingClient(api_key, secret_key, paper=True)
+    paper = is_paper_mode(allow_live=allow_live)
+    trading_client = TradingClient(api_key, secret_key, paper=paper)
     data_client = StockHistoricalDataClient(api_key, secret_key)
     return trading_client, data_client
 
@@ -93,21 +106,178 @@ def get_live_price(data_client: StockHistoricalDataClient, symbol: str, feed: Da
     return float(trades[symbol].price)
 
 
+def execute_orb_batch(
+    trading_client,
+    data_client,
+    open_scan_path: str,
+    feed: DataFeed = DataFeed.IEX,
+    execute: bool = False,
+    allow_short: bool = False,
+) -> dict:
+    """Submits OrderClass.OTO stop/market entry orders (StopLoss only, no TP) for ZBA ORB."""
+    with open(open_scan_path, "r", encoding="utf-8") as fh:
+        scan_payload = json.load(fh)
+
+    run_date_str = str(scan_payload.get("run_date") or "").strip()
+    date_compact = run_date_str.replace("-", "")
+    rows = scan_payload.get("actionable_rows") or []
+
+    orders_out: list[dict] = []
+    submitted = 0
+    skipped = 0
+    errors = 0
+
+    for row in rows:
+        sym = str(row.get("Ticker") or "").strip().upper()
+        side_raw = str(row.get("Side") or "").strip().lower()
+        bias = str(row.get("Bias") or "").strip()
+        is_long = side_raw in ("buy", "long") or bias == "LONG"
+        qty = int(row.get("Qty") or 0)
+        entry_px = row.get("Entry")
+        stop_px = row.get("Stop")
+        if not sym or qty < 1 or entry_px is None or stop_px is None:
+            skipped += 1
+            orders_out.append(
+                {
+                    "ticker": sym,
+                    "order_action": "skipped",
+                    "order_id": "",
+                    "order_detail": "Missing symbol, qty, entry, or stop",
+                }
+            )
+            continue
+
+        if not is_long and not allow_short:
+            skipped += 1
+            orders_out.append(
+                {
+                    "ticker": sym,
+                    "order_action": "skipped",
+                    "order_id": "",
+                    "order_detail": "SKIP (Short Disabled)",
+                }
+            )
+            continue
+
+        cid = f"aziz_orb_{date_compact}_{sym}" if date_compact else f"aziz_orb_{sym}"
+        entry_val = round(float(entry_px), 2)
+        stop_val = round(float(stop_px), 2)
+
+        if not execute:
+            orders_out.append(
+                {
+                    "ticker": sym,
+                    "order_action": "dry_run",
+                    "order_id": "",
+                    "client_order_id": cid,
+                    "order_detail": f"DRY-RUN OTO {bias} {qty} sh @ ${entry_val:.2f} | SL ${stop_val:.2f}",
+                }
+            )
+            continue
+
+        try:
+            try:
+                live_px = get_live_price(data_client, sym, feed)
+            except Exception:
+                live_px = None
+
+            already_triggered = (
+                live_px is not None
+                and ((is_long and live_px >= entry_val) or ((not is_long) and live_px <= entry_val))
+            )
+            order_side = OrderSide.BUY if is_long else OrderSide.SELL
+            sl_req = StopLossRequest(stop_price=stop_val)
+            if already_triggered:
+                order_req = MarketOrderRequest(
+                    symbol=sym,
+                    qty=qty,
+                    side=order_side,
+                    time_in_force=TimeInForce.DAY,
+                    order_class=OrderClass.OTO,
+                    stop_loss=sl_req,
+                    client_order_id=cid,
+                )
+            else:
+                order_req = StopOrderRequest(
+                    symbol=sym,
+                    qty=qty,
+                    side=order_side,
+                    stop_price=entry_val,
+                    time_in_force=TimeInForce.DAY,
+                    order_class=OrderClass.OTO,
+                    stop_loss=sl_req,
+                    client_order_id=cid,
+                )
+            resp = trading_client.submit_order(order_data=order_req)
+            oid = str(getattr(resp, "id", "") or "")
+            ost = str(getattr(resp, "status", "") or "accepted")
+            submitted += 1
+            orders_out.append(
+                {
+                    "ticker": sym,
+                    "order_action": "submitted",
+                    "order_id": oid,
+                    "client_order_id": cid,
+                    "order_detail": f"PAPER ORDER SUBMITTED! Order ID: {oid} | Status: {ost} | OTO {bias} {qty} sh SL ${stop_val:.2f}",
+                }
+            )
+        except Exception as exc:
+            errors += 1
+            orders_out.append(
+                {
+                    "ticker": sym,
+                    "order_action": "error",
+                    "order_id": "",
+                    "client_order_id": cid,
+                    "order_detail": f"Order failed: {exc}",
+                }
+            )
+
+    mode = "executed" if execute else "dry_run"
+    summary = (
+        f"ORB OTO [{mode}]: submitted={submitted} dry_run={sum(1 for o in orders_out if o['order_action']=='dry_run')} "
+        f"skipped={skipped} errors={errors}"
+    )
+    return {
+        "run_date": run_date_str,
+        "mode": mode,
+        "orders": orders_out,
+        "summary": summary,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Submit an Andrew Aziz Paper-Trading Bracket Order to Alpaca"
+        description="Submit an Andrew Aziz Paper-Trading Bracket or ZBA ORB OTO Order to Alpaca"
     )
-    parser.add_argument("symbol", help="Ticker symbol (e.g., SOFI)")
+    parser.add_argument("symbol", nargs="?", help="Ticker symbol (e.g., SOFI)")
     parser.add_argument(
         "side",
+        nargs="?",
         choices=["long", "short", "buy", "sell"],
         help="Trade direction: 'long' (buy) or 'short' (sell)",
     )
     parser.add_argument(
         "--stop",
         type=float,
-        required=True,
+        default=None,
         help="Stop-loss price (e.g., 19.70)",
+    )
+    parser.add_argument(
+        "--orb-file",
+        default=None,
+        help="Path to ZBA ORB open scan JSON for batch OrderClass.OTO submission.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_output",
+        help="Print batch execution JSON to stdout (used with --orb-file).",
+    )
+    parser.add_argument(
+        "--allow-live",
+        action="store_true",
+        help="Explicitly confirm live execution if PAPER_MODE=false.",
     )
     parser.add_argument(
         "--entry",
@@ -157,6 +327,27 @@ def main():
     )
     args = parser.parse_args()
 
+    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
+    trading_client, data_client = get_clients(allow_live=args.allow_live)
+
+    if args.orb_file:
+        batch_res = execute_orb_batch(
+            trading_client=trading_client,
+            data_client=data_client,
+            open_scan_path=args.orb_file,
+            feed=feed,
+            execute=args.execute,
+            allow_short=args.allow_short,
+        )
+        if args.json_output:
+            print(json.dumps(batch_res))
+        else:
+            print(batch_res["summary"])
+        return
+
+    if not args.symbol or not args.side or args.stop is None:
+        parser.error("symbol, side, and --stop are required unless --orb-file is provided.")
+
     symbol = args.symbol.upper()
     is_long = args.side in ("long", "buy")
     if not is_long and not args.allow_short:
@@ -166,9 +357,7 @@ def main():
         )
         sys.exit(1)
     order_side = OrderSide.BUY if is_long else OrderSide.SELL
-    feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
 
-    trading_client, data_client = get_clients()
     acct = trading_client.get_account()
     equity = float(acct.equity)
     try:

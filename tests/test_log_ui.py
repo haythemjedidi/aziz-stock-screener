@@ -177,3 +177,25 @@ class TestLogUI(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_supports_1559_et_pass_and_zba_bias_filters(self):
+        handle_event(
+            self.db_path,
+            "log-eod",
+            {
+                "run_date": "2026-11-10",
+                "execution_id": "201",
+                "mode": "executed",
+                "closed_positions": [{"symbol": "AAPL", "qty": 10, "side": "long", "pnl": 25.0, "order_id": "c1"}],
+                "summary": "EoD P&L +$25.00",
+            },
+        )
+        conn = init_db(self.db_path)
+        f = parse_filters("pass_type=15%3A59+ET")
+        data = query_dashboard(conn, f)
+        html_out = render_page(data, f)
+        conn.close()
+        self.assertEqual(len(data["days"]), 1)
+        self.assertIn("15:59 ET", html_out)
+        self.assertIn("SKIP (Short Disabled)", html_out)
+        self.assertIn("SKIP (Doji)", html_out)
