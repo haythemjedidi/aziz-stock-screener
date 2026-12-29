@@ -17,9 +17,9 @@ from zoneinfo import ZoneInfo
 from alpaca.trading.enums import QueryOrderStatus
 from alpaca.trading.requests import GetOrdersRequest
 
-try:
-    from n8n.aziz.scripts.place_order import get_clients
-except ImportError:
+if __package__:
+    from .place_order import get_clients
+else:
     from place_order import get_clients  # type: ignore[no-redef]
 
 ET_TZ = ZoneInfo("America/New_York")

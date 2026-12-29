@@ -1311,3 +1311,119 @@ class TestAzizExecutionCore(unittest.TestCase):
         self.assertIsNotNone(bp_trade)
         self.assertEqual(bp_trade["ticker"], "CHEP")
         self.assertEqual(bp_trade["qty"], 2)
+
+
+class TestZba2024Strategy(unittest.TestCase):
+    def test_zba2024_cli_flags_and_end_to_end_rules(self):
+        parser = build_arg_parser()
+        args_zba = parser.parse_args(["--strategy", "zba2024", "--start", "2026-11-09", "--end", "2026-11-10"])
+        self.assertEqual(args_zba.strategy, "zba2024")
+        self.assertAlmostEqual(args_zba.max_leverage, 1.0, places=4)
+        self.assertIsNone(args_zba.risk_pct)
+
+        # Build 15 prior completed trading days + 2026-11-10 simulation day
+        prior_days = []
+        cur = date(2026, 10, 19)
+        while len(prior_days) < 15:
+            if cur.weekday() < 5:
+                prior_days.append(cur)
+            cur += timedelta(days=1)
+        sim_day = date(2026, 11, 10)
+
+        daily_rows, daily_idx = [], []
+        for d_i in prior_days + [sim_day]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            for sym in ("LONG", "STOP", "BEAR", "DOJI"):
+                daily_idx.append((sym, ts))
+                daily_rows.append(
+                    {"open": 49.0, "high": 51.0, "low": 49.0, "close": 50.0, "volume": 2_000_000}
+                )
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+
+        # ATR(14) = 2.0 -> 0.10 * ATR = 0.20
+        m5_spec = {}
+        for sym in ("LONG", "STOP", "BEAR", "DOJI"):
+            bars = [
+                (datetime.combine(d_i, time(9, 30), tzinfo=ET_TZ), 50.0, 50.5, 49.5, 50.2, 100_000)
+                for d_i in prior_days[-14:]
+            ]
+            m5_spec[sym] = bars
+
+        # LONG: bullish 5m OR (50.0 -> 50.5, high 51.0, low 49.8), breaks 51.0 at 09:40, runs to 53.0 EoD
+        m5_spec["LONG"].extend([
+            (datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ), 50.0, 51.0, 49.8, 50.6, 200_000),
+            (datetime.combine(sim_day, time(9, 35), tzinfo=ET_TZ), 50.6, 51.2, 50.9, 51.1, 80_000),
+            (datetime.combine(sim_day, time(15, 55), tzinfo=ET_TZ), 52.5, 53.1, 52.4, 53.0, 90_000),
+        ])
+        # STOP: bullish 5m OR (50 -> 50.8, high 51.0), breaks 51.0 at 09:35, stopped at 51.0 - 0.20 = 50.80 at 09:40
+        m5_spec["STOP"].extend([
+            (datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ), 50.0, 51.0, 49.9, 50.8, 250_000),
+            (datetime.combine(sim_day, time(9, 35), tzinfo=ET_TZ), 50.85, 51.2, 50.85, 51.1, 60_000),
+            (datetime.combine(sim_day, time(9, 40), tzinfo=ET_TZ), 51.1, 51.1, 50.70, 50.75, 60_000),
+        ])
+        # BEAR: bearish 5m OR (50.5 -> 49.5, low 49.0), breaks 49.0 at 09:35 without hitting 49.20 stop, closes 47.0 EoD
+        m5_spec["BEAR"].extend([
+            (datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ), 50.5, 50.6, 49.0, 49.5, 300_000),
+            (datetime.combine(sim_day, time(9, 35), tzinfo=ET_TZ), 49.1, 49.15, 48.8, 48.9, 70_000),
+            (datetime.combine(sim_day, time(15, 55), tzinfo=ET_TZ), 47.2, 47.3, 46.9, 47.0, 80_000),
+        ])
+        # DOJI: close == open -> skipped cleanly
+        m5_spec["DOJI"].extend([
+            (datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ), 50.0, 51.0, 49.0, 50.0, 400_000),
+            (datetime.combine(sim_day, time(9, 35), tzinfo=ET_TZ), 50.2, 52.0, 50.1, 51.9, 70_000),
+        ])
+
+        m5_df = _make_minute_df(m5_spec)
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            if str(req.timeframe) == "1Day":
+                resp.df = daily_df
+            else:
+                resp.df = m5_df
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["LONG", "STOP", "BEAR", "DOJI"]), \
+             patch("n8n.aziz.scripts.backtest.get_trading_days", return_value=[sim_day]):
+            res_long_only = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                sim_day, sim_day, DataFeed.SIP,
+                starting_equity=100_000.0,
+                risk_pct=1.0,
+                allow_short=False,
+                strategy="zba2024",
+            )
+
+        trades_by_sym = {t["ticker"]: t for t in res_long_only["trades"]}
+        self.assertEqual(set(trades_by_sym.keys()), {"LONG", "STOP"})
+        self.assertEqual(trades_by_sym["LONG"]["status"], "eod_close")
+        self.assertAlmostEqual(trades_by_sym["LONG"]["entry_price"], 51.0, places=2)
+        self.assertAlmostEqual(trades_by_sym["LONG"]["stop_price"], 50.80, places=2)
+        self.assertAlmostEqual(trades_by_sym["LONG"]["exit_price"], 53.0, places=2)
+        self.assertEqual(trades_by_sym["LONG"]["qty"], 98)  # 1.0x / 20 slots = $5,000 -> 98 sh @ $51
+        self.assertEqual(trades_by_sym["STOP"]["status"], "loss")
+        self.assertAlmostEqual(trades_by_sym["STOP"]["exit_price"], 50.80, places=2)
+
+        # Verify --allow-short enables BEAR short ORB below 49.0 -> stop 49.20 -> EoD 47.0
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["LONG", "STOP", "BEAR", "DOJI"]), \
+             patch("n8n.aziz.scripts.backtest.get_trading_days", return_value=[sim_day]):
+            res_with_short = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                sim_day, sim_day, DataFeed.SIP,
+                starting_equity=100_000.0,
+                risk_pct=1.0,
+                allow_short=True,
+                strategy="zba2024",
+            )
+        trades_short_by_sym = {t["ticker"]: t for t in res_with_short["trades"]}
+        self.assertIn("BEAR", trades_short_by_sym)
+        self.assertEqual(trades_short_by_sym["BEAR"]["side"], "short")
+        self.assertEqual(trades_short_by_sym["BEAR"]["status"], "eod_close")
+        self.assertAlmostEqual(trades_short_by_sym["BEAR"]["entry_price"], 49.0, places=2)
+        self.assertAlmostEqual(trades_short_by_sym["BEAR"]["stop_price"], 49.20, places=2)
+        self.assertAlmostEqual(trades_short_by_sym["BEAR"]["exit_price"], 47.0, places=2)

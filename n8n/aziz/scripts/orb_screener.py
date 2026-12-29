@@ -28,13 +28,13 @@ from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
-try:
-    from n8n.aziz.scripts.scan_gappers import (
+if __package__:
+    from .scan_gappers import (
         get_account_equity_and_bp,
         get_clients,
         resolve_scan_symbols,
     )
-except ImportError:
+else:
     from scan_gappers import (  # type: ignore[no-redef]
         get_account_equity_and_bp,
         get_clients,

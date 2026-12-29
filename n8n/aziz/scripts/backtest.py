@@ -46,12 +46,24 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
-from alpaca.data.enums import DataFeed
+from alpaca.data.enums import Adjustment, DataFeed
 from alpaca.data.requests import NewsRequest, StockBarsRequest
-from alpaca.data.timeframe import TimeFrame
+from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 
 if __package__:
     from .log_run import handle_event, parse_ai_decisions
+    from .orb_screener import (
+        ATR_STOP_MULT,
+        DEFAULT_MAX_LEVERAGE,
+        LOOKBACK_DAYS,
+        MIN_ATR_ZBA,
+        MIN_AVG_DAILY_VOL_ZBA,
+        MIN_PRICE_ZBA,
+        MIN_RVOL,
+        TOP_N_IN_PLAY,
+        calculate_orb_position_size,
+        calculate_zba_daily_stats,
+    )
     from .place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
     from .scan_gappers import (
         DEFAULT_RISK_PCT,
@@ -73,6 +85,18 @@ if __package__:
 else:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from scripts.log_run import handle_event, parse_ai_decisions
+    from scripts.orb_screener import (
+        ATR_STOP_MULT,
+        DEFAULT_MAX_LEVERAGE,
+        LOOKBACK_DAYS,
+        MIN_ATR_ZBA,
+        MIN_AVG_DAILY_VOL_ZBA,
+        MIN_PRICE_ZBA,
+        MIN_RVOL,
+        TOP_N_IN_PLAY,
+        calculate_orb_position_size,
+        calculate_zba_daily_stats,
+    )
     from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
     from scripts.scan_gappers import (
         DEFAULT_RISK_PCT,
@@ -948,6 +972,317 @@ def _write_trades_csv(csv_path: str, trades: list[dict]) -> None:
             writer.writerow({k: t.get(k, "") for k in fieldnames})
 
 
+def simulate_zba_orb_trade(
+    intraday_bars_df: pd.DataFrame,
+    ticker: str,
+    side: str,
+    entry_price: float,
+    stop_price: float,
+    qty: int,
+    rank: int,
+    rvol: float,
+) -> dict:
+    """Simulates a single ZBA 2024 5m ORB trade from 09:35 ET to 15:59 ET with no TP."""
+    stop_dist = round(abs(entry_price - stop_price), 4)
+    base = {
+        "ticker": ticker,
+        "track": f"ZBA ORB #{rank}",
+        "bias": "LONG" if side == "long" else "SHORT",
+        "side": side,
+        "strategy": "zba2024",
+        "entry_price": round(entry_price, 2),
+        "stop_price": round(stop_price, 2),
+        "target_price": None,
+        "qty": qty,
+        "exit_price": None,
+        "status": "no_fill",
+        "pnl": 0.0,
+        "r_multiple": 0.0,
+        "fill_time": None,
+        "exit_time": None,
+    }
+    if qty <= 0 or stop_dist <= 0 or intraday_bars_df is None or intraday_bars_df.empty:
+        return base
+
+    bars = _ensure_et_index(intraday_bars_df)
+    bars = bars[(bars.index.time >= time(9, 35)) & (bars.index.time <= time(15, 59))]
+    if bars.empty:
+        return base
+
+    is_long = side == "long"
+    filled = False
+    actual_entry = entry_price
+
+    for idx, (ts, row) in enumerate(bars.iterrows()):
+        b_open = float(row["open"])
+        b_high = float(row["high"])
+        b_low = float(row["low"])
+        if is_long and b_high >= entry_price:
+            filled = True
+            actual_entry = round(max(b_open, entry_price), 4)
+            base["entry_price"] = round(actual_entry, 2)
+            base["fill_time"] = ts.strftime("%H:%M")
+            if b_low <= stop_price:
+                exit_px = round(min(b_open, stop_price) if b_open < stop_price else stop_price, 4)
+                pnl = round((exit_px - actual_entry) * qty, 2)
+                base["exit_price"] = round(exit_px, 2)
+                base["exit_time"] = ts.strftime("%H:%M")
+                base["status"] = "loss" if pnl < 0 else "win"
+                base["pnl"] = pnl
+                base["r_multiple"] = round(pnl / (stop_dist * qty), 2)
+                return base
+            rest_bars = bars.iloc[idx + 1 :]
+            break
+        if (not is_long) and b_low <= entry_price:
+            filled = True
+            actual_entry = round(min(b_open, entry_price), 4)
+            base["entry_price"] = round(actual_entry, 2)
+            base["fill_time"] = ts.strftime("%H:%M")
+            if b_high >= stop_price:
+                exit_px = round(max(b_open, stop_price) if b_open > stop_price else stop_price, 4)
+                pnl = round((actual_entry - exit_px) * qty, 2)
+                base["exit_price"] = round(exit_px, 2)
+                base["exit_time"] = ts.strftime("%H:%M")
+                base["status"] = "loss" if pnl < 0 else "win"
+                base["pnl"] = pnl
+                base["r_multiple"] = round(pnl / (stop_dist * qty), 2)
+                return base
+            rest_bars = bars.iloc[idx + 1 :]
+            break
+    else:
+        return base
+
+    for ts, row in rest_bars.iterrows():
+        b_open = float(row["open"])
+        b_high = float(row["high"])
+        b_low = float(row["low"])
+        if is_long and b_low <= stop_price:
+            exit_px = round(min(b_open, stop_price) if b_open < stop_price else stop_price, 4)
+            pnl = round((exit_px - actual_entry) * qty, 2)
+            base["exit_price"] = round(exit_px, 2)
+            base["exit_time"] = ts.strftime("%H:%M")
+            base["status"] = "loss" if pnl < 0 else "win"
+            base["pnl"] = pnl
+            base["r_multiple"] = round(pnl / (stop_dist * qty), 2)
+            return base
+        if (not is_long) and b_high >= stop_price:
+            exit_px = round(max(b_open, stop_price) if b_open > stop_price else stop_price, 4)
+            pnl = round((actual_entry - exit_px) * qty, 2)
+            base["exit_price"] = round(exit_px, 2)
+            base["exit_time"] = ts.strftime("%H:%M")
+            base["status"] = "loss" if pnl < 0 else "win"
+            base["pnl"] = pnl
+            base["r_multiple"] = round(pnl / (stop_dist * qty), 2)
+            return base
+
+    last_ts = bars.index[-1]
+    last_close = round(float(bars["close"].iloc[-1]), 4)
+    pnl = round(((last_close - actual_entry) if is_long else (actual_entry - last_close)) * qty, 2)
+    base["exit_price"] = round(last_close, 2)
+    base["exit_time"] = last_ts.strftime("%H:%M")
+    base["status"] = "eod_close"
+    base["pnl"] = pnl
+    base["r_multiple"] = round(pnl / (stop_dist * qty), 2)
+    return base
+
+
+def _run_zba2024_backtest(
+    data_client,
+    daily_by_sym: dict[str, pd.DataFrame],
+    trading_days: list[date],
+    feed,
+    starting_equity: float,
+    risk_pct: float,
+    max_leverage: float,
+    allow_short: bool,
+    enforce_price_filter: bool,
+    compound: bool,
+    csv_path: str,
+    db_path: str,
+) -> dict:
+    """Runs Zarattini, Barbon, & Aziz (2024) 5m ORB simulation over `trading_days`."""
+    all_eligible_syms: set[str] = set()
+    daily_eligible_by_day: dict[date, dict[str, dict]] = {}
+    for td in trading_days:
+        day_map: dict[str, dict] = {}
+        for sym, sym_daily in daily_by_sym.items():
+            stats = calculate_zba_daily_stats(sym_daily, run_date=td, period=LOOKBACK_DAYS)
+            if not stats:
+                continue
+            if enforce_price_filter and stats["prev_close"] <= MIN_PRICE_ZBA:
+                continue
+            if stats["avg_daily_vol_14"] < MIN_AVG_DAILY_VOL_ZBA or stats["atr_14"] <= MIN_ATR_ZBA:
+                continue
+            day_map[sym] = stats
+            all_eligible_syms.add(sym)
+        daily_eligible_by_day[td] = day_map
+
+    m5_by_sym: dict[str, pd.DataFrame] = {}
+    if all_eligible_syms:
+        m5_start = datetime.combine(trading_days[0] - timedelta(days=30), time(9, 30), tzinfo=ET_TZ)
+        m5_end = datetime.combine(trading_days[-1], time(15, 59), tzinfo=ET_TZ)
+        tf_5m = TimeFrame(5, TimeFrameUnit.Minute)
+        m5_df = fetch_bars_batched(data_client, sorted(all_eligible_syms), tf_5m, m5_start, m5_end, feed)
+        if not m5_df.empty and isinstance(m5_df.index, pd.MultiIndex):
+            for sym in set(m5_df.index.get_level_values(0)):
+                m5_by_sym[sym] = _ensure_et_index(m5_df.loc[sym].sort_index())
+
+    equity = float(starting_equity)
+    trades: list[dict] = []
+
+    for day_idx, td in enumerate(trading_days, start=1):
+        sim_equity = equity if compound else float(starting_equity)
+        day_map = daily_eligible_by_day.get(td, {})
+        rvol_cands = []
+        for sym, stats in day_map.items():
+            sym_5m = m5_by_sym.get(sym)
+            if sym_5m is None or sym_5m.empty:
+                continue
+            is_0930 = (sym_5m.index.hour == 9) & (sym_5m.index.minute == 30)
+            hist_0930 = sym_5m[is_0930 & (sym_5m.index.date < td)].tail(LOOKBACK_DAYS)
+            today_0930 = sym_5m[is_0930 & (sym_5m.index.date == td)]
+            if hist_0930.empty or today_0930.empty:
+                continue
+            avg_5m = float(hist_0930["volume"].astype(float).mean())
+            if avg_5m <= 0:
+                continue
+            bar = today_0930.iloc[0]
+            today_vol = float(bar["volume"])
+            rvol = today_vol / avg_5m
+            if rvol < MIN_RVOL:
+                continue
+            rvol_cands.append(
+                {
+                    "symbol": sym,
+                    "stats": stats,
+                    "rvol": rvol,
+                    "open": float(bar["open"]),
+                    "high": float(bar["high"]),
+                    "low": float(bar["low"]),
+                    "close": float(bar["close"]),
+                    "today_vol": today_vol,
+                }
+            )
+
+        rvol_cands.sort(key=lambda x: (-x["rvol"], x["symbol"]))
+        top20 = rvol_cands[:TOP_N_IN_PLAY]
+        remaining_cash = sim_equity * max_leverage
+        day_pnl = 0.0
+        open_log_rows = []
+        order_log_items = []
+
+        for rank, item in enumerate(top20, start=1):
+            sym = item["symbol"]
+            atr_14 = float(item["stats"]["atr_14"])
+            o_px, h_px, l_px, c_px = item["open"], item["high"], item["low"], item["close"]
+            if c_px > o_px:
+                entry_px = round(h_px, 2)
+                stop_px = round(max(0.01, entry_px - (ATR_STOP_MULT * atr_14)), 2)
+                stop_dist = max(0.01, round(entry_px - stop_px, 4))
+                qty = calculate_orb_position_size(
+                    equity=sim_equity,
+                    entry_price=entry_px,
+                    stop_dist=stop_dist,
+                    risk_pct=risk_pct,
+                    max_leverage=max_leverage,
+                    max_positions=TOP_N_IN_PLAY,
+                    available_cash=remaining_cash,
+                )
+                if qty < 1:
+                    open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": "SKIP (Size 0)", "Notes": "Insufficient slot budget"})
+                    continue
+                remaining_cash = max(0.0, remaining_cash - (qty * entry_px))
+                bias_label = "LONG"
+                side = "long"
+            elif c_px < o_px:
+                if not allow_short:
+                    open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": "SKIP (Short Disabled)", "Notes": "Bearish 5m ORB skipped (--allow-short is off)"})
+                    order_log_items.append({"ticker": sym, "order_action": "skipped", "order_detail": "SKIP (Short Disabled)"})
+                    continue
+                entry_px = round(l_px, 2)
+                stop_px = round(entry_px + (ATR_STOP_MULT * atr_14), 2)
+                stop_dist = max(0.01, round(stop_px - entry_px, 4))
+                qty = calculate_orb_position_size(
+                    equity=sim_equity,
+                    entry_price=entry_px,
+                    stop_dist=stop_dist,
+                    risk_pct=risk_pct,
+                    max_leverage=max_leverage,
+                    max_positions=TOP_N_IN_PLAY,
+                    available_cash=remaining_cash,
+                )
+                if qty < 1:
+                    open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": "SKIP (Size 0)", "Notes": "Insufficient slot budget"})
+                    continue
+                remaining_cash = max(0.0, remaining_cash - (qty * entry_px))
+                bias_label = "SHORT"
+                side = "short"
+            else:
+                open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": "SKIP (Doji)", "Notes": "close == open"})
+                continue
+
+            open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": bias_label, "Notes": f"RVOL {item['rvol']:.2f}x"})
+            sym_day_bars = m5_by_sym[sym][m5_by_sym[sym].index.date == td]
+            sim = simulate_zba_orb_trade(
+                intraday_bars_df=sym_day_bars,
+                ticker=sym,
+                side=side,
+                entry_price=entry_px,
+                stop_price=stop_px,
+                qty=qty,
+                rank=rank,
+                rvol=item["rvol"],
+            )
+            sim["date"] = td.isoformat()
+            sim["ai_decision"] = "not_run"
+            trades.append(sim)
+            if sim["status"] in ("win", "loss", "eod_close"):
+                day_pnl += sim["pnl"]
+                order_log_items.append({"ticker": sym, "order_action": "dry_run", "order_detail": f"{sim['status']} pnl=${sim['pnl']:+.2f}"})
+            else:
+                order_log_items.append({"ticker": sym, "order_action": "skipped", "order_detail": "No ORB breakout fill"})
+
+        equity += day_pnl
+        logger.info(
+            "[%d/%d] %s | zba2024 | top20=%d | day_pnl=%+.2f | equity=$%s",
+            day_idx,
+            len(trading_days),
+            td.isoformat(),
+            len(top20),
+            day_pnl,
+            f"{equity:,.2f}",
+        )
+        if db_path and open_log_rows:
+            handle_event(
+                db_path,
+                "log-open",
+                {
+                    "run_date": td.isoformat(),
+                    "execution_id": f"bt-zba-{td.isoformat()}",
+                    "rows": open_log_rows,
+                    "has_actionable": any(r["Bias"] in ("LONG", "SHORT") for r in open_log_rows),
+                    "top_ticker": open_log_rows[0]["Ticker"],
+                    "summary": f"Backtest ZBA 09:35 ({len(top20)} top20)",
+                },
+            )
+            if order_log_items:
+                handle_event(
+                    db_path,
+                    "log-order",
+                    {
+                        "run_date": td.isoformat(),
+                        "execution_id": f"bt-zba-{td.isoformat()}",
+                        "orders": order_log_items,
+                        "summary": f"Backtest ZBA trades={len(order_log_items)}",
+                    },
+                )
+
+    summary = compute_portfolio_metrics(trades, starting_equity)
+    if csv_path:
+        _write_trades_csv(csv_path, trades)
+    return {"summary": summary, "trades": trades}
+
+
 def run_backtest(
     trading_client,
     data_client,
@@ -969,6 +1304,7 @@ def run_backtest(
     csv_path: str = "",
     db_path: str = "",
     strategy: str = "aziz",
+    max_leverage: float = 1.0,
 ) -> dict:
     """Runs the historical two-pass simulation over `[start_date, end_date]`."""
     logger.info(
@@ -1004,6 +1340,22 @@ def run_backtest(
     if has_daily:
         for sym in set(daily_bars.index.get_level_values(0)):
             daily_by_sym[sym] = _ensure_et_index(daily_bars.loc[sym].sort_index())
+
+    if strategy == "zba2024":
+        return _run_zba2024_backtest(
+            data_client=data_client,
+            daily_by_sym=daily_by_sym,
+            trading_days=trading_days,
+            feed=feed,
+            starting_equity=starting_equity,
+            risk_pct=risk_pct,
+            max_leverage=max_leverage,
+            allow_short=allow_short,
+            enforce_price_filter=enforce_price_filter,
+            compound=compound,
+            csv_path=csv_path,
+            db_path=db_path,
+        )
 
     equity = float(starting_equity)
     trades: list[dict] = []
@@ -1350,7 +1702,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Alpaca historical bar feed (default: sip).",
     )
     parser.add_argument("--equity", type=float, default=100_000.0, help="Starting equity in USD")
-    parser.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Risk %% per trade")
+    parser.add_argument(
+        "--risk-pct",
+        type=float,
+        default=None,
+        help="Risk %% per trade (default: 1.0 for zba2024, 2.0 for aziz/legacy).",
+    )
+    parser.add_argument(
+        "--max-leverage",
+        type=float,
+        default=DEFAULT_MAX_LEVERAGE,
+        help="Max gross leverage cap for zba2024 (default: 1.0, no leverage).",
+    )
     parser.add_argument("--rr", type=float, default=2.0, help="Reward-to-risk target multiple")
     parser.add_argument(
         "--no-compound",
@@ -1359,9 +1722,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--strategy",
-        choices=["aziz", "legacy"],
+        choices=["zba2024", "aziz", "legacy"],
         default="aziz",
-        help="Execution rule-set: 'aziz' (5m ORB + structural stop + 50/25/25 BE) or 'legacy' (default: aziz).",
+        help="Execution rule-set: 'zba2024' (SSRN 4729284 5m ORB), 'aziz' (5m ORB + 50/25/25 BE), or 'legacy' (default: aziz).",
     )
     parser.add_argument(
         "--deepseek-model",
@@ -1424,6 +1787,12 @@ def main() -> None:
     feed = DataFeed.SIP if args.feed == "sip" else DataFeed.IEX
     custom_syms = [t.upper() for t in args.tickers] if args.tickers else None
 
+    effective_risk_pct = (
+        args.risk_pct
+        if args.risk_pct is not None
+        else (1.0 if args.strategy == "zba2024" else DEFAULT_RISK_PCT)
+    )
+
     result = run_backtest(
         trading_client=trading_client,
         data_client=data_client,
@@ -1432,7 +1801,7 @@ def main() -> None:
         end_date=end_date,
         feed=feed,
         starting_equity=args.equity,
-        risk_pct=args.risk_pct,
+        risk_pct=effective_risk_pct,
         rr=args.rr,
         custom_symbols=custom_syms,
         allow_short=args.allow_short,
@@ -1445,6 +1814,7 @@ def main() -> None:
         csv_path=args.csv,
         db_path=args.db,
         strategy=args.strategy,
+        max_leverage=args.max_leverage,
     )
 
     s = result["summary"]
