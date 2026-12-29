@@ -30,7 +30,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst stats = data.stats || {};\nconst count = Number(stats.with_5m_baseline || 0);\nconst dailyCount = Number(stats.daily_eligible || 0);\nconst univCount = Number(stats.universe || 0);\nconst runDate = String(data.run_date || '');\nconst logRows = Array.isArray(data.log_rows) ? data.log_rows.slice(0, 50) : [];\nconst summary = `ZBA Pre-Market Baseline (${runDate}): ${count} eligible with 5m volume history (daily=${dailyCount}, universe=${univCount})`;\nreturn [{\n  json: {\n    runDate,\n    hasCandidates: count > 0,\n    count,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    logRows,\n    summary,\n    telegramMessage: summary.slice(0, 3900)\n  }\n}];"
+        "jsCode": "const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst stats = data.stats || {};\nconst count = Number(stats.with_5m_baseline || 0);\nconst dailyCount = Number(stats.daily_eligible || 0);\nconst univCount = Number(stats.universe || 0);\nconst runDate = String(data.run_date || '');\nconst logRows = Array.isArray(data.log_rows) ? data.log_rows.slice(0, 50) : [];\nconst summary = `ZBA Pre-Market Baseline (${runDate}): ${count} eligible with 5m volume history (daily=${dailyCount}, universe=${univCount})`;\nreturn [{\n  json: {\n    runDate,\n    hasCandidates: count > 0,\n    count,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    logRows,\n    summary,\n    telegramMessage: esc(summary.slice(0, 3500))\n  }\n}];"
       },
       "id": "zba-node-pm-parse",
       "name": "Parse Pre-Market Baseline",
@@ -54,7 +54,8 @@
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
         "text": "={{ $('Parse Pre-Market Baseline').item.json.telegramMessage }}",
         "additionalFields": {
-          "appendAttribution": false
+          "appendAttribution": false,
+          "parse_mode": "HTML"
         }
       },
       "id": "zba-node-pm-tg",
@@ -67,7 +68,8 @@
           "id": "j5HgRZuKmMGrbQsx",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -98,7 +100,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst top20 = Array.isArray(data.top20_rows) ? data.top20_rows : [];\nconst actionable = Array.isArray(data.actionable_rows) ? data.actionable_rows : [];\nconst skippedShorts = Array.isArray(data.skipped_short_rows) ? data.skipped_short_rows : [];\nconst stats = data.stats || {};\nconst runDate = String(data.run_date || '');\nconst topTicker = actionable.length ? String(actionable[0].Ticker || '') : '';\nconst summary = `ZBA 9:35 ORB (${runDate}): top20=${stats.top20 || top20.length} actionable=${actionable.length} skipped_shorts=${skippedShorts.length}`;\nconst lines = top20.slice(0, 10).map((r) => {\n  const rvol = Number(r.RVOL || 0).toFixed(2);\n  if (r.Bias === 'LONG' || r.Bias === 'SHORT') {\n    return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | Entry $${r.Entry} | SL $${r.Stop} | Qty ${r.Qty}`;\n  }\n  return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | ${r.Notes || ''}`;\n});\nconst telegramMessage = (actionable.length || skippedShorts.length\n  ? `${summary}\\n\\n${lines.join('\\n')}`\n  : `${summary}\\nNo actionable 5m ORB setups qualified.`).slice(0, 3900);\nreturn [{\n  json: {\n    runDate,\n    hasActionable: actionable.length > 0,\n    topTicker,\n    top20Rows: top20,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    summary,\n    telegramMessage\n  }\n}];"
+        "jsCode": "const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\nlet parseError = false;\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = {};\n  parseError = true;\n}\nconst top20 = Array.isArray(data.top20_rows) ? data.top20_rows : [];\nconst actionable = Array.isArray(data.actionable_rows) ? data.actionable_rows : [];\nconst skippedShorts = Array.isArray(data.skipped_short_rows) ? data.skipped_short_rows : [];\nconst stats = data.stats || {};\nconst runDate = String(data.run_date || '');\nconst topTicker = actionable.length ? String(actionable[0].Ticker || '') : '';\nconst summary = `ZBA 9:35 ORB (${runDate}): top20=${stats.top20 || top20.length} actionable=${actionable.length} skipped_shorts=${skippedShorts.length}`;\nconst lines = top20.slice(0, 10).map((r) => {\n  const rvol = Number(r.RVOL || 0).toFixed(2);\n  if (r.Bias === 'LONG' || r.Bias === 'SHORT') {\n    return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | Entry $${r.Entry} | SL $${r.Stop} | Qty ${r.Qty}`;\n  }\n  return `${r.Ticker} ${r.Bias} | RVOL ${rvol}x | ${r.Notes || ''}`;\n});\nconst rawMsg = (actionable.length || skippedShorts.length\n  ? `${summary}\\n\\n${lines.join('\\n')}`\n  : `${summary}\\nNo actionable 5m ORB setups qualified.`).slice(0, 3500);\nconst telegramMessage = esc(rawMsg);\nreturn [{\n  json: {\n    runDate,\n    hasActionable: actionable.length > 0,\n    topTicker,\n    top20Rows: top20,\n    parseError: parseError || (item.exitCode !== undefined && item.exitCode !== 0),\n    stderr: stderr.split('\\n').slice(-5).join(' | '),\n    summary,\n    telegramMessage\n  }\n}];"
       },
       "id": "zba-node-open-parse",
       "name": "Parse 9:35 ORB Results",
@@ -159,7 +161,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (item.stderr || raw || 'Execution parse error').slice(0, 300), orders: [] };\n}\nconst orders = Array.isArray(data.orders) ? data.orders : [];\nconst summary = String(data.summary || 'OTO batch finished');\nconst lines = orders.slice(0, 12).map((o) => `${o.ticker}: ${o.order_action} (${o.order_detail || ''})`);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    orders,\n    summary,\n    telegramMessage: `${summary}\\n\\n${lines.join('\\n')}`.slice(0, 3900)\n  }\n}];"
+        "jsCode": "const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (item.stderr || raw || 'Execution parse error').slice(0, 300), orders: [] };\n}\nconst orders = Array.isArray(data.orders) ? data.orders : [];\nconst summary = String(data.summary || 'OTO batch finished');\nconst lines = orders.slice(0, 12).map((o) => `${o.ticker}: ${o.order_action} (${o.order_detail || ''})`);\nconst rawMsg = `${summary}\\n\\n${lines.join('\\n')}`.slice(0, 3500);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    orders,\n    summary,\n    telegramMessage: esc(rawMsg)\n  }\n}];"
       },
       "id": "zba-node-exec-parse",
       "name": "Parse Order Execution",
@@ -172,7 +174,8 @@
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
         "text": "={{ $json.telegramMessage }}",
         "additionalFields": {
-          "appendAttribution": false
+          "appendAttribution": false,
+          "parse_mode": "HTML"
         }
       },
       "id": "zba-node-open-tg-ok",
@@ -185,14 +188,16 @@
           "id": "j5HgRZuKmMGrbQsx",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
         "text": "={{ $('Parse 9:35 ORB Results').item.json.telegramMessage }}",
         "additionalFields": {
-          "appendAttribution": false
+          "appendAttribution": false,
+          "parse_mode": "HTML"
         }
       },
       "id": "zba-node-open-tg-none",
@@ -205,7 +210,8 @@
           "id": "j5HgRZuKmMGrbQsx",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {
@@ -248,7 +254,7 @@
     },
     {
       "parameters": {
-        "jsCode": "const item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (stderr || raw || 'EoD parse error').slice(0, 300), closed_positions: [], cancelled_orders: [], errors: ['Parse error'] };\n}\nconst closed = Array.isArray(data.closed_positions) ? data.closed_positions : [];\nconst stopped = Array.isArray(data.realized_intraday_trades) ? data.realized_intraday_trades : [];\nconst cancelled = Array.isArray(data.cancelled_orders) ? data.cancelled_orders : [];\nconst errors = Array.isArray(data.errors) ? [...data.errors] : [];\nif (item.exitCode !== undefined && item.exitCode !== 0 && errors.length === 0) {\n  errors.push((stderr || 'EoD command failed').slice(0, 200));\n}\nconst totalPnl = Number(data.total_pnl || 0);\nconst summary = String(data.summary || `EoD Close (${data.run_date || ''})`);\nconst lines = [\n  ...closed.map((p) => `${p.symbol} (${p.side}, ${p.qty} sh) | EoD P&L: $${Number(p.pnl || 0).toFixed(2)}`),\n  ...stopped.map((p) => `${p.symbol} (${p.side}, ${p.qty} sh) | Stopped P&L: $${Number(p.pnl || 0).toFixed(2)}`),\n];\nconst errText = errors.length ? `\\nErrors: ${errors.join('; ')}` : '';\nconst telegramMessage = `${summary}\\nCancelled Orders: ${cancelled.join(', ') || 'None'}\\n${lines.join('\\n')}${errText}`.slice(0, 3900);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    mode: String(data.mode || 'dry_run'),\n    cancelledOrders: cancelled,\n    closedPositions: closed,\n    totalPnl,\n    errors,\n    summary,\n    telegramMessage\n  }\n}];"
+        "jsCode": "const esc = (s) => String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst item = $input.first().json;\nconst raw = (item.stdout || '{}').trim();\nconst stderr = (item.stderr || '').trim();\nlet data = {};\ntry {\n  data = JSON.parse(raw);\n  if (!data || typeof data !== 'object') data = {};\n} catch (e) {\n  data = { summary: (stderr || raw || 'EoD parse error').slice(0, 300), closed_positions: [], cancelled_orders: [], errors: ['Parse error'] };\n}\nconst closed = Array.isArray(data.closed_positions) ? data.closed_positions : [];\nconst stopped = Array.isArray(data.realized_intraday_trades) ? data.realized_intraday_trades : [];\nconst cancelled = Array.isArray(data.cancelled_orders) ? data.cancelled_orders : [];\nconst errors = Array.isArray(data.errors) ? [...data.errors] : [];\nif (item.exitCode !== undefined && item.exitCode !== 0 && errors.length === 0) {\n  errors.push((stderr || 'EoD command failed').slice(0, 200));\n}\nconst totalPnl = Number(data.total_pnl || 0);\nconst summary = String(data.summary || `EoD Close (${data.run_date || ''})`);\nconst lines = [\n  ...closed.map((p) => `${p.symbol} (${p.side}, ${p.qty} sh) | EoD P&L: $${Number(p.pnl || 0).toFixed(2)}`),\n  ...stopped.map((p) => `${p.symbol} (${p.side}, ${p.qty} sh) | Stopped P&L: $${Number(p.pnl || 0).toFixed(2)}`),\n];\nconst errText = errors.length ? `\\nErrors: ${errors.join('; ')}` : '';\nconst rawMsg = `${summary}\\nCancelled Orders: ${cancelled.join(', ') || 'None'}\\n${lines.join('\\n')}${errText}`.slice(0, 3500);\nconst telegramMessage = esc(rawMsg);\nreturn [{\n  json: {\n    runDate: String(data.run_date || ''),\n    mode: String(data.mode || 'dry_run'),\n    cancelledOrders: cancelled,\n    closedPositions: closed,\n    totalPnl,\n    errors,\n    summary,\n    telegramMessage\n  }\n}];"
       },
       "id": "zba-node-eod-parse",
       "name": "Parse EoD Summary",
@@ -261,7 +267,8 @@
         "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
         "text": "={{ $json.telegramMessage }}",
         "additionalFields": {
-          "appendAttribution": false
+          "appendAttribution": false,
+          "parse_mode": "HTML"
         }
       },
       "id": "zba-node-eod-tg",
@@ -274,7 +281,8 @@
           "id": "j5HgRZuKmMGrbQsx",
           "name": "Telegram account"
         }
-      }
+      },
+      "onError": "continueRegularOutput"
     },
     {
       "parameters": {

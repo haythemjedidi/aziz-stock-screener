@@ -329,6 +329,10 @@ class TestZbaOrbWorkflows(unittest.TestCase):
                 self.assertEqual(len(telegram_nodes), 4)
                 for tn in telegram_nodes:
                     self.assertEqual(tn["parameters"].get("chatId"), "={{ $env.TELEGRAM_CHAT_ID }}")
+                    self.assertEqual(
+                        tn["parameters"].get("additionalFields", {}).get("parse_mode"), "HTML"
+                    )
+                    self.assertEqual(tn.get("onError"), "continueRegularOutput")
 
                 for src, outputs in wf["connections"].items():
                     self.assertIn(src, nodes_by_name)
@@ -350,11 +354,12 @@ class TestZbaOrbWorkflows(unittest.TestCase):
         nodes_by_name = {n["name"]: n for n in wf["nodes"]}
         pm_js = nodes_by_name["Parse Pre-Market Baseline"]["parameters"]["jsCode"]
         open_js = nodes_by_name["Parse 9:35 ORB Results"]["parameters"]["jsCode"]
+        exec_js = nodes_by_name["Parse Order Execution"]["parameters"]["jsCode"]
         eod_js = nodes_by_name["Parse EoD Summary"]["parameters"]["jsCode"]
 
         driver = """
 const assert = require('assert');
-const [pmCode, openCode, eodCode] = JSON.parse(process.argv[1]);
+const [pmCode, openCode, execCode, eodCode] = JSON.parse(process.argv[1]);
 const runCode = (code, payload) => {
   const fn = new Function('$input', code);
   return fn({ first: () => ({ json: payload }) })[0].json;
@@ -385,6 +390,18 @@ assert.strictEqual(op.topTicker, 'AAPL');
 assert(op.telegramMessage.includes('AAPL'));
 assert(op.telegramMessage.includes('SKIP (Short Disabled)'));
 
+const ex = runCode(execCode, {
+  stdout: JSON.stringify({
+    run_date: '2026-12-29',
+    mode: 'executed',
+    orders: [{ ticker: 'AAPL', order_action: 'submitted', order_detail: 'PAPER <OTO> & SL_1' }],
+    summary: 'ORB OTO [executed]: submitted=1 dry_run=0 skipped=0 errors=0',
+  }),
+  stderr: '', exitCode: 0,
+});
+assert(ex.telegramMessage.includes('dry_run=0'));
+assert(ex.telegramMessage.includes('&lt;OTO&gt; &amp; SL_1'));
+
 const eod = runCode(eodCode, {
   stdout: JSON.stringify({
     run_date: '2026-11-10',
@@ -401,7 +418,7 @@ assert.strictEqual(eod.totalPnl, 98.5);
 assert(eod.telegramMessage.includes('AAPL'));
 """
         proc = subprocess.run(
-            [node_bin, "-e", driver, json.dumps([pm_js, open_js, eod_js])],
+            [node_bin, "-e", driver, json.dumps([pm_js, open_js, exec_js, eod_js])],
             capture_output=True,
             text=True,
         )
