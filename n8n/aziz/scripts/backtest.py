@@ -1087,6 +1087,131 @@ def simulate_zba_orb_trade(
     return base
 
 
+def build_daily_equity_curve(
+    trades: list[dict], trading_days: list[date], starting_equity: float
+) -> list[dict]:
+    """Builds a daily mark-to-settlement equity curve aligned to `trading_days`."""
+    daily_pnl: dict[str, float] = {}
+    for t in trades:
+        if t.get("status") in ("win", "loss", "eod_close") and t.get("date"):
+            d_key = str(t["date"])
+            daily_pnl[d_key] = daily_pnl.get(d_key, 0.0) + float(t.get("pnl", 0.0))
+
+    eq = float(starting_equity)
+    curve = []
+    for td in trading_days:
+        d_key = td.isoformat()
+        eq += daily_pnl.get(d_key, 0.0)
+        curve.append({"date": d_key, "equity": round(eq, 2)})
+    return curve
+
+
+def compute_spy_benchmark(
+    data_client,
+    trading_days: list[date],
+    feed,
+    starting_equity: float,
+    strategy_return_pct: float,
+    daily_by_sym: dict[str, pd.DataFrame] | None = None,
+) -> dict | None:
+    """Computes SPY Buy-and-Hold curve and return metrics over `trading_days`."""
+    if not trading_days or starting_equity <= 0:
+        return None
+
+    spy_df = daily_by_sym.get("SPY") if daily_by_sym else None
+    if spy_df is None or spy_df.empty:
+        spy_start = datetime.combine(trading_days[0] - timedelta(days=10), time(0, 0), tzinfo=ET_TZ)
+        spy_end = datetime.combine(trading_days[-1], time(23, 59), tzinfo=ET_TZ)
+        raw_df = fetch_bars_batched(data_client, ["SPY"], TimeFrame.Day, spy_start, spy_end, feed)
+        if raw_df is None or raw_df.empty:
+            return None
+        if isinstance(raw_df.index, pd.MultiIndex):
+            if "SPY" not in raw_df.index.get_level_values(0):
+                return None
+            spy_df = _ensure_et_index(raw_df.loc["SPY"].sort_index())
+        else:
+            spy_df = _ensure_et_index(raw_df.sort_index())
+
+    in_window = spy_df[(spy_df.index.date >= trading_days[0]) & (spy_df.index.date <= trading_days[-1])]
+    if in_window.empty:
+        return None
+
+    prior_bars = spy_df[spy_df.index.date < trading_days[0]]
+    base_price = float(prior_bars["close"].iloc[-1]) if not prior_bars.empty else float(in_window["open"].iloc[0])
+    if not math.isfinite(base_price) or base_price <= 0:
+        return None
+
+    close_by_date = {ts.date(): float(row["close"]) for ts, row in in_window.iterrows()}
+    last_close = base_price
+    peak = float(starting_equity)
+    max_dd_pct = 0.0
+    prev_eq = float(starting_equity)
+    daily_rets: list[float] = []
+    spy_curve: list[dict] = []
+
+    for td in trading_days:
+        if td in close_by_date and math.isfinite(close_by_date[td]) and close_by_date[td] > 0:
+            last_close = close_by_date[td]
+        cur_eq = float(starting_equity) * (last_close / base_price)
+        if cur_eq > peak:
+            peak = cur_eq
+        if peak > 0:
+            dd = ((peak - cur_eq) / peak) * 100.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+        if prev_eq > 0:
+            daily_rets.append((cur_eq - prev_eq) / prev_eq)
+        prev_eq = cur_eq
+        spy_curve.append({"date": td.isoformat(), "equity": round(cur_eq, 2)})
+
+    spy_return_pct = round(((prev_eq - starting_equity) / starting_equity) * 100.0, 2)
+    spy_sharpe = 0.0
+    if len(daily_rets) >= 2:
+        mean_r = sum(daily_rets) / len(daily_rets)
+        var_r = sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1)
+        std_r = math.sqrt(var_r)
+        if std_r > 0:
+            spy_sharpe = round((mean_r / std_r) * math.sqrt(252.0), 2)
+
+    return {
+        "spy_ending_equity": round(prev_eq, 2),
+        "spy_return_pct": spy_return_pct,
+        "spy_max_drawdown_pct": round(max_dd_pct, 2),
+        "spy_sharpe": spy_sharpe,
+        "excess_return_pct": round(strategy_return_pct - spy_return_pct, 2),
+        "equity_curve": spy_curve,
+    }
+
+
+def _finalize_backtest_result(
+    data_client,
+    trading_days: list[date],
+    feed,
+    starting_equity: float,
+    trades: list[dict],
+    csv_path: str,
+    daily_by_sym: dict[str, pd.DataFrame] | None = None,
+) -> dict:
+    summary = compute_portfolio_metrics(trades, starting_equity)
+    if csv_path:
+        _write_trades_csv(csv_path, trades)
+    equity_curve = build_daily_equity_curve(trades, trading_days, starting_equity)
+    benchmark = compute_spy_benchmark(
+        data_client=data_client,
+        trading_days=trading_days,
+        feed=feed,
+        starting_equity=starting_equity,
+        strategy_return_pct=summary["total_return_pct"],
+        daily_by_sym=daily_by_sym,
+    )
+    return {
+        "summary": summary,
+        "trades": trades,
+        "equity_curve": equity_curve,
+        "benchmark": benchmark,
+    }
+
+
 def _run_zba2024_backtest(
     data_client,
     daily_by_sym: dict[str, pd.DataFrame],
@@ -1278,10 +1403,15 @@ def _run_zba2024_backtest(
                     },
                 )
 
-    summary = compute_portfolio_metrics(trades, starting_equity)
-    if csv_path:
-        _write_trades_csv(csv_path, trades)
-    return {"summary": summary, "trades": trades}
+    return _finalize_backtest_result(
+        data_client=data_client,
+        trading_days=trading_days,
+        feed=feed,
+        starting_equity=starting_equity,
+        trades=trades,
+        csv_path=csv_path,
+        daily_by_sym=daily_by_sym,
+    )
 
 
 def run_backtest(
@@ -1330,7 +1460,7 @@ def run_backtest(
         summary = compute_portfolio_metrics([], starting_equity)
         if csv_path:
             _write_trades_csv(csv_path, [])
-        return {"summary": summary, "trades": []}
+        return {"summary": summary, "trades": [], "equity_curve": [], "benchmark": None}
 
     daily_start = datetime.combine(start_date - timedelta(days=35), time(0, 0), tzinfo=ET_TZ)
     daily_end = datetime.combine(end_date, time(23, 59), tzinfo=ET_TZ)
@@ -1658,10 +1788,15 @@ def run_backtest(
                 },
             )
 
-    summary = compute_portfolio_metrics(trades, starting_equity)
-    if csv_path:
-        _write_trades_csv(csv_path, trades)
-    return {"summary": summary, "trades": trades}
+    return _finalize_backtest_result(
+        data_client=data_client,
+        trading_days=trading_days,
+        feed=feed,
+        starting_equity=starting_equity,
+        trades=trades,
+        csv_path=csv_path,
+        daily_by_sym=daily_by_sym,
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1832,6 +1967,12 @@ def main() -> None:
         f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display}",
         f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%",
     ]
+    bm = result.get("benchmark")
+    if bm:
+        summary_lines.extend([
+            f"SPY Buy & Hold:  ${bm['spy_ending_equity']:,.2f} ({bm['spy_return_pct']:+.2f}% | Max DD: {bm['spy_max_drawdown_pct']:.2f}%)",
+            f"Excess vs SPY:   {bm['excess_return_pct']:+.2f}%",
+        ])
     for line in summary_lines:
         logger.debug("Summary | %s", line)
     if active_log_path:

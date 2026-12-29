@@ -211,10 +211,10 @@ print(f"Strategy={{strategy}} | Window={{start_date}}..{{end_date}} | Feed={{fee
 
 
 def _build_cell_4_run() -> str:
-    return '''#@title 4. Run Backtest & Visualize Results
+    return '''#@title 4. Run Backtest & Visualize Results vs SPY
 from datetime import date
+import os
 import pandas as pd
-import matplotlib.pyplot as plt
 from alpaca.data.enums import DataFeed
 
 trading_client, data_client, news_client = aziz_gappers.get_clients()
@@ -242,40 +242,101 @@ result = aziz_backtest.run_backtest(
 )
 
 s = result["summary"]
+bm = result.get("benchmark") or {}
+eq_curve = result.get("equity_curve") or []
 trades_df = pd.DataFrame(result["trades"])
+
 print("=== ZBA 2024 ORB BACKTEST SUMMARY ===")
 for k, v in s.items():
     print(f"{k}: {v}")
 
-if not trades_df.empty:
-    closed = trades_df[trades_df["status"].isin(["win", "loss", "eod_close"])].copy()
-    if not closed.empty:
-        closed["cum_pnl"] = closed["pnl"].astype(float).cumsum()
-        closed["equity"] = float(starting_equity) + closed["cum_pnl"]
-        closed["peak"] = closed["equity"].cummax()
-        closed["drawdown_pct"] = ((closed["peak"] - closed["equity"]) / closed["peak"]) * 100.0
+if bm:
+    comp_df = pd.DataFrame([
+        {
+            "Metric": "Total Return (%)",
+            f"Strategy ({strategy})": f"{s['total_return_pct']:+.2f}%",
+            "SPY Buy-and-Hold": f"{bm['spy_return_pct']:+.2f}%",
+        },
+        {
+            "Metric": "Ending Equity ($)",
+            f"Strategy ({strategy})": f"${s['ending_equity']:,.2f}",
+            "SPY Buy-and-Hold": f"${bm['spy_ending_equity']:,.2f}",
+        },
+        {
+            "Metric": "Max Drawdown (%)",
+            f"Strategy ({strategy})": f"{s['max_drawdown_pct']:.2f}%",
+            "SPY Buy-and-Hold": f"{bm['spy_max_drawdown_pct']:.2f}%",
+        },
+        {
+            "Metric": "Excess Return vs SPY (%)",
+            f"Strategy ({strategy})": f"{bm['excess_return_pct']:+.2f}%",
+            "SPY Buy-and-Hold": "0.00%",
+        },
+    ])
+    print("\\nBenchmark Comparison:")
+    print(comp_df.to_string(index=False))
 
-        fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(12, 11))
-        ax1.plot(range(len(closed)), closed["equity"], marker="o", linewidth=1.8, color="#0284c7")
-        ax1.axhline(float(starting_equity), color="#64748b", linestyle="--", linewidth=1.0)
-        ax1.set_title(f"Equity Curve ({strategy} | risk={risk_pct}% | max_lev={max_leverage}x)")
+if eq_curve or not trades_df.empty:
+    import matplotlib
+    if globals().get("HEADLESS_PLOT") or os.environ.get("HEADLESS_PLOT"):
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(12, 12))
+
+    if eq_curve:
+        eq_df = pd.DataFrame(eq_curve)
+        eq_df["equity"] = eq_df["equity"].astype(float)
+        eq_df["peak"] = eq_df["equity"].cummax().clip(lower=float(starting_equity))
+        eq_df["dd_pct"] = ((eq_df["peak"] - eq_df["equity"]) / eq_df["peak"]) * 100.0
+        x_idx = range(len(eq_df))
+
+        ax1.plot(x_idx, eq_df["equity"], marker="o", markersize=3, linewidth=1.8, color="#0284c7", label=f"Strategy ({strategy})")
+        spy_curve = bm.get("equity_curve") or []
+        if spy_curve:
+            spy_df = pd.DataFrame(spy_curve)
+            spy_df["equity"] = spy_df["equity"].astype(float)
+            spy_df["peak"] = spy_df["equity"].cummax().clip(lower=float(starting_equity))
+            spy_df["dd_pct"] = ((spy_df["peak"] - spy_df["equity"]) / spy_df["peak"]) * 100.0
+            spy_map = dict(zip(spy_df["date"], spy_df["equity"]))
+            spy_dd_map = dict(zip(spy_df["date"], spy_df["dd_pct"]))
+            ax1.plot(x_idx, [spy_map.get(d) for d in eq_df["date"]], linestyle="--", linewidth=1.6, color="#ea580c", label="SPY Buy-and-Hold")
+            ax2.plot(x_idx, [spy_dd_map.get(d) for d in eq_df["date"]], linestyle="--", linewidth=1.3, color="#ea580c", label="SPY Buy-and-Hold DD")
+
+        ax1.axhline(float(starting_equity), color="#64748b", linestyle=":", linewidth=1.0)
+        ax1.set_title(f"Equity Curve: Strategy ({strategy}) vs SPY Buy-and-Hold")
         ax1.set_ylabel("Equity ($)")
+        ax1.legend(loc="best")
         ax1.grid(alpha=0.25)
 
-        ax2.fill_between(range(len(closed)), closed["drawdown_pct"], color="#dc2626", alpha=0.3)
-        ax2.set_title("Drawdown (%)")
+        ax2.fill_between(x_idx, eq_df["dd_pct"], color="#dc2626", alpha=0.28, label=f"Strategy ({strategy}) DD")
+        ax2.plot(x_idx, eq_df["dd_pct"], linewidth=1.2, color="#dc2626")
+        ax2.set_title("Drawdown Comparison (%)")
         ax2.set_ylabel("Drawdown %")
+        ax2.legend(loc="best")
         ax2.grid(alpha=0.25)
 
-        by_sym = closed.groupby("ticker")["pnl"].sum().sort_values(ascending=True).tail(15)
-        colors = ["#16a34a" if v >= 0 else "#dc2626" for v in by_sym.values]
-        by_sym.plot(kind="barh", ax=ax3, color=colors)
-        ax3.set_title("Net P&L by Ticker (Top 15)")
-        ax3.set_xlabel("P&L ($)")
-        ax3.grid(alpha=0.25)
+    if not trades_df.empty:
+        closed = trades_df[trades_df["status"].isin(["win", "loss", "eod_close"])].copy()
+        if not closed.empty:
+            by_sym = closed.groupby("ticker")["pnl"].sum().sort_values(ascending=True).tail(15)
+            colors = ["#16a34a" if v >= 0 else "#dc2626" for v in by_sym.values]
+            by_sym.plot(kind="barh", ax=ax3, color=colors)
+        else:
+            ax3.text(0.5, 0.5, "No filled trades in window.", ha="center", va="center", transform=ax3.transAxes)
+    else:
+        ax3.text(0.5, 0.5, "No trades in window.", ha="center", va="center", transform=ax3.transAxes)
+    ax3.set_title("Net P&L by Ticker (Top 15)")
+    ax3.set_xlabel("P&L ($)")
+    ax3.grid(alpha=0.25)
 
-        plt.tight_layout()
+    plt.tight_layout()
+    if globals().get("HEADLESS_PLOT") or os.environ.get("HEADLESS_PLOT"):
+        plt.close(fig)
+    else:
         plt.show()
+
+if not trades_df.empty:
     print("\\nTrade Log (saved to:", CSV_PATH, "):")
     display(trades_df.tail(50)) if "display" in globals() else print(trades_df.tail(50).to_string(index=False))
 else:

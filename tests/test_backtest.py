@@ -1451,3 +1451,80 @@ class TestZba2024Strategy(unittest.TestCase):
         self.assertEqual(same_res["status"], "loss")
         self.assertAlmostEqual(same_res["exit_price"], 50.80, places=2)
         self.assertAlmostEqual(same_res["r_multiple"], -1.0, places=2)
+
+    def test_zba2024_returns_daily_equity_curve_and_spy_benchmark(self):
+        prior_days = []
+        cur = date(2026, 10, 19)
+        while len(prior_days) < 15:
+            if cur.weekday() < 5:
+                prior_days.append(cur)
+            cur += timedelta(days=1)
+        day1 = date(2026, 11, 10)
+        day2 = date(2026, 11, 11)
+
+        daily_rows, daily_idx = [], []
+        for d_i in prior_days:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": 501.0, "low": 499.0, "close": 500.0, "volume": 50_000_000})
+            daily_idx.append(("AAPL", ts))
+            daily_rows.append({"open": 99.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 2_000_000})
+        for d_i, spy_c in ((day1, 505.0), (day2, 510.0)):
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("SPY", ts))
+            daily_rows.append({"open": 500.0, "high": spy_c, "low": 499.0, "close": spy_c, "volume": 50_000_000})
+            daily_idx.append(("AAPL", ts))
+            daily_rows.append({"open": 99.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 2_000_000})
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+
+        m5_bars = [
+            (datetime.combine(d_i, time(9, 30), tzinfo=ET_TZ), 100.0, 100.5, 99.5, 100.2, 100_000)
+            for d_i in prior_days[-14:]
+        ] + [
+            (datetime.combine(day1, time(9, 30), tzinfo=ET_TZ), 100.0, 101.0, 99.8, 100.8, 250_000),
+            (datetime.combine(day1, time(9, 35), tzinfo=ET_TZ), 100.9, 102.5, 100.85, 102.0, 90_000),
+            (datetime.combine(day1, time(15, 55), tzinfo=ET_TZ), 102.5, 103.0, 102.4, 103.0, 90_000),
+            (datetime.combine(day2, time(9, 30), tzinfo=ET_TZ), 100.0, 101.0, 99.8, 100.8, 250_000),
+            (datetime.combine(day2, time(9, 35), tzinfo=ET_TZ), 100.9, 101.5, 100.9, 101.4, 80_000),
+            (datetime.combine(day2, time(15, 55), tzinfo=ET_TZ), 101.5, 102.0, 101.4, 102.0, 80_000),
+        ]
+        m5_df = _make_minute_df({"AAPL": m5_bars})
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            syms = list(req.symbol_or_symbols)
+            if str(req.timeframe) == "1Day":
+                resp.df = daily_df[daily_df.index.get_level_values(0).isin(syms)]
+            else:
+                resp.df = m5_df
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["AAPL"]), \
+             patch("n8n.aziz.scripts.backtest.get_trading_days", return_value=[day1, day2]):
+            res = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                day1, day2, DataFeed.SIP,
+                starting_equity=100_000.0,
+                risk_pct=1.0,
+                strategy="zba2024",
+            )
+
+        self.assertIn("equity_curve", res)
+        self.assertEqual([p["date"] for p in res["equity_curve"]], ["2026-11-10", "2026-11-11"])
+        self.assertIn("benchmark", res)
+        bm = res["benchmark"]
+        self.assertIsNotNone(bm)
+        # SPY moved 500 -> 510 (+2.00% over day1+day2)
+        self.assertAlmostEqual(bm["spy_return_pct"], 2.0, places=2)
+        self.assertAlmostEqual(bm["spy_ending_equity"], 102_000.0, places=2)
+        self.assertEqual(len(bm["equity_curve"]), 2)
+        self.assertAlmostEqual(
+            bm["excess_return_pct"],
+            round(res["summary"]["total_return_pct"] - bm["spy_return_pct"], 2),
+            places=2,
+        )

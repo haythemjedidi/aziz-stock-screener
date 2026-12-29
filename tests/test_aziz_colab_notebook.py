@@ -40,6 +40,8 @@ class TestAzizColabNotebook(unittest.TestCase):
         self.assertIn("max_leverage = 1.0", all_code)
         self.assertIn("allow_short = False", all_code)
         self.assertIn("matplotlib", all_code)
+        self.assertIn("SPY Buy-and-Hold", all_code)
+        self.assertIn("benchmark", all_code)
 
         # Verify bundle unpacks and imports cleanly in isolation
         sources = load_bundle_sources("n8n/aziz/scripts")
