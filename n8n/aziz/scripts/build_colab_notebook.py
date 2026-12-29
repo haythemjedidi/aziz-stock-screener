@@ -246,35 +246,49 @@ bm = result.get("benchmark") or {}
 eq_curve = result.get("equity_curve") or []
 trades_df = pd.DataFrame(result["trades"])
 
-print("=== ZBA 2024 ORB BACKTEST SUMMARY ===")
-for k, v in s.items():
-    print(f"{k}: {v}")
+def _fmt_ratio(val, suffix: str = ""):
+    if val is None:
+        return "N/A"
+    return f"{val:.2f}{suffix}"
 
-if bm:
-    comp_df = pd.DataFrame([
-        {
-            "Metric": "Total Return (%)",
-            f"Strategy ({strategy})": f"{s['total_return_pct']:+.2f}%",
-            "SPY Buy-and-Hold": f"{bm['spy_return_pct']:+.2f}%",
-        },
-        {
-            "Metric": "Ending Equity ($)",
-            f"Strategy ({strategy})": f"${s['ending_equity']:,.2f}",
-            "SPY Buy-and-Hold": f"${bm['spy_ending_equity']:,.2f}",
-        },
-        {
-            "Metric": "Max Drawdown (%)",
-            f"Strategy ({strategy})": f"{s['max_drawdown_pct']:.2f}%",
-            "SPY Buy-and-Hold": f"{bm['spy_max_drawdown_pct']:.2f}%",
-        },
-        {
-            "Metric": "Excess Return vs SPY (%)",
-            f"Strategy ({strategy})": f"{bm['excess_return_pct']:+.2f}%",
-            "SPY Buy-and-Hold": "0.00%",
-        },
-    ])
-    print("\\nBenchmark Comparison:")
-    print(comp_df.to_string(index=False))
+def _fmt_pct(val):
+    if val is None:
+        return "N/A"
+    return f"{val:+.2f}%"
+
+bench_rows = [
+    {"Metric": "Starting Equity ($)", f"Strategy ({strategy})": f"${s['starting_equity']:,.2f}", "SPY Buy-and-Hold": f"${s['starting_equity']:,.2f}" if bm else "N/A"},
+    {"Metric": "Ending Equity ($)", f"Strategy ({strategy})": f"${s['ending_equity']:,.2f}", "SPY Buy-and-Hold": f"${bm['spy_ending_equity']:,.2f}" if bm else "N/A"},
+    {"Metric": "Total Net Return (%)", f"Strategy ({strategy})": _fmt_pct(s['total_return_pct']), "SPY Buy-and-Hold": _fmt_pct(bm.get('spy_return_pct')) if bm else "N/A"},
+    {"Metric": "Annualized Return (%)", f"Strategy ({strategy})": _fmt_pct(s.get('annualized_return_pct')), "SPY Buy-and-Hold": _fmt_pct(bm.get('spy_annualized_return_pct')) if bm else "N/A"},
+    {"Metric": "Excess Return vs SPY (%)", f"Strategy ({strategy})": _fmt_pct(bm.get('excess_return_pct')) if bm else "N/A", "SPY Buy-and-Hold": "0.00%" if bm else "N/A"},
+    {"Metric": "Sharpe Ratio", f"Strategy ({strategy})": _fmt_ratio(s.get('sharpe_ratio')), "SPY Buy-and-Hold": _fmt_ratio(bm.get('spy_sharpe')) if bm else "N/A"},
+    {"Metric": "Sortino Ratio", f"Strategy ({strategy})": _fmt_ratio(s.get('sortino_ratio')), "SPY Buy-and-Hold": _fmt_ratio(bm.get('spy_sortino')) if bm else "N/A"},
+    {"Metric": "Calmar Ratio", f"Strategy ({strategy})": _fmt_ratio(s.get('calmar_ratio')), "SPY Buy-and-Hold": _fmt_ratio(bm.get('spy_calmar')) if bm else "N/A"},
+    {"Metric": "Profit Factor", f"Strategy ({strategy})": "inf" if s.get('profit_factor') is None else f"{s['profit_factor']:.2f}", "SPY Buy-and-Hold": "N/A"},
+    {"Metric": "Max Drawdown (%)", f"Strategy ({strategy})": f"{s['max_drawdown_pct']:.2f}%", "SPY Buy-and-Hold": f"{bm['spy_max_drawdown_pct']:.2f}%" if bm else "N/A"},
+    {"Metric": "Max DD Duration (days)", f"Strategy ({strategy})": str(s.get('max_drawdown_duration_days', 0)), "SPY Buy-and-Hold": str(bm.get('spy_max_drawdown_duration_days', 0)) if bm else "N/A"},
+    {"Metric": "Exposed / Trading Days", f"Strategy ({strategy})": f"{s.get('exposed_days', 0)} / {len(eq_curve)}", "SPY Buy-and-Hold": f"{len(eq_curve)} / {len(eq_curve)}" if bm else "N/A"},
+]
+
+trade_stats_rows = [
+    {"Metric": "Signals / Filled / No-Fills", "Value": f"{s['signals']} / {s['trades']} / {s['no_fills']} (invalid={s['invalid']})"},
+    {"Metric": "% Winning Trades (Win Rate)", "Value": f"{s['win_rate_pct']:.2f}% ({s.get('wins', 0)}W / {s.get('losses', 0)}L / {s.get('breakevens', 0)}BE)"},
+    {"Metric": "Long / Short Win Rate", "Value": f"Long {s.get('long_win_rate_pct', 0.0):.2f}% ({s.get('long_trades', 0)}) | Short {s.get('short_win_rate_pct', 0.0):.2f}% ({s.get('short_trades', 0)})"},
+    {"Metric": "Avg Win / Avg Loss ($)", "Value": f"${s.get('avg_win_pnl', 0.0):,.2f} / ${s.get('avg_loss_pnl', 0.0):,.2f}"},
+    {"Metric": "Payoff Ratio (Avg W/L)", "Value": _fmt_ratio(s.get('payoff_ratio'))},
+    {"Metric": "Expectancy ($ / Trade)", "Value": f"${s.get('expectancy_pnl', 0.0):+,.2f}"},
+    {"Metric": "Avg R-Multiple", "Value": f"{s['avg_r']:+.2f}R"},
+    {"Metric": "Mean Trade Return (%)", "Value": f"{s.get('mean_trade_return_pct', 0.0):+.4f}%"},
+    {"Metric": "Trade Sharpe", "Value": _fmt_ratio(s.get('trade_sharpe'))},
+    {"Metric": "Largest Win / Loss ($)", "Value": f"${s.get('largest_win_pnl', 0.0):+,.2f} / ${s.get('largest_loss_pnl', 0.0):+,.2f}"},
+    {"Metric": "Max Win / Loss Streak", "Value": f"{s.get('max_win_streak', 0)}W / {s.get('max_loss_streak', 0)}L"},
+]
+
+print("=== BENCHMARK & RISK RATIO COMPARISON ===")
+print(pd.DataFrame(bench_rows).to_string(index=False))
+print("\\n=== PORTFOLIO & TRADE STATISTICS ===")
+print(pd.DataFrame(trade_stats_rows).to_string(index=False))
 
 if eq_curve or not trades_df.empty:
     import matplotlib

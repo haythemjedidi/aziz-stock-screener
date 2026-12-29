@@ -799,7 +799,7 @@ def find_and_simulate_aziz_trade(
 
 
 def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dict:
-    """Computes summary performance metrics over filled trades while reporting no-fills separately."""
+    """Computes detailed summary performance metrics over filled trades."""
     signals = len(trades)
     filled = [t for t in trades if t.get("status") in ("win", "loss", "eod_close")]
     no_fills = sum(1 for t in trades if t.get("status") == "no_fill")
@@ -809,13 +809,26 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
     peak = equity
     max_dd_pct = 0.0
     wins = 0
-    gross_profit = 0.0
-    gross_loss = 0.0
-    r_values = []
+    losses = 0
+    breakevens = 0
+    win_pnls: list[float] = []
+    loss_pnls: list[float] = []
+    all_pnls: list[float] = []
+    r_values: list[float] = []
+    trade_ret_pcts: list[float] = []
+    long_wins = 0
+    long_count = 0
+    short_wins = 0
+    short_count = 0
+    cur_win_streak = 0
+    max_win_streak = 0
+    cur_loss_streak = 0
+    max_loss_streak = 0
 
     for t in filled:
         pnl = float(t.get("pnl", 0.0))
         r_values.append(float(t.get("r_multiple", 0.0)))
+        all_pnls.append(pnl)
         equity += pnl
         if equity > peak:
             peak = equity
@@ -823,13 +836,42 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
             dd = ((peak - equity) / peak) * 100.0
             if dd > max_dd_pct:
                 max_dd_pct = dd
+
+        entry_px = float(t.get("entry_price") or 0.0)
+        qty_val = float(t.get("qty") or 0.0)
+        if entry_px > 0 and qty_val > 0:
+            trade_ret_pcts.append((pnl / (entry_px * qty_val)) * 100.0)
+
+        side_str = str(t.get("side") or "").lower()
+        if side_str == "long":
+            long_count += 1
+            if pnl > 0:
+                long_wins += 1
+        elif side_str == "short":
+            short_count += 1
+            if pnl > 0:
+                short_wins += 1
+
         if pnl > 0:
             wins += 1
-            gross_profit += pnl
+            win_pnls.append(pnl)
+            cur_win_streak += 1
+            cur_loss_streak = 0
+            max_win_streak = max(max_win_streak, cur_win_streak)
         elif pnl < 0:
-            gross_loss += abs(pnl)
+            losses += 1
+            loss_pnls.append(pnl)
+            cur_loss_streak += 1
+            cur_win_streak = 0
+            max_loss_streak = max(max_loss_streak, cur_loss_streak)
+        else:
+            breakevens += 1
+            cur_win_streak = 0
+            cur_loss_streak = 0
 
     trade_count = len(filled)
+    gross_profit = sum(win_pnls)
+    gross_loss = abs(sum(loss_pnls))
     win_rate_pct = round((wins / trade_count) * 100.0, 2) if trade_count > 0 else 0.0
     avg_r = round(sum(r_values) / trade_count, 2) if trade_count > 0 else 0.0
     if gross_loss > 0:
@@ -839,24 +881,68 @@ def compute_portfolio_metrics(trades: list[dict], starting_equity: float) -> dic
     else:
         profit_factor = 0.0
 
+    avg_win_pnl = round(sum(win_pnls) / len(win_pnls), 2) if win_pnls else 0.0
+    avg_loss_pnl = round(sum(loss_pnls) / len(loss_pnls), 2) if loss_pnls else 0.0
+    payoff_ratio = round(avg_win_pnl / abs(avg_loss_pnl), 2) if avg_loss_pnl < 0 else None
+    expectancy_pnl = round(sum(all_pnls) / trade_count, 2) if trade_count > 0 else 0.0
+    largest_win_pnl = round(max(win_pnls), 2) if win_pnls else 0.0
+    largest_loss_pnl = round(min(loss_pnls), 2) if loss_pnls else 0.0
+
+    mean_trade_return_pct = (
+        round(sum(trade_ret_pcts) / len(trade_ret_pcts), 4) if trade_ret_pcts else 0.0
+    )
+    trade_sharpe = 0.0
+    if len(trade_ret_pcts) >= 2:
+        mean_tr = sum(trade_ret_pcts) / len(trade_ret_pcts)
+        var_tr = sum((x - mean_tr) ** 2 for x in trade_ret_pcts) / (len(trade_ret_pcts) - 1)
+        std_tr = math.sqrt(var_tr)
+        if std_tr > 0:
+            trade_sharpe = round(mean_tr / std_tr, 2)
+
     total_return_pct = (
         round(((equity - starting_equity) / starting_equity) * 100.0, 2)
         if starting_equity > 0
         else 0.0
     )
+    long_win_rate_pct = round((long_wins / long_count) * 100.0, 2) if long_count > 0 else 0.0
+    short_win_rate_pct = round((short_wins / short_count) * 100.0, 2) if short_count > 0 else 0.0
+    exposed_days = len({str(t["date"]) for t in filled if t.get("date")})
 
     return {
         "starting_equity": round(starting_equity, 2),
         "ending_equity": round(equity, 2),
         "total_return_pct": total_return_pct,
+        "annualized_return_pct": 0.0,
         "signals": signals,
         "trades": trade_count,
+        "wins": wins,
+        "losses": losses,
+        "breakevens": breakevens,
         "no_fills": no_fills,
         "invalid": invalid_orders,
         "win_rate_pct": win_rate_pct,
         "avg_r": avg_r,
+        "avg_win_pnl": avg_win_pnl,
+        "avg_loss_pnl": avg_loss_pnl,
+        "payoff_ratio": payoff_ratio,
+        "expectancy_pnl": expectancy_pnl,
+        "largest_win_pnl": largest_win_pnl,
+        "largest_loss_pnl": largest_loss_pnl,
+        "mean_trade_return_pct": mean_trade_return_pct,
+        "trade_sharpe": trade_sharpe,
+        "sharpe_ratio": 0.0,
+        "sortino_ratio": None,
+        "calmar_ratio": None,
         "profit_factor": profit_factor,
         "max_drawdown_pct": round(max_dd_pct, 2),
+        "max_drawdown_duration_days": 0,
+        "exposed_days": exposed_days,
+        "max_win_streak": max_win_streak,
+        "max_loss_streak": max_loss_streak,
+        "long_trades": long_count,
+        "long_win_rate_pct": long_win_rate_pct,
+        "short_trades": short_count,
+        "short_win_rate_pct": short_win_rate_pct,
     }
 
 
@@ -1106,6 +1192,78 @@ def build_daily_equity_curve(
     return curve
 
 
+def compute_curve_metrics(
+    equity_curve: list[dict], starting_equity: float, periods_per_year: int = 252
+) -> dict:
+    """Computes annualized return, Sharpe, Sortino, Calmar, and max drawdown from a daily curve."""
+    n_days = len(equity_curve)
+    if n_days == 0 or starting_equity <= 0:
+        return {
+            "ending_equity": round(float(starting_equity), 2),
+            "total_return_pct": 0.0,
+            "annualized_return_pct": 0.0,
+            "sharpe_ratio": 0.0,
+            "sortino_ratio": None,
+            "calmar_ratio": None,
+            "max_drawdown_pct": 0.0,
+            "max_drawdown_duration_days": 0,
+        }
+
+    prev_eq = float(starting_equity)
+    peak = float(starting_equity)
+    max_dd_pct = 0.0
+    cur_underwater = 0
+    max_underwater = 0
+    daily_rets: list[float] = []
+
+    for row in equity_curve:
+        cur_eq = float(row["equity"])
+        daily_rets.append((cur_eq / prev_eq - 1.0) if prev_eq > 0 else 0.0)
+        prev_eq = cur_eq
+        if cur_eq >= peak:
+            peak = cur_eq
+            cur_underwater = 0
+        else:
+            dd = ((peak - cur_eq) / peak) * 100.0 if peak > 0 else 0.0
+            if dd > max_dd_pct:
+                max_dd_pct = dd
+            cur_underwater += 1
+            if cur_underwater > max_underwater:
+                max_underwater = cur_underwater
+
+    total_ret_pct = round(((prev_eq - starting_equity) / starting_equity) * 100.0, 2)
+    ann_factor = float(periods_per_year)
+    if n_days > 0 and prev_eq > 0:
+        ann_ret_pct = round((((prev_eq / starting_equity) ** (ann_factor / n_days)) - 1.0) * 100.0, 2)
+    else:
+        ann_ret_pct = 0.0
+
+    sharpe_ratio = 0.0
+    sortino_ratio = None
+    if len(daily_rets) >= 2:
+        mean_r = sum(daily_rets) / len(daily_rets)
+        var_r = sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1)
+        std_r = math.sqrt(var_r)
+        if std_r > 0:
+            sharpe_ratio = round((mean_r / std_r) * math.sqrt(ann_factor), 2)
+        downside_sq = [min(r, 0.0) ** 2 for r in daily_rets]
+        downside_dev = math.sqrt(sum(downside_sq) / len(downside_sq))
+        if downside_dev > 0:
+            sortino_ratio = round((mean_r / downside_dev) * math.sqrt(ann_factor), 2)
+
+    calmar_ratio = round(ann_ret_pct / max_dd_pct, 2) if max_dd_pct > 0 else None
+    return {
+        "ending_equity": round(prev_eq, 2),
+        "total_return_pct": total_ret_pct,
+        "annualized_return_pct": ann_ret_pct,
+        "sharpe_ratio": sharpe_ratio,
+        "sortino_ratio": sortino_ratio,
+        "calmar_ratio": calmar_ratio,
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "max_drawdown_duration_days": max_underwater,
+    }
+
+
 def compute_spy_benchmark(
     data_client,
     trading_days: list[date],
@@ -1114,7 +1272,7 @@ def compute_spy_benchmark(
     strategy_return_pct: float,
     daily_by_sym: dict[str, pd.DataFrame] | None = None,
 ) -> dict | None:
-    """Computes SPY Buy-and-Hold curve and return metrics over `trading_days`."""
+    """Computes SPY Buy-and-Hold curve and return/ratio metrics over `trading_days`."""
     if not trading_days or starting_equity <= 0:
         return None
 
@@ -1143,42 +1301,25 @@ def compute_spy_benchmark(
 
     close_by_date = {ts.date(): float(row["close"]) for ts, row in in_window.iterrows()}
     last_close = base_price
-    peak = float(starting_equity)
-    max_dd_pct = 0.0
-    prev_eq = float(starting_equity)
-    daily_rets: list[float] = []
     spy_curve: list[dict] = []
 
     for td in trading_days:
         if td in close_by_date and math.isfinite(close_by_date[td]) and close_by_date[td] > 0:
             last_close = close_by_date[td]
         cur_eq = float(starting_equity) * (last_close / base_price)
-        if cur_eq > peak:
-            peak = cur_eq
-        if peak > 0:
-            dd = ((peak - cur_eq) / peak) * 100.0
-            if dd > max_dd_pct:
-                max_dd_pct = dd
-        if prev_eq > 0:
-            daily_rets.append((cur_eq - prev_eq) / prev_eq)
-        prev_eq = cur_eq
         spy_curve.append({"date": td.isoformat(), "equity": round(cur_eq, 2)})
 
-    spy_return_pct = round(((prev_eq - starting_equity) / starting_equity) * 100.0, 2)
-    spy_sharpe = 0.0
-    if len(daily_rets) >= 2:
-        mean_r = sum(daily_rets) / len(daily_rets)
-        var_r = sum((r - mean_r) ** 2 for r in daily_rets) / (len(daily_rets) - 1)
-        std_r = math.sqrt(var_r)
-        if std_r > 0:
-            spy_sharpe = round((mean_r / std_r) * math.sqrt(252.0), 2)
-
+    metrics = compute_curve_metrics(spy_curve, starting_equity)
     return {
-        "spy_ending_equity": round(prev_eq, 2),
-        "spy_return_pct": spy_return_pct,
-        "spy_max_drawdown_pct": round(max_dd_pct, 2),
-        "spy_sharpe": spy_sharpe,
-        "excess_return_pct": round(strategy_return_pct - spy_return_pct, 2),
+        "spy_ending_equity": metrics["ending_equity"],
+        "spy_return_pct": metrics["total_return_pct"],
+        "spy_annualized_return_pct": metrics["annualized_return_pct"],
+        "spy_max_drawdown_pct": metrics["max_drawdown_pct"],
+        "spy_max_drawdown_duration_days": metrics["max_drawdown_duration_days"],
+        "spy_sharpe": metrics["sharpe_ratio"],
+        "spy_sortino": metrics["sortino_ratio"],
+        "spy_calmar": metrics["calmar_ratio"],
+        "excess_return_pct": round(strategy_return_pct - metrics["total_return_pct"], 2),
         "equity_curve": spy_curve,
     }
 
@@ -1196,6 +1337,14 @@ def _finalize_backtest_result(
     if csv_path:
         _write_trades_csv(csv_path, trades)
     equity_curve = build_daily_equity_curve(trades, trading_days, starting_equity)
+    curve_stats = compute_curve_metrics(equity_curve, starting_equity)
+    summary["annualized_return_pct"] = curve_stats["annualized_return_pct"]
+    summary["sharpe_ratio"] = curve_stats["sharpe_ratio"]
+    summary["sortino_ratio"] = curve_stats["sortino_ratio"]
+    summary["calmar_ratio"] = curve_stats["calmar_ratio"]
+    summary["max_drawdown_duration_days"] = curve_stats["max_drawdown_duration_days"]
+    summary["max_drawdown_pct"] = max(summary["max_drawdown_pct"], curve_stats["max_drawdown_pct"])
+
     benchmark = compute_spy_benchmark(
         data_client=data_client,
         trading_days=trading_days,
@@ -1955,22 +2104,32 @@ def main() -> None:
 
     s = result["summary"]
     pf_display = "inf" if s["profit_factor"] is None else s["profit_factor"]
+    sortino_display = "N/A" if s.get("sortino_ratio") is None else f"{s['sortino_ratio']:.2f}"
+    calmar_display = "N/A" if s.get("calmar_ratio") is None else f"{s['calmar_ratio']:.2f}"
+    payoff_display = "N/A" if s.get("payoff_ratio") is None else f"{s['payoff_ratio']:.2f}"
     summary_lines = [
         f"Range:           {start_date.isoformat()} to {end_date.isoformat()} ({args.feed.upper()})",
         f"Flags:           strategy={args.strategy} | spus={args.spus} | allow_short={args.allow_short} | use_ai={args.use_ai}",
         f"Starting Equity: ${s['starting_equity']:,.2f}",
-        f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}%)",
+        f"Ending Equity:   ${s['ending_equity']:,.2f} ({s['total_return_pct']:+.2f}% | Ann: {s['annualized_return_pct']:+.2f}%)",
         (
-            f"Signals:         {s['signals']} | Filled Trades: {s['trades']} | "
+            f"Signals:         {s['signals']} | Filled: {s['trades']} (W:{s['wins']} L:{s['losses']}) | "
             f"No-Fills: {s['no_fills']} | Invalid: {s['invalid']}"
         ),
-        f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display}",
-        f"Max Drawdown:    {s['max_drawdown_pct']:.2f}%",
+        f"Win Rate:        {s['win_rate_pct']:.2f}% | Avg R: {s['avg_r']:+.2f}R | Profit Factor: {pf_display} | Payoff: {payoff_display}",
+        f"Trade Stats:     AvgWin=${s['avg_win_pnl']:,.2f} AvgLoss=${s['avg_loss_pnl']:,.2f} Expectancy=${s['expectancy_pnl']:+,.2f} TradeSharpe={s['trade_sharpe']:.2f}",
+        f"Risk Ratios:     Sharpe={s['sharpe_ratio']:.2f} | Sortino={sortino_display} | Calmar={calmar_display}",
+        f"Max Drawdown:    {s['max_drawdown_pct']:.2f}% (Duration: {s['max_drawdown_duration_days']}d) | Streaks W/L: {s['max_win_streak']}/{s['max_loss_streak']}",
     ]
     bm = result.get("benchmark")
     if bm:
+        spy_sort = "N/A" if bm.get("spy_sortino") is None else f"{bm['spy_sortino']:.2f}"
+        spy_calm = "N/A" if bm.get("spy_calmar") is None else f"{bm['spy_calmar']:.2f}"
         summary_lines.extend([
-            f"SPY Buy & Hold:  ${bm['spy_ending_equity']:,.2f} ({bm['spy_return_pct']:+.2f}% | Max DD: {bm['spy_max_drawdown_pct']:.2f}%)",
+            (
+                f"SPY Buy & Hold:  ${bm['spy_ending_equity']:,.2f} ({bm['spy_return_pct']:+.2f}% | "
+                f"Sharpe={bm['spy_sharpe']:.2f} Sortino={spy_sort} Calmar={spy_calm} | Max DD: {bm['spy_max_drawdown_pct']:.2f}%)"
+            ),
             f"Excess vs SPY:   {bm['excess_return_pct']:+.2f}%",
         ])
     for line in summary_lines:

@@ -1528,3 +1528,53 @@ class TestZba2024Strategy(unittest.TestCase):
             round(res["summary"]["total_return_pct"] - bm["spy_return_pct"], 2),
             places=2,
         )
+        # Detailed portfolio & SPY ratios present and finite
+        s = res["summary"]
+        for key in (
+            "wins",
+            "losses",
+            "win_rate_pct",
+            "avg_win_pnl",
+            "avg_loss_pnl",
+            "expectancy_pnl",
+            "trade_sharpe",
+            "sharpe_ratio",
+            "annualized_return_pct",
+            "max_drawdown_pct",
+            "max_drawdown_duration_days",
+            "exposed_days",
+            "max_win_streak",
+            "max_loss_streak",
+        ):
+            self.assertIn(key, s)
+        self.assertEqual(s["wins"], 2)
+        self.assertEqual(s["losses"], 0)
+        self.assertEqual(s["win_rate_pct"], 100.0)
+        self.assertEqual(s["max_win_streak"], 2)
+        self.assertEqual(s["exposed_days"], 2)
+        for key in ("spy_sharpe", "spy_sortino", "spy_calmar", "spy_annualized_return_pct", "spy_max_drawdown_duration_days"):
+            self.assertIn(key, bm)
+
+    def test_compute_portfolio_metrics_detailed_ratios_and_streaks(self):
+        sample_trades = [
+            {"status": "win", "side": "long", "entry_price": 100.0, "qty": 10, "pnl": 200.0, "r_multiple": 2.0},
+            {"status": "loss", "side": "long", "entry_price": 100.0, "qty": 10, "pnl": -100.0, "r_multiple": -1.0},
+            {"status": "loss", "side": "short", "entry_price": 50.0, "qty": 20, "pnl": -100.0, "r_multiple": -1.0},
+            {"status": "eod_close", "side": "short", "entry_price": 50.0, "qty": 20, "pnl": 400.0, "r_multiple": 4.0},
+        ]
+        m = compute_portfolio_metrics(sample_trades, 100_000.0)
+        self.assertEqual(m["wins"], 2)
+        self.assertEqual(m["losses"], 2)
+        self.assertEqual(m["win_rate_pct"], 50.0)
+        self.assertAlmostEqual(m["avg_win_pnl"], 300.0, places=2)
+        self.assertAlmostEqual(m["avg_loss_pnl"], -100.0, places=2)
+        self.assertAlmostEqual(m["payoff_ratio"], 3.0, places=2)
+        self.assertAlmostEqual(m["expectancy_pnl"], 100.0, places=2)
+        self.assertAlmostEqual(m["profit_factor"], 3.0, places=2)
+        self.assertEqual(m["max_win_streak"], 1)
+        self.assertEqual(m["max_loss_streak"], 2)
+        self.assertEqual(m["long_trades"], 2)
+        self.assertAlmostEqual(m["long_win_rate_pct"], 50.0, places=2)
+        self.assertEqual(m["short_trades"], 2)
+        self.assertAlmostEqual(m["short_win_rate_pct"], 50.0, places=2)
+        self.assertGreater(m["trade_sharpe"], 0.0)

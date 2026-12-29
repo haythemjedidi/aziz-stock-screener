@@ -42,6 +42,8 @@ class TestAzizColabNotebook(unittest.TestCase):
         self.assertIn("matplotlib", all_code)
         self.assertIn("SPY Buy-and-Hold", all_code)
         self.assertIn("benchmark", all_code)
+        for label in ("Sharpe Ratio", "Sortino Ratio", "Calmar Ratio", "Profit Factor", "% Winning Trades", "Payoff Ratio", "Expectancy"):
+            self.assertIn(label, all_code)
 
         # Verify bundle unpacks and imports cleanly in isolation
         sources = load_bundle_sources("n8n/aziz/scripts")
