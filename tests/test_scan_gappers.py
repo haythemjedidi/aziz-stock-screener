@@ -225,3 +225,29 @@ class TestScanGappersSpus(unittest.TestCase):
             out = scan_gappers.format_dataframe_table(df)
         self.assertIn("MCHP", out)
         self.assertIn("63.35", out)
+
+    def test_get_tradable_us_symbols_excludes_etfs_and_etns_by_default(self):
+        from types import SimpleNamespace
+
+        assets = [
+            SimpleNamespace(symbol="AAPL", tradable=True, exchange="NASDAQ", name="Apple Inc. Common Stock"),
+            SimpleNamespace(symbol="SCHW", tradable=True, exchange="NYSE", name="Charles Schwab Corporation"),
+            SimpleNamespace(symbol="NTRS", tradable=True, exchange="NASDAQ", name="Northern Trust Corporation"),
+            SimpleNamespace(symbol="QQQ", tradable=True, exchange="NASDAQ", name="Invesco QQQ Trust"),
+            SimpleNamespace(symbol="IEF", tradable=True, exchange="NASDAQ", name="iShares 7-10 Year Treasury Bond ETF"),
+            SimpleNamespace(symbol="GLL", tradable=True, exchange="ARCA", name="ProShares UltraShort Gold"),
+            SimpleNamespace(symbol="BULZ", tradable=True, exchange="ARCA", name="Bank of Montreal MicroSectors FANG Index 3X Leveraged ETNs"),
+            SimpleNamespace(symbol="TQQQ", tradable=True, exchange="NASDAQ", name="ProShares UltraPro QQQ"),
+            SimpleNamespace(symbol="VXX", tradable=True, exchange="BATS", name="iPath Series B S&P 500 VIX Short-Term Futures ETN"),
+            SimpleNamespace(symbol="SPY", tradable=True, exchange="ARCA", name="SPDR S&P 500 ETF Trust"),
+            SimpleNamespace(symbol="ATTR", tradable=True, exchange="NYSE", name="Fund Entity", attributes=["etf"]),
+        ]
+        tc = MagicMock()
+        tc.get_all_assets.return_value = assets
+
+        filtered = scan_gappers.get_tradable_us_symbols(tc)
+        self.assertEqual(filtered, ["AAPL", "SCHW", "NTRS"])
+
+        unfiltered = scan_gappers.get_tradable_us_symbols(tc, exclude_etfs=False)
+        for etf in ("QQQ", "IEF", "GLL", "BULZ", "SPY"):
+            self.assertIn(etf, unfiltered)

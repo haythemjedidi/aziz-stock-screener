@@ -527,6 +527,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--json", action="store_true", dest="json_output", help="Print JSON payload to stdout.")
         if cmd == "premarket":
             p.add_argument("--output", default=DEFAULT_BASELINE_PATH, help="Baseline output JSON path.")
+            p.add_argument("--include-etfs", action="store_true", help="Include ETFs/ETNs/ARCA listings when scanning full_us.")
         else:
             p.add_argument("--baseline", default=DEFAULT_BASELINE_PATH, help="Pre-market baseline JSON path.")
             p.add_argument("--output", default=DEFAULT_OPEN_PATH, help="Open scan output JSON path.")
@@ -543,7 +544,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "premarket":
         custom_symbols = [t.upper() for t in args.tickers] if args.tickers else None
-        symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only=args.spus)
+        symbols = resolve_scan_symbols(
+            trading_client,
+            custom_symbols,
+            spus_only=args.spus,
+            exclude_etfs=not args.include_etfs,
+        )
         baseline = build_premarket_baseline(data_client=data_client, symbols=symbols, run_date=run_date, feed=feed)
         baseline["log_rows"] = _baseline_to_log_rows(baseline)
         _write_json(args.output, baseline)

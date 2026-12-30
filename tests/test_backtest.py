@@ -1653,3 +1653,19 @@ class TestZba2024Strategy(unittest.TestCase):
         self.assertEqual(t["fill_time"], "09:36")
         self.assertAlmostEqual(t["exit_price"], 104.0, places=2)
         self.assertGreater(t["pnl"], 0.0)
+
+    def test_zba2024_cli_and_run_backtest_forward_exclude_etfs_default(self):
+        parser = build_arg_parser()
+        args_default = parser.parse_args(["--strategy", "zba2024"])
+        self.assertFalse(args_default.include_etfs)
+        args_inc = parser.parse_args(["--strategy", "zba2024", "--include-etfs"])
+        self.assertTrue(args_inc.include_etfs)
+
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=[]) as mock_res:
+            run_backtest(
+                MagicMock(), MagicMock(), MagicMock(),
+                date(2026, 11, 10), date(2026, 11, 10), DataFeed.SIP,
+                strategy="zba2024",
+            )
+            mock_res.assert_called_once()
+            self.assertTrue(mock_res.call_args.kwargs.get("exclude_etfs"))

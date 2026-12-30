@@ -15,6 +15,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
@@ -89,18 +90,53 @@ def get_account_equity_and_bp(
         return 25_000.0, 100_000.0
 
 
-def get_tradable_us_symbols(trading_client: TradingClient) -> list[str]:
-    """Fetches all active, tradable US common stock tickers on NYSE/NASDAQ/ARCA."""
+_ETF_EXCHANGES = {"ARCA", "BATS"}
+_ETF_NAME_RE = re.compile(
+    r"\b(?:etfs?|etns?|etps?|ultrashort|ultrapro)\b"
+    r"|exchange[- ]traded\s+(?:fund|note|product)s?"
+    r"|^(?:ishares|spdr|proshares|direxion|graniteshares|microsectors|yieldmax|defiance|rex shares|vaneck|wisdomtree|global x|kraneshares|ipath)\b"
+    r"|^invesco\s+qqq\b"
+    r"|^(?:vanguard|schwab|fidelity|first trust|pimco|ark)\b.*\b(?:etf|etn|etp|trust|fund|index|shares)\b"
+    r"|\bdaily\s+(?:bull|bear)\s+[23]x\b",
+    re.IGNORECASE,
+)
+
+
+def is_etf_or_etn(asset) -> bool:
+    """Returns True when Alpaca asset metadata indicates an ETF, ETN, or ETP."""
+    raw_ex = getattr(asset, "exchange", None)
+    exchange = str(getattr(raw_ex, "value", raw_ex) or "").upper()
+    if exchange in _ETF_EXCHANGES:
+        return True
+    attrs = [str(x).lower() for x in (getattr(asset, "attributes", None) or [])]
+    if any(a in ("etf", "etn", "etp") for a in attrs):
+        return True
+    name = str(getattr(asset, "name", "") or "")
+    return bool(name and _ETF_NAME_RE.search(name))
+
+
+def get_tradable_us_symbols(
+    trading_client: TradingClient, exclude_etfs: bool = True
+) -> list[str]:
+    """Fetches active, tradable US common stock tickers, excluding ETFs/ETNs by default."""
     req = GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY)
     assets = trading_client.get_all_assets(req)
-    return [
-        a.symbol
-        for a in assets
-        if a.tradable
-        and a.exchange in ("NASDAQ", "NYSE", "ARCA")
-        and a.symbol.isalpha()
-        and len(a.symbol) <= 4
-    ]
+    allowed_exchanges = ("NASDAQ", "NYSE") if exclude_etfs else ("NASDAQ", "NYSE", "ARCA", "BATS")
+    results: list[str] = []
+    for a in assets:
+        if not getattr(a, "tradable", False):
+            continue
+        raw_ex = getattr(a, "exchange", None)
+        exchange = str(getattr(raw_ex, "value", raw_ex) or "").upper()
+        if exchange not in allowed_exchanges:
+            continue
+        sym = getattr(a, "symbol", "") or ""
+        if not (sym.isalpha() and len(sym) <= 4):
+            continue
+        if exclude_etfs and is_etf_or_etn(a):
+            continue
+        results.append(sym)
+    return results
 
 
 def parse_spus_csv(csv_text: str) -> list[str]:
@@ -205,10 +241,15 @@ def resolve_scan_symbols(
     trading_client: TradingClient,
     custom_symbols: list[str] | None,
     spus_only: bool,
+    exclude_etfs: bool = True,
 ) -> list[str]:
     """Resolves the ticker list from Alpaca US equities or SPUS ETF holdings."""
     if not spus_only:
-        return custom_symbols if custom_symbols else get_tradable_us_symbols(trading_client)
+        return (
+            custom_symbols
+            if custom_symbols
+            else get_tradable_us_symbols(trading_client, exclude_etfs=exclude_etfs)
+        )
     spus_symbols = fetch_spus_symbols()
     if not custom_symbols:
         return spus_symbols

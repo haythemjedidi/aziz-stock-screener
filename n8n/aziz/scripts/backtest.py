@@ -1611,10 +1611,11 @@ def run_backtest(
     db_path: str = "",
     strategy: str = "aziz",
     max_leverage: float = 1.0,
+    exclude_etfs: bool = True,
 ) -> dict:
     """Runs the historical two-pass simulation over `[start_date, end_date]`."""
     logger.info(
-        "Backtest start: %s to %s | equity=$%s | risk=%.2f%% | rr=%.2f | strategy=%s | spus=%s | allow_short=%s | use_ai=%s | price_filter=%s | compound=%s",
+        "Backtest start: %s to %s | equity=$%s | risk=%.2f%% | rr=%.2f | strategy=%s | spus=%s | exclude_etfs=%s | allow_short=%s | use_ai=%s | price_filter=%s | compound=%s",
         start_date.isoformat(),
         end_date.isoformat(),
         f"{starting_equity:,.2f}",
@@ -1622,12 +1623,13 @@ def run_backtest(
         rr,
         strategy,
         spus_only,
+        exclude_etfs,
         allow_short,
         use_ai,
         enforce_price_filter,
         compound,
     )
-    symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only)
+    symbols = resolve_scan_symbols(trading_client, custom_symbols, spus_only, exclude_etfs=exclude_etfs)
     trading_days = get_trading_days(data_client, start_date, end_date, feed)
     logger.info("Universe: %d symbol(s) | Trading days: %d", len(symbols), len(trading_days))
     if not symbols or not trading_days:
@@ -1990,6 +1992,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Restrict universe to SPUS ETF holdings (default: disabled).",
     )
     parser.add_argument(
+        "--include-etfs",
+        action="store_true",
+        help="Include ETFs/ETNs/ARCA listings when scanning full US equities (excluded by default).",
+    )
+    parser.add_argument(
         "--allow-short",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -2126,6 +2133,7 @@ def main() -> None:
         db_path=args.db,
         strategy=args.strategy,
         max_leverage=args.max_leverage,
+        exclude_etfs=not args.include_etfs,
     )
 
     s = result["summary"]

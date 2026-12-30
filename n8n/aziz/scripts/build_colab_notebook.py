@@ -201,12 +201,13 @@ starting_equity = 100000.0  #@param {{type:"number"}}
 risk_pct = 1.0  #@param {{type:"number"}}
 max_leverage = 1.0  #@param {{type:"number"}}
 allow_short = False  #@param {{type:"boolean"}}
+exclude_etfs = True  #@param {{type:"boolean"}}
 compound = True  #@param {{type:"boolean"}}
 enforce_price_filter = True  #@param {{type:"boolean"}}
 
 custom_symbols = [s.strip().upper() for s in custom_tickers.replace(",", " ").split() if s.strip()]
 spus_only = (universe == "spus") and not custom_symbols
-print(f"Strategy={{strategy}} | Window={{start_date}}..{{end_date}} | Feed={{feed}} | Risk={{risk_pct}}% | MaxLev={{max_leverage}}x | AllowShort={{allow_short}}")
+print(f"Strategy={{strategy}} | Window={{start_date}}..{{end_date}} | Feed={{feed}} | Risk={{risk_pct}}% | MaxLev={{max_leverage}}x | AllowShort={{allow_short}} | ExcludeETFs={{exclude_etfs}}")
 '''
 
 
@@ -239,6 +240,7 @@ result = aziz_backtest.run_backtest(
     csv_path=CSV_PATH,
     strategy=strategy,
     max_leverage=float(max_leverage),
+    exclude_etfs=bool(exclude_etfs),
 )
 
 s = result["summary"]

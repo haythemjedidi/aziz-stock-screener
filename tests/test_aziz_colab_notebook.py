@@ -39,6 +39,7 @@ class TestAzizColabNotebook(unittest.TestCase):
         self.assertIn("risk_pct = 1.0", all_code)
         self.assertIn("max_leverage = 1.0", all_code)
         self.assertIn("allow_short = False", all_code)
+        self.assertIn("exclude_etfs = True", all_code)
         self.assertIn("matplotlib", all_code)
         self.assertIn("SPY Buy-and-Hold", all_code)
         self.assertIn("benchmark", all_code)
