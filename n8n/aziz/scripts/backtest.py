@@ -35,6 +35,7 @@ Example Commands (load n8n/.env first when running on host):
 """
 
 import argparse
+from bisect import bisect_left
 import csv
 import json
 import logging
@@ -62,7 +63,6 @@ if __package__:
         MIN_RVOL,
         TOP_N_IN_PLAY,
         calculate_orb_position_size,
-        calculate_zba_daily_stats,
     )
     from .place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
     from .scan_gappers import (
@@ -95,7 +95,6 @@ else:
         MIN_RVOL,
         TOP_N_IN_PLAY,
         calculate_orb_position_size,
-        calculate_zba_daily_stats,
     )
     from scripts.place_order import MIN_STOP_DISTANCE as ORDER_MIN_STOP_DISTANCE
     from scripts.scan_gappers import (
@@ -1361,6 +1360,66 @@ def _finalize_backtest_result(
     }
 
 
+def precompute_zba_daily_series(
+    bars_df: pd.DataFrame, period: int = LOOKBACK_DAYS
+) -> tuple[list[date], object, object, object] | None:
+    """Pre-computes sorted ET dates and rolling daily Close/AvgVol/ATR arrays once per symbol."""
+    if bars_df is None or len(bars_df) < period:
+        return None
+    dt_idx = pd.DatetimeIndex(bars_df.index)
+    if dt_idx.tz is None:
+        dt_idx = dt_idx.tz_localize("UTC").tz_convert(ET_TZ)
+    elif dt_idx.tz != ET_TZ:
+        dt_idx = dt_idx.tz_convert(ET_TZ)
+    df = bars_df
+    if not dt_idx.is_monotonic_increasing:
+        order = dt_idx.argsort()
+        df = bars_df.iloc[order]
+        dt_idx = dt_idx[order]
+    bar_dates = dt_idx.date.tolist()
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    close = df["close"].astype(float)
+    prev_close_series = close.shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close_series).abs(),
+            (low - prev_close_series).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    closes = close.to_numpy(dtype=float)
+    avg_vols = df["volume"].astype(float).rolling(period, min_periods=period).mean().to_numpy(dtype=float)
+    atrs = tr.rolling(period, min_periods=period).mean().to_numpy(dtype=float)
+    return bar_dates, closes, avg_vols, atrs
+
+
+def lookup_zba_daily_stats(
+    series: tuple[list[date], object, object, object] | None,
+    run_date: date,
+    period: int = LOOKBACK_DAYS,
+) -> dict | None:
+    """Returns prior-N completed day stats strictly < `run_date` via O(log N) binary search."""
+    if series is None:
+        return None
+    bar_dates, closes, avg_vols, atrs = series
+    k = bisect_left(bar_dates, run_date)
+    if k < period:
+        return None
+    idx = k - 1
+    prev_close_val = float(closes[idx])
+    avg_daily_vol = float(avg_vols[idx])
+    atr_14 = float(atrs[idx])
+    if not (math.isfinite(prev_close_val) and math.isfinite(avg_daily_vol) and math.isfinite(atr_14)):
+        return None
+    return {
+        "prev_close": prev_close_val,
+        "avg_daily_vol_14": avg_daily_vol,
+        "atr_14": atr_14,
+    }
+
+
 def _run_zba2024_backtest(
     data_client,
     daily_by_sym: dict[str, pd.DataFrame],
@@ -1376,12 +1435,18 @@ def _run_zba2024_backtest(
     db_path: str,
 ) -> dict:
     """Runs Zarattini, Barbon, & Aziz (2024) 5m ORB simulation over `trading_days`."""
+    precomputed_daily: dict[str, tuple[list[date], object, object, object]] = {}
+    for sym, sym_daily in daily_by_sym.items():
+        series = precompute_zba_daily_series(sym_daily, period=LOOKBACK_DAYS)
+        if series is not None:
+            precomputed_daily[sym] = series
+
     all_eligible_syms: set[str] = set()
     daily_eligible_by_day: dict[date, dict[str, dict]] = {}
     for td in trading_days:
         day_map: dict[str, dict] = {}
-        for sym, sym_daily in daily_by_sym.items():
-            stats = calculate_zba_daily_stats(sym_daily, run_date=td, period=LOOKBACK_DAYS)
+        for sym, series in precomputed_daily.items():
+            stats = lookup_zba_daily_stats(series, run_date=td, period=LOOKBACK_DAYS)
             if not stats:
                 continue
             if enforce_price_filter and stats["prev_close"] <= MIN_PRICE_ZBA:
@@ -1393,13 +1458,14 @@ def _run_zba2024_backtest(
         daily_eligible_by_day[td] = day_map
 
     m5_by_sym: dict[str, pd.DataFrame] = {}
+    m5_0930_by_sym: dict[str, tuple[list[date], object, object, object, object, object]] = {}
     if all_eligible_syms:
         sorted_eligible = sorted(all_eligible_syms)
         prior_or_dates = sorted({
-            ts.date()
+            d
             for sym in sorted_eligible
-            for ts in daily_by_sym[sym].index
-            if ts.date() < trading_days[0]
+            for d in precomputed_daily[sym][0]
+            if d < trading_days[0]
         })[-LOOKBACK_DAYS:]
         or_dates = prior_or_dates + list(trading_days)
         tf_5m = TimeFrame(5, TimeFrameUnit.Minute)
@@ -1420,7 +1486,18 @@ def _run_zba2024_backtest(
                 logger.info("  09:30 OR bars progress: %d/%d day(s)", idx, len(or_dates))
         for sym, frames in m5_frames.items():
             combined = pd.concat(frames).sort_index()
-            m5_by_sym[sym] = combined[~combined.index.duplicated(keep="first")]
+            clean_df = combined[~combined.index.duplicated(keep="first")]
+            m5_by_sym[sym] = clean_df
+            or_sub = clean_df[(clean_df.index.hour == 9) & (clean_df.index.minute == 30)]
+            if not or_sub.empty:
+                m5_0930_by_sym[sym] = (
+                    or_sub.index.date.tolist(),
+                    or_sub["open"].to_numpy(dtype=float),
+                    or_sub["high"].to_numpy(dtype=float),
+                    or_sub["low"].to_numpy(dtype=float),
+                    or_sub["close"].to_numpy(dtype=float),
+                    or_sub["volume"].to_numpy(dtype=float),
+                )
 
     equity = float(starting_equity)
     trades: list[dict] = []
@@ -1430,22 +1507,21 @@ def _run_zba2024_backtest(
         day_map = daily_eligible_by_day.get(td, {})
         rvol_cands = []
         for sym, stats in day_map.items():
-            sym_5m = m5_by_sym.get(sym)
-            if sym_5m is None or sym_5m.empty:
+            or_tuple = m5_0930_by_sym.get(sym)
+            if or_tuple is None:
                 continue
-            is_0930 = (sym_5m.index.hour == 9) & (sym_5m.index.minute == 30)
-            hist_0930 = sym_5m[is_0930 & (sym_5m.index.date < td)].tail(LOOKBACK_DAYS)
-            today_0930 = sym_5m[is_0930 & (sym_5m.index.date == td)]
-            if hist_0930.empty or today_0930.empty:
+            or_dates_sym, opens, highs, lows, closes, vols = or_tuple
+            k = bisect_left(or_dates_sym, td)
+            if k <= 0 or k >= len(or_dates_sym) or or_dates_sym[k] != td:
                 continue
-            avg_5m = float(hist_0930["volume"].astype(float).mean())
-            if avg_5m <= 0:
+            hist_start = max(0, k - LOOKBACK_DAYS)
+            avg_5m = float(vols[hist_start:k].mean())
+            if not math.isfinite(avg_5m) or avg_5m <= 0:
                 continue
-            bar = today_0930.iloc[0]
-            bar_open = float(bar["open"])
+            bar_open = float(opens[k])
             if enforce_price_filter and bar_open <= MIN_PRICE_ZBA:
                 continue
-            today_vol = float(bar["volume"])
+            today_vol = float(vols[k])
             rvol = today_vol / avg_5m
             if rvol < MIN_RVOL:
                 continue
@@ -1455,9 +1531,9 @@ def _run_zba2024_backtest(
                     "stats": stats,
                     "rvol": rvol,
                     "open": bar_open,
-                    "high": float(bar["high"]),
-                    "low": float(bar["low"]),
-                    "close": float(bar["close"]),
+                    "high": float(highs[k]),
+                    "low": float(lows[k]),
+                    "close": float(closes[k]),
                     "today_vol": today_vol,
                 }
             )

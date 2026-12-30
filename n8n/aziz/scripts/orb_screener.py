@@ -61,18 +61,13 @@ DEFAULT_BASELINE_PATH = "/tmp/aziz_orb_baseline.json"
 DEFAULT_OPEN_PATH = "/tmp/aziz_orb_open.json"
 
 
-def _et_date(ts) -> date:
-    stamp = pd.Timestamp(ts)
-    if stamp.tzinfo is None:
-        stamp = stamp.tz_localize("UTC")
-    return stamp.tz_convert(ET_TZ).date()
-
-
-def _et_datetime(ts) -> datetime:
-    stamp = pd.Timestamp(ts)
-    if stamp.tzinfo is None:
-        stamp = stamp.tz_localize("UTC")
-    return stamp.tz_convert(ET_TZ).to_pydatetime()
+def _index_et(index) -> pd.DatetimeIndex:
+    dt_idx = pd.DatetimeIndex(index)
+    if dt_idx.tz is None:
+        dt_idx = dt_idx.tz_localize("UTC")
+    if dt_idx.tz != ET_TZ:
+        dt_idx = dt_idx.tz_convert(ET_TZ)
+    return dt_idx
 
 
 def _slice_symbol_df(df: pd.DataFrame, symbol: str) -> pd.DataFrame | None:
@@ -90,10 +85,12 @@ def calculate_zba_daily_stats(bars_df: pd.DataFrame, run_date: date, period: int
     if bars_df is None or bars_df.empty:
         return None
 
-    bar_dates = [_et_date(ts) for ts in bars_df.index]
-    completed = bars_df[[d < run_date for d in bar_dates]].sort_index()
+    dt_idx = _index_et(bars_df.index)
+    completed = bars_df[dt_idx.date < run_date]
     if len(completed) < period:
         return None
+    if not completed.index.is_monotonic_increasing:
+        completed = completed.sort_index()
 
     window_for_tr = completed.iloc[-(period + 1) :] if len(completed) >= period + 1 else completed
     high = window_for_tr["high"].astype(float)
@@ -129,20 +126,14 @@ def calculate_zba_daily_stats(bars_df: pd.DataFrame, run_date: date, period: int
 def _extract_0930_bar(bars_df: pd.DataFrame, target_date: date | None = None, before_date: date | None = None) -> pd.DataFrame:
     if bars_df is None or bars_df.empty:
         return pd.DataFrame()
-    keep_mask = []
-    for ts in bars_df.index:
-        dt_et = _et_datetime(ts)
-        if dt_et.hour != 9 or dt_et.minute != 30:
-            keep_mask.append(False)
-            continue
-        if target_date is not None and dt_et.date() != target_date:
-            keep_mask.append(False)
-            continue
-        if before_date is not None and dt_et.date() >= before_date:
-            keep_mask.append(False)
-            continue
-        keep_mask.append(True)
-    return bars_df[keep_mask].sort_index()
+    dt_idx = _index_et(bars_df.index)
+    mask = (dt_idx.hour == 9) & (dt_idx.minute == 30)
+    if target_date is not None:
+        mask = mask & (dt_idx.date == target_date)
+    if before_date is not None:
+        mask = mask & (dt_idx.date < before_date)
+    res = bars_df[mask]
+    return res if res.index.is_monotonic_increasing else res.sort_index()
 
 
 def _fetch_bars_chunked(data_client, req_factory, symbols: list[str], batch_size: int) -> pd.DataFrame:
@@ -203,16 +194,13 @@ def build_premarket_baseline(
 
     eligible: dict[str, dict] = {}
     if daily_candidates:
-        prior_dates = sorted({
-            _et_date(ts)
-            for sym in daily_candidates
-            for ts in (
-                _slice_symbol_df(daily_df, sym).index
-                if _slice_symbol_df(daily_df, sym) is not None
-                else []
-            )
-            if _et_date(ts) < run_date
-        })[-LOOKBACK_DAYS:]
+        prior_dates_set: set[date] = set()
+        for sym in daily_candidates:
+            sym_df = _slice_symbol_df(daily_df, sym)
+            if sym_df is not None and not sym_df.empty:
+                dt_idx = _index_et(sym_df.index)
+                prior_dates_set.update(d for d in dt_idx.date if d < run_date)
+        prior_dates = sorted(prior_dates_set)[-LOOKBACK_DAYS:]
         tf_5m = TimeFrame(5, TimeFrameUnit.Minute)
         m5_frames: list[pd.DataFrame] = []
         candidate_syms = list(daily_candidates.keys())

@@ -24,7 +24,9 @@ from n8n.aziz.scripts.backtest import (
     fetch_historical_news,
     find_and_simulate_aziz_trade,
     get_trading_days,
+    lookup_zba_daily_stats,
     main,
+    precompute_zba_daily_series,
     run_backtest,
     simulate_aziz_scaleout,
     simulate_bracket_trade,
@@ -1755,3 +1757,41 @@ class TestZba2024Strategy(unittest.TestCase):
 
         self.assertEqual([t["ticker"] for t in res_filtered["trades"]], ["VALID"])
         self.assertEqual({t["ticker"] for t in res_unfiltered["trades"]}, {"GAPDN", "VALID"})
+
+    def test_precompute_zba_daily_series_matches_calculate_zba_daily_stats(self):
+        from n8n.aziz.scripts.orb_screener import LOOKBACK_DAYS, calculate_zba_daily_stats
+
+        # Generate 25 trading days with varying ranges & volumes, stored in UTC out-of-order
+        utc = ZoneInfo("UTC")
+        days = []
+        cur = date(2026, 10, 1)
+        while len(days) < 25:
+            if cur.weekday() < 5:
+                days.append(cur)
+            cur += timedelta(days=1)
+
+        rows, idx = [], []
+        for i, d in enumerate(reversed(days)):
+            ts = datetime.combine(d, time(4, 0), tzinfo=utc)  # 00:00 ET / 23:00 prev day edge checked below
+            idx.append(ts)
+            rows.append({
+                "open": 50.0 + i * 0.4,
+                "high": 52.0 + i * 0.6,
+                "low": 49.0 + i * 0.3,
+                "close": 51.0 + i * 0.5,
+                "volume": 1_000_000 + i * 75_000,
+            })
+        sym_df = pd.DataFrame(rows, index=pd.DatetimeIndex(idx))
+        series = precompute_zba_daily_series(sym_df, period=LOOKBACK_DAYS)
+        self.assertIsNotNone(series)
+
+        for d in days:
+            expected = calculate_zba_daily_stats(sym_df, run_date=d, period=LOOKBACK_DAYS)
+            actual = lookup_zba_daily_stats(series, run_date=d, period=LOOKBACK_DAYS)
+            if expected is None:
+                self.assertIsNone(actual, f"Mismatch at {d}")
+            else:
+                self.assertIsNotNone(actual, f"Expected stats at {d}")
+                self.assertAlmostEqual(actual["prev_close"], expected["prev_close"], places=9)
+                self.assertAlmostEqual(actual["avg_daily_vol_14"], expected["avg_daily_vol_14"], places=6)
+                self.assertAlmostEqual(actual["atr_14"], expected["atr_14"], places=9)
