@@ -103,6 +103,7 @@ class TestOrbScreener(unittest.TestCase):
         m5_df = _make_5m_df({"PASS": bars_5m})
 
         data_client = MagicMock()
+        m5_reqs = []
 
         def fake_bars(req):
             resp = MagicMock()
@@ -110,6 +111,7 @@ class TestOrbScreener(unittest.TestCase):
                 syms = list(req.symbol_or_symbols)
                 resp.df = daily_df[daily_df.index.get_level_values(0).isin(syms)]
             else:
+                m5_reqs.append(req)
                 resp.df = m5_df
             return resp
 
@@ -128,6 +130,10 @@ class TestOrbScreener(unittest.TestCase):
         self.assertNotIn("LOWATR", baseline["eligible"])
         self.assertAlmostEqual(baseline["eligible"]["PASS"]["avg_5m_vol_14"], 100_000.0, places=2)
         self.assertEqual(baseline["eligible"]["PASS"]["sample_5m_days"], 14)
+        self.assertTrue(m5_reqs)
+        for r in m5_reqs:
+            self.assertEqual(r.start.astimezone(ET_TZ).date(), r.end.astimezone(ET_TZ).date())
+            self.assertLessEqual(r.end.astimezone(ET_TZ).time(), time(9, 34))
 
     def test_scan_opening_range_ranks_top20_filters_candles_and_logs_skipped_shorts(self):
         run_day = date(2026, 11, 10)

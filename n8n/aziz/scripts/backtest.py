@@ -1394,13 +1394,33 @@ def _run_zba2024_backtest(
 
     m5_by_sym: dict[str, pd.DataFrame] = {}
     if all_eligible_syms:
-        m5_start = datetime.combine(trading_days[0] - timedelta(days=30), time(9, 30), tzinfo=ET_TZ)
-        m5_end = datetime.combine(trading_days[-1], time(15, 59), tzinfo=ET_TZ)
+        sorted_eligible = sorted(all_eligible_syms)
+        prior_or_dates = sorted({
+            ts.date()
+            for sym in sorted_eligible
+            for ts in daily_by_sym[sym].index
+            if ts.date() < trading_days[0]
+        })[-LOOKBACK_DAYS:]
+        or_dates = prior_or_dates + list(trading_days)
         tf_5m = TimeFrame(5, TimeFrameUnit.Minute)
-        m5_df = fetch_bars_batched(data_client, sorted(all_eligible_syms), tf_5m, m5_start, m5_end, feed)
-        if not m5_df.empty and isinstance(m5_df.index, pd.MultiIndex):
-            for sym in set(m5_df.index.get_level_values(0)):
-                m5_by_sym[sym] = _ensure_et_index(m5_df.loc[sym].sort_index())
+        logger.info(
+            "Fetching 09:30-09:35 ET opening bars for %d eligible symbol(s) across %d trading day(s)...",
+            len(sorted_eligible),
+            len(or_dates),
+        )
+        m5_frames: dict[str, list[pd.DataFrame]] = {}
+        for idx, d in enumerate(or_dates, start=1):
+            d_start = datetime.combine(d, time(9, 30), tzinfo=ET_TZ)
+            d_end = datetime.combine(d, time(9, 34), tzinfo=ET_TZ)
+            m5_df = fetch_bars_batched(data_client, sorted_eligible, tf_5m, d_start, d_end, feed, batch_size=500)
+            if not m5_df.empty and isinstance(m5_df.index, pd.MultiIndex):
+                for sym in set(m5_df.index.get_level_values(0)):
+                    m5_frames.setdefault(sym, []).append(_ensure_et_index(m5_df.loc[sym]))
+            if idx % 10 == 0 or idx == len(or_dates):
+                logger.info("  09:30 OR bars progress: %d/%d day(s)", idx, len(or_dates))
+        for sym, frames in m5_frames.items():
+            combined = pd.concat(frames).sort_index()
+            m5_by_sym[sym] = combined[~combined.index.duplicated(keep="first")]
 
     equity = float(starting_equity)
     trades: list[dict] = []
@@ -1523,7 +1543,8 @@ def _run_zba2024_backtest(
             if sym_1m is not None and not sym_1m.empty:
                 sym_day_bars = sym_1m[sym_1m.index.date == td]
             else:
-                sym_day_bars = m5_by_sym[sym][m5_by_sym[sym].index.date == td]
+                sym_5m = m5_by_sym.get(sym)
+                sym_day_bars = sym_5m[sym_5m.index.date == td] if sym_5m is not None else pd.DataFrame()
             sim = simulate_zba_orb_trade(
                 intraday_bars_df=sym_day_bars,
                 ticker=sym,

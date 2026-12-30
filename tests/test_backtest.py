@@ -1620,10 +1620,13 @@ class TestZba2024Strategy(unittest.TestCase):
         )
 
         requested_tfs = []
+        m5_requests = []
         data_client = MagicMock()
 
         def fake_bars(req):
             requested_tfs.append(str(req.timeframe))
+            if str(req.timeframe) == "5Min":
+                m5_requests.append(req)
             resp = MagicMock()
             tf_str = str(req.timeframe)
             if tf_str == "1Day":
@@ -1647,6 +1650,13 @@ class TestZba2024Strategy(unittest.TestCase):
             )
 
         self.assertIn("1Min", requested_tfs)
+        self.assertTrue(m5_requests)
+        # 5Min requests must be bounded to narrow [09:30, 09:34] OR windows (never multi-week 16:00 full sessions)
+        for req in m5_requests:
+            s_et = req.start.astimezone(ET_TZ)
+            e_et = req.end.astimezone(ET_TZ)
+            self.assertEqual(s_et.date(), e_et.date())
+            self.assertLessEqual(e_et.time(), time(9, 34))
         self.assertEqual(len(res["trades"]), 1)
         t = res["trades"][0]
         self.assertEqual(t["status"], "eod_close")

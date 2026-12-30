@@ -203,22 +203,40 @@ def build_premarket_baseline(
 
     eligible: dict[str, dict] = {}
     if daily_candidates:
-        m5_start = datetime.combine(run_date - timedelta(days=35), time(9, 30), tzinfo=ET_TZ)
-        m5_end = datetime.combine(run_date - timedelta(days=1), time(16, 0), tzinfo=ET_TZ)
+        prior_dates = sorted({
+            _et_date(ts)
+            for sym in daily_candidates
+            for ts in (
+                _slice_symbol_df(daily_df, sym).index
+                if _slice_symbol_df(daily_df, sym) is not None
+                else []
+            )
+            if _et_date(ts) < run_date
+        })[-LOOKBACK_DAYS:]
         tf_5m = TimeFrame(5, TimeFrameUnit.Minute)
-        m5_df = _fetch_bars_chunked(
-            data_client,
-            lambda chunk: StockBarsRequest(
-                symbol_or_symbols=chunk,
-                timeframe=tf_5m,
-                start=m5_start,
-                end=m5_end,
-                feed=feed,
-                adjustment=Adjustment.SPLIT,
-            ),
-            list(daily_candidates.keys()),
-            INTRADAY_BATCH_SIZE,
-        )
+        m5_frames: list[pd.DataFrame] = []
+        candidate_syms = list(daily_candidates.keys())
+        for d in prior_dates:
+            m5_start = datetime.combine(d, time(9, 30), tzinfo=ET_TZ)
+            m5_end = datetime.combine(d, time(9, 34), tzinfo=ET_TZ)
+            day_m5 = _fetch_bars_chunked(
+                data_client,
+                lambda chunk, s=m5_start, e=m5_end: StockBarsRequest(
+                    symbol_or_symbols=chunk,
+                    timeframe=tf_5m,
+                    start=s,
+                    end=e,
+                    feed=feed,
+                    adjustment=Adjustment.SPLIT,
+                ),
+                candidate_syms,
+                DAILY_BATCH_SIZE,
+            )
+            if not day_m5.empty:
+                m5_frames.append(day_m5)
+        m5_df = pd.concat(m5_frames) if m5_frames else pd.DataFrame()
+        if not m5_df.empty:
+            m5_df = m5_df[~m5_df.index.duplicated(keep="first")].sort_index()
         for sym, stats in daily_candidates.items():
             sym_5m = _slice_symbol_df(m5_df, sym)
             opening_bars = _extract_0930_bar(sym_5m, before_date=run_date)
