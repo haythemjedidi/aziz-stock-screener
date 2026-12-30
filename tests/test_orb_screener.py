@@ -374,6 +374,55 @@ class TestOrbScreener(unittest.TestCase):
                 )
                 self.assertEqual(rc_stale, 1)
 
+    def test_scan_opening_range_filters_intraday_open_price_gt_5(self):
+        run_day = date(2026, 11, 10)
+        eligible = {
+            "GAPDN": {
+                "prev_close": 5.50,
+                "avg_daily_vol_14": 2_000_000.0,
+                "atr_14": 0.60,
+                "avg_5m_vol_14": 100_000.0,
+                "sample_5m_days": 14,
+            },
+            "AT5": {
+                "prev_close": 5.20,
+                "avg_daily_vol_14": 2_000_000.0,
+                "atr_14": 0.60,
+                "avg_5m_vol_14": 100_000.0,
+                "sample_5m_days": 14,
+            },
+            "VALID5": {
+                "prev_close": 5.10,
+                "avg_daily_vol_14": 2_000_000.0,
+                "atr_14": 0.60,
+                "avg_5m_vol_14": 100_000.0,
+                "sample_5m_days": 14,
+            },
+        }
+        m5_df = _make_5m_df(
+            {
+                "GAPDN": [(datetime.combine(run_day, time(9, 30), tzinfo=ET_TZ), 4.50, 4.70, 4.40, 4.65, 500_000)],
+                "AT5": [(datetime.combine(run_day, time(9, 30), tzinfo=ET_TZ), 5.00, 5.20, 4.95, 5.15, 400_000)],
+                "VALID5": [(datetime.combine(run_day, time(9, 30), tzinfo=ET_TZ), 5.01, 5.25, 5.00, 5.20, 200_000)],
+            }
+        )
+        data_client = MagicMock()
+        resp = MagicMock()
+        resp.df = m5_df
+        data_client.get_stock_bars.return_value = resp
+
+        res = scan_opening_range(
+            trading_client=MagicMock(),
+            data_client=data_client,
+            baseline={"run_date": run_day.isoformat(), "eligible": eligible},
+            run_date=run_day,
+            feed=DataFeed.SIP,
+            equity=100_000.0,
+        )
+        top20_syms = [r["Ticker"] for r in res["top20_rows"]]
+        self.assertEqual(top20_syms, ["VALID5"])
+        self.assertEqual(res["stats"]["rvol_ge_1"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

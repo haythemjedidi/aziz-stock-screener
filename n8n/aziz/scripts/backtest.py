@@ -1442,6 +1442,9 @@ def _run_zba2024_backtest(
             if avg_5m <= 0:
                 continue
             bar = today_0930.iloc[0]
+            bar_open = float(bar["open"])
+            if enforce_price_filter and bar_open <= MIN_PRICE_ZBA:
+                continue
             today_vol = float(bar["volume"])
             rvol = today_vol / avg_5m
             if rvol < MIN_RVOL:
@@ -1451,7 +1454,7 @@ def _run_zba2024_backtest(
                     "symbol": sym,
                     "stats": stats,
                     "rvol": rvol,
-                    "open": float(bar["open"]),
+                    "open": bar_open,
                     "high": float(bar["high"]),
                     "low": float(bar["low"]),
                     "close": float(bar["close"]),

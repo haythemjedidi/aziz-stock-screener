@@ -1679,3 +1679,79 @@ class TestZba2024Strategy(unittest.TestCase):
             )
             mock_res.assert_called_once()
             self.assertTrue(mock_res.call_args.kwargs.get("exclude_etfs"))
+
+    def test_zba2024_filters_gap_down_open_price_at_or_below_5(self):
+        prior_days = []
+        cur = date(2026, 10, 19)
+        while len(prior_days) < 15:
+            if cur.weekday() < 5:
+                prior_days.append(cur)
+            cur += timedelta(days=1)
+        sim_day = date(2026, 11, 10)
+
+        daily_rows, daily_idx = [], []
+        for d_i in prior_days + [sim_day]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            for sym, c_px in (("GAPDN", 6.0), ("VALID", 12.0)):
+                daily_idx.append((sym, ts))
+                daily_rows.append({"open": c_px - 0.5, "high": c_px + 0.5, "low": c_px - 0.5, "close": c_px, "volume": 2_000_000})
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+
+        m5_bars = {"GAPDN": [], "VALID": []}
+        for d_i in prior_days[-14:]:
+            ts = datetime.combine(d_i, time(9, 30), tzinfo=ET_TZ)
+            m5_bars["GAPDN"].append((ts, 6.0, 6.1, 5.9, 6.05, 100_000))
+            m5_bars["VALID"].append((ts, 12.0, 12.2, 11.8, 12.1, 100_000))
+        # GAPDN gaps down to open at $4.50 (<= $5) with 5x RVOL; VALID opens at $12.00 with 2x RVOL
+        sim_0930 = datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ)
+        m5_bars["GAPDN"].append((sim_0930, 4.50, 4.70, 4.40, 4.65, 500_000))
+        m5_bars["VALID"].append((sim_0930, 12.00, 12.20, 11.90, 12.15, 200_000))
+        m5_df = _make_minute_df(m5_bars)
+
+        m1_df = _make_minute_df(
+            {
+                "GAPDN": [
+                    (datetime(2026, 11, 10, 9, 35, tzinfo=ET_TZ), 4.68, 4.80, 4.65, 4.75, 50_000),
+                    (datetime(2026, 11, 10, 15, 59, tzinfo=ET_TZ), 4.80, 4.90, 4.75, 4.85, 50_000),
+                ],
+                "VALID": [
+                    (datetime(2026, 11, 10, 9, 35, tzinfo=ET_TZ), 12.18, 12.40, 12.15, 12.35, 50_000),
+                    (datetime(2026, 11, 10, 15, 59, tzinfo=ET_TZ), 12.50, 12.60, 12.45, 12.55, 50_000),
+                ],
+            }
+        )
+
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            resp = MagicMock()
+            tf_str = str(req.timeframe)
+            if tf_str == "1Day":
+                resp.df = daily_df if "VALID" in list(req.symbol_or_symbols) else pd.DataFrame()
+            elif tf_str == "5Min":
+                resp.df = m5_df
+            else:
+                resp.df = m1_df
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["GAPDN", "VALID"]), \
+             patch("n8n.aziz.scripts.backtest.get_trading_days", return_value=[sim_day]):
+            res_filtered = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                sim_day, sim_day, DataFeed.SIP,
+                strategy="zba2024",
+                enforce_price_filter=True,
+            )
+            res_unfiltered = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                sim_day, sim_day, DataFeed.SIP,
+                strategy="zba2024",
+                enforce_price_filter=False,
+            )
+
+        self.assertEqual([t["ticker"] for t in res_filtered["trades"]], ["VALID"])
+        self.assertEqual({t["ticker"] for t in res_unfiltered["trades"]}, {"GAPDN", "VALID"})

@@ -350,6 +350,8 @@ def scan_opening_range(
             continue
         bar = bars.iloc[0]
         bar_open = float(bar["open"])
+        if bar_open <= MIN_PRICE_ZBA:
+            continue
         bar_high = float(bar["high"])
         bar_low = float(bar["low"])
         bar_close = float(bar["close"])
