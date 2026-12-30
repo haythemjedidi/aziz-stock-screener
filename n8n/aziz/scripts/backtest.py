@@ -1441,6 +1441,28 @@ def _run_zba2024_backtest(
 
         rvol_cands.sort(key=lambda x: (-x["rvol"], x["symbol"]))
         top20 = rvol_cands[:TOP_N_IN_PLAY]
+
+        # Fetch 1-minute bars (09:35-15:59 ET) strictly for actionable Top-20 symbols so
+        # coarse 5-minute candle highs/lows do not trigger false same-bar stopouts.
+        actionable_syms = sorted(
+            {
+                item["symbol"]
+                for item in top20
+                if (item["close"] > item["open"]) or (allow_short and item["close"] < item["open"])
+            }
+        )
+        day_1m_by_sym: dict[str, pd.DataFrame] = {}
+        if actionable_syms:
+            m1_start = datetime.combine(td, time(9, 35), tzinfo=ET_TZ)
+            m1_end = datetime.combine(td, time(15, 59), tzinfo=ET_TZ)
+            m1_df = fetch_bars_batched(data_client, actionable_syms, TimeFrame.Minute, m1_start, m1_end, feed)
+            if m1_df is not None and not m1_df.empty:
+                if isinstance(m1_df.index, pd.MultiIndex):
+                    for s_name in set(m1_df.index.get_level_values(0)):
+                        day_1m_by_sym[s_name] = _ensure_et_index(m1_df.loc[s_name].sort_index())
+                elif len(actionable_syms) == 1:
+                    day_1m_by_sym[actionable_syms[0]] = _ensure_et_index(m1_df.sort_index())
+
         remaining_cash = sim_equity * max_leverage
         day_pnl = 0.0
         open_log_rows = []
@@ -1497,7 +1519,11 @@ def _run_zba2024_backtest(
                 continue
 
             open_log_rows.append({"Ticker": sym, "Track": f"ZBA ORB #{rank}", "Price": c_px, "ATR": atr_14, "Bias": bias_label, "Notes": f"RVOL {item['rvol']:.2f}x"})
-            sym_day_bars = m5_by_sym[sym][m5_by_sym[sym].index.date == td]
+            sym_1m = day_1m_by_sym.get(sym)
+            if sym_1m is not None and not sym_1m.empty:
+                sym_day_bars = sym_1m[sym_1m.index.date == td]
+            else:
+                sym_day_bars = m5_by_sym[sym][m5_by_sym[sym].index.date == td]
             sim = simulate_zba_orb_trade(
                 intraday_bars_df=sym_day_bars,
                 ticker=sym,

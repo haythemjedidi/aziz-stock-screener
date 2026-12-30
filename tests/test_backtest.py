@@ -1578,3 +1578,78 @@ class TestZba2024Strategy(unittest.TestCase):
         self.assertEqual(m["short_trades"], 2)
         self.assertAlmostEqual(m["short_win_rate_pct"], 50.0, places=2)
         self.assertGreater(m["trade_sharpe"], 0.0)
+
+    def test_zba2024_uses_1min_bars_for_execution_to_avoid_5m_same_bar_false_stop(self):
+        prior_days = []
+        cur = date(2026, 10, 19)
+        while len(prior_days) < 15:
+            if cur.weekday() < 5:
+                prior_days.append(cur)
+            cur += timedelta(days=1)
+        sim_day = date(2026, 11, 10)
+
+        daily_rows, daily_idx = [], []
+        for d_i in prior_days + [sim_day]:
+            ts = datetime.combine(d_i, time(0, 0), tzinfo=ET_TZ)
+            daily_idx.append(("ORB1M", ts))
+            daily_rows.append({"open": 99.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 2_000_000})
+        daily_df = pd.DataFrame(
+            daily_rows, index=pd.MultiIndex.from_tuples(daily_idx, names=["symbol", "timestamp"])
+        )
+
+        # 5Min bars: 09:35 bar spans [100.50 .. 102.00], which falsely looks like entry+stop collision on 5m
+        m5_bars = [
+            (datetime.combine(d_i, time(9, 30), tzinfo=ET_TZ), 100.0, 100.5, 99.5, 100.2, 100_000)
+            for d_i in prior_days[-14:]
+        ] + [
+            (datetime.combine(sim_day, time(9, 30), tzinfo=ET_TZ), 100.0, 101.0, 99.8, 100.8, 250_000),
+            (datetime.combine(sim_day, time(9, 35), tzinfo=ET_TZ), 100.6, 102.0, 100.5, 101.9, 100_000),
+            (datetime.combine(sim_day, time(15, 55), tzinfo=ET_TZ), 103.5, 104.1, 103.4, 104.0, 100_000),
+        ]
+        m5_df = _make_minute_df({"ORB1M": m5_bars})
+
+        # 1Min bars: 09:35 dips below stop BEFORE 09:36 breakout -> real winner!
+        m1_df = _make_minute_df(
+            {
+                "ORB1M": [
+                    (datetime(2026, 11, 10, 9, 35, tzinfo=ET_TZ), 100.6, 100.9, 100.5, 100.85, 30_000),
+                    (datetime(2026, 11, 10, 9, 36, tzinfo=ET_TZ), 100.9, 102.0, 100.9, 101.9, 40_000),
+                    (datetime(2026, 11, 10, 15, 59, tzinfo=ET_TZ), 103.8, 104.1, 103.7, 104.0, 50_000),
+                ]
+            }
+        )
+
+        requested_tfs = []
+        data_client = MagicMock()
+
+        def fake_bars(req):
+            requested_tfs.append(str(req.timeframe))
+            resp = MagicMock()
+            tf_str = str(req.timeframe)
+            if tf_str == "1Day":
+                resp.df = daily_df if "ORB1M" in list(req.symbol_or_symbols) else pd.DataFrame()
+            elif tf_str == "5Min":
+                resp.df = m5_df
+            else:
+                resp.df = m1_df
+            return resp
+
+        data_client.get_stock_bars.side_effect = fake_bars
+
+        with patch("n8n.aziz.scripts.backtest.resolve_scan_symbols", return_value=["ORB1M"]), \
+             patch("n8n.aziz.scripts.backtest.get_trading_days", return_value=[sim_day]):
+            res = run_backtest(
+                MagicMock(), data_client, MagicMock(),
+                sim_day, sim_day, DataFeed.SIP,
+                starting_equity=100_000.0,
+                risk_pct=1.0,
+                strategy="zba2024",
+            )
+
+        self.assertIn("1Min", requested_tfs)
+        self.assertEqual(len(res["trades"]), 1)
+        t = res["trades"][0]
+        self.assertEqual(t["status"], "eod_close")
+        self.assertEqual(t["fill_time"], "09:36")
+        self.assertAlmostEqual(t["exit_price"], 104.0, places=2)
+        self.assertGreater(t["pnl"], 0.0)
